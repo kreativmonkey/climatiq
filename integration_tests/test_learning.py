@@ -380,3 +380,42 @@ async def test_silent_channel_device_change_invalidates_old_sibling_evidence(
     await refresh(hass, entry)
     assert entry.runtime_data.room_quality[CLIMATE]["status"] == "stale"
     assert_no_sibling_temperature_or_command(hass, plant, original, samples)
+
+
+@pytest.mark.parametrize("plant", [{"humidity": "sensor.room_humidity"}], indirect=True)
+@pytest.mark.parametrize("rise", [0, 2])
+async def test_heating_response_veto_lasts_until_new_temperature(
+    hass, plant, freezer, rise
+):
+    entry, writes, _ = plant
+    temperature = {"unit_of_measurement": "°C"}
+    hass.states.async_set(ROOM, "19", temperature)
+    hass.states.async_set(
+        CLIMATE, "heat", {**ATTRS, "temperature": 23, "current_temperature": 20}
+    )
+    with patch(
+        "custom_components.climatiq.coordinator._shared_device", return_value="shared"
+    ):
+        await refresh(hass, entry)
+        for tick in range(1, 6):
+            freezer.tick(timedelta(seconds=240))
+            hass.states.async_set(
+                "sensor.room_humidity", str(50 + tick), {"unit_of_measurement": "%"}
+            )
+            hass.states.async_set(
+                CLIMATE,
+                "heat",
+                {
+                    **ATTRS,
+                    "temperature": 23,
+                    "current_temperature": 20 + (rise if tick == 2 else 0),
+                },
+            )
+            await refresh(hass, entry)
+        q = entry.runtime_data.room_quality[CLIMATE]
+        assert q["status"] == ("stale" if rise else "holding")
+        assert not writes
+        hass.states.async_set(ROOM, "19.1", temperature)
+        await refresh(hass, entry)
+        assert entry.runtime_data.native.status(CLIMATE) == ("active", None)
+        assert not writes

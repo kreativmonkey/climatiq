@@ -12,6 +12,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
     UnitOfTemperature,
 )
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util.unit_conversion import (
     PowerConverter,
@@ -24,12 +25,31 @@ from .api import BackendError, assess, check_backend, preview
 from .inference import PlantEstimator
 from .economic import compare
 from .learning import Learning
-from .quality import QualityTracker
+from .quality import QualityTracker, SiblingEvidence
 from .planning import Planning
 from .native import NativeControl, SetpointGuard, input_snapshot, shadow_assessment
 from .thermal import ThermalModel, unavailable_forecast
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _shared_device(hass, temperature_id, humidity_id):
+    """Only trust a configured sibling with the same registered HA device."""
+    if not temperature_id or not humidity_id or temperature_id == humidity_id:
+        return None
+    registry = er.async_get(hass)
+    temperature = registry.async_get(temperature_id)
+    humidity = registry.async_get(humidity_id)
+    if (
+        temperature
+        and humidity
+        and temperature.device_id
+        and not temperature.disabled
+        and not humidity.disabled
+        and temperature.device_id == humidity.device_id
+    ):
+        return temperature.device_id
+    return None
 
 
 def _reading(hass, entity_id, *, climate=False, humidity=False):
@@ -136,6 +156,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         self.suspect = set()
         self.frozen_at = {}
         self.last_good_room = {}
+        self.sibling_evidence = {}
         self.optional_age = entry.data.get("optional_max_age_s", OPTIONAL_MAX_AGE)
         super().__init__(
             hass,
@@ -313,32 +334,61 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             self.frozen_at.setdefault(key, now)
             quality.update(status="suspect", weight=0.0, reason="frozen_with_response")
 
-        # A silent temperature channel can coexist with a healthy device.
-        # Preserve its original timestamp. Only carry a report seen while
-        # fresh in this session, never infer a report from another channel.
+        # Other channels can postpone a failure rollback. They never add a
+        # temperature sample, move its timestamp or authorize extra heating.
+        humidity_id = unit.get("humidity")
+        shared = _shared_device(self.hass, unit.get("temperature"), humidity_id)
+        evidence = self.sibling_evidence.setdefault(key, SiblingEvidence())
+        humidity = self.hass.states.get(humidity_id) if shared else None
+        active = evidence.observe(source, humidity, shared, now)
         if (
-            source
-            and source.attributes.get("unit_of_measurement") == "°C"
-            and not source.attributes.get("restored")
-            and not source.attributes.get("assumed_state")
-            and quality["status"] in ("fresh", "stable", "late")
+            not source
+            or source.attributes.get("unit_of_measurement") != "°C"
+            or source.attributes.get("restored")
+            or source.attributes.get("assumed_state")
+            or quality["status"] in ("missing", "suspect")
+        ):
+            self.last_good_room.pop(key, None)
+            return
+        report = (source.last_reported, source.state)
+        internal = attrs.get("current_temperature")
+        if type(internal) not in (int, float) or not math.isfinite(internal):
+            internal = None
+        previous, baseline, veto = self.last_good_room.get(key, (None, None, False))
+        if previous != report:
+            baseline, veto = None, False
+        if baseline is None:
+            baseline = internal
+        # A rise at the heating unit only vetoes an extension. Never
+        # substitute its reading. Latch until a new room report arrives.
+        if baseline is not None and internal is not None and internal - baseline >= 2:
+            veto = True
+        if (
+            quality["status"] in ("fresh", "stable", "late")
             and 5 <= float(source.state) <= 35
         ):
-            self.last_good_room[key] = (source.last_reported, source.state)
-        elif (
-            source
-            and quality["status"] == "stale"
-            and (now - source.last_reported).total_seconds() <= 900
-            and self.last_good_room.get(key) == (source.last_reported, source.state)
-        ):
-            quality.update(
-                status="holding",
-                reason="awaiting_temperature_report",
-                hold_until_age_s=900,
-                weight=0.0,
-            )
-        else:
+            self.last_good_room[key] = (report, baseline, veto)
+            return
+        if quality["status"] != "stale" or previous != report:
             self.last_good_room.pop(key, None)
+            return
+        self.last_good_room[key] = (report, baseline, veto)
+        age = (now - source.last_reported).total_seconds()
+        extended = active and not veto and age > 900
+        limit = 2700 if extended else 900
+        if age > limit:
+            self.last_good_room.pop(key, None)
+            return
+        quality.update(
+            status="holding",
+            reason="sibling_activity" if extended else "awaiting_temperature_report",
+            hold_until_age_s=limit,
+            weight=0.0,
+        )
+        if extended:
+            quality["humidity_report_age_s"] = round(
+                (now - humidity.last_reported).total_seconds(), 3
+            )
 
     def _optional(self, source, now, kind):
         if not source:
