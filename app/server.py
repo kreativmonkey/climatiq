@@ -51,6 +51,8 @@ def control_status(unit, index, command, conflict):
     if conflict:
         return "conflict"
     if command and command["index"] == index:
+        if "rollback_c" in unit:
+            return "rollback_proposed"
         return (
             "heat_start_proposed" if command.get("hvac_mode") == "heat" else "proposed"
         )

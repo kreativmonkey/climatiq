@@ -133,6 +133,47 @@ def _heat_start_command(index, unit):
     }
 
 
+def _rollback_command(index, unit):
+    """Validate an attested return from a boosted, sensor-less target."""
+    if (
+        unit["blocked"]
+        or unit["mode"] != "heat"
+        or unit["samples"]
+        or "setpoint_margin_c" in unit
+        or unit.get("allow_heat_start", False)
+        or not 16 <= unit["min_c"] < unit["max_c"] <= 28
+    ):
+        return None
+    low, high, current, step, rollback = (
+        unit[key]
+        for key in (
+            "device_min_c",
+            "device_max_c",
+            "setpoint_c",
+            "step_c",
+            "rollback_c",
+        )
+    )
+    if None in (low, high, current, step, rollback) or step not in (0.5, 1.0):
+        return None
+    low, high, current, step, rollback = (
+        Decimal(str(value)) for value in (low, high, current, step, rollback)
+    )
+    if (
+        not max(Decimal(16), low) <= current <= min(Decimal(30), high)
+        or (current - low) % step
+        or current <= Decimal(str(unit["max_c"]))
+        or current > Decimal(str(unit["max_c"])) + 3
+    ):
+        return None
+    target = current - step
+    if rollback != target or not max(
+        Decimal(16), low, Decimal(str(unit["min_c"]))
+    ) <= target <= min(Decimal(30), high):
+        return None
+    return {"index": index, "from_c": float(current), "to_c": float(target)}
+
+
 def control(data):
     """Validate the whole plant before selecting at most one checked command.
 
@@ -177,7 +218,13 @@ def control(data):
                 {
                     key: value
                     for key, value in raw.items()
-                    if key not in ("blocked", "setpoint_margin_c", "allow_heat_start")
+                    if key
+                    not in (
+                        "blocked",
+                        "setpoint_margin_c",
+                        "allow_heat_start",
+                        "rollback_c",
+                    )
                 }
             )
             if margin:
@@ -194,8 +241,25 @@ def control(data):
                 ),
             }
         )
+        if "rollback_c" in raw:
+            rollback = _number(raw["rollback_c"])
+            if not rollback:
+                raise ValueError
+            units[-1]["rollback_c"] = raw["rollback_c"]
+        if "setpoint_margin_c" in raw:
+            units[-1]["setpoint_margin_c"] = margin
     result = {"request_id": request_id, "command": None}
     if any(unit["mode"] not in ("heat", "off") for unit in units):
+        return result
+    rollback_candidates = []
+    for index, unit in enumerate(units):
+        if "rollback_c" not in unit:
+            continue
+        command = _rollback_command(index, unit)
+        if command is not None:
+            rollback_candidates.append((index, command))
+    if rollback_candidates:
+        result["command"] = rollback_candidates[0][1]
         return result
     # Pick the largest confirmed deviation. Use configuration order only for ties.
     candidates = []

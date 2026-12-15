@@ -42,6 +42,18 @@ def payload(units=None, **changes):
     }
 
 
+def rollback_unit(**changes):
+    values = {
+        "mode": "heat",
+        "samples": [],
+        "setpoint_c": 25,
+        "max_c": 23,
+        "rollback_c": 24.5,
+    }
+    values.update(changes)
+    return unit(**values)
+
+
 @pytest.fixture(scope="module")
 def endpoint():
     with server.Server(("127.0.0.1", 0), server.Handler) as httpd:
@@ -453,6 +465,62 @@ def test_plant_selection_and_mode_conflict(call):
         == 1
     )
     assert call(payload([unit(), unit()]))["command"]["index"] == 0
+
+
+def test_validated_rollback_precedes_ordinary_command(call):
+    assert call(payload([unit(), rollback_unit()]))["command"] == {
+        "index": 1,
+        "from_c": 25.0,
+        "to_c": 24.5,
+    }
+
+
+def test_rollback_is_logged_with_dedicated_status(endpoint, capsys):
+    assert http(endpoint, json.dumps(payload([rollback_unit()])))[1]["command"] == {
+        "index": 0,
+        "from_c": 25.0,
+        "to_c": 24.5,
+    }
+    _, err = capsys.readouterr()
+    assert "status=rollback_proposed" in err
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"blocked": True},
+        {"mode": "off"},
+        {"samples": [[0, 22]]},
+        {"setpoint_margin_c": 0},
+        {"allow_heat_start": True},
+        {"step_c": 0.3},
+        {"device_min_c": 24.75},
+        {"device_max_c": 21},
+        {"max_c": 28.1},
+        {"setpoint_c": 23},
+        {"rollback_c": 24},
+        {"rollback_c": 25},
+        {"rollback_c": 24.25},
+    ],
+)
+def test_invalid_rollback_is_ignored(call, changes):
+    assert call(payload([rollback_unit(**changes)]))["command"] is None
+
+
+@pytest.mark.parametrize("value", [None, True, False, "24.5", [], {}, float("nan")])
+def test_malformed_rollback_rejects_request(endpoint, value):
+    data = payload([rollback_unit(rollback_c=value)])
+    with pytest.raises(ValueError):
+        planner.control(data)
+    assert http(endpoint, json.dumps(data)) == (400, {"error": "request_rejected"})
+
+
+@pytest.mark.parametrize("changes", [{"mode": "cool"}, {"min_c": 24}])
+def test_rollback_uses_normal_unit_validation(endpoint, changes):
+    data = payload([rollback_unit(**changes)])
+    with pytest.raises(ValueError):
+        planner.control(data)
+    assert http(endpoint, json.dumps(data)) == (400, {"error": "request_rejected"})
 
 
 def test_explicit_heat_start_uses_first_comfort_midpoint_raster(call):
