@@ -64,6 +64,7 @@ def main():
         for path in (
             "README.md",
             "docs/ac/room-card.png",
+            "docs/ac/flow-card.png",
             "docs/ac/room-dialog.png",
             "docs/ac/INTEGRATION.md",
             "app/DOCS.md",

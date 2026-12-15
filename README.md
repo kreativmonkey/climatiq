@@ -40,12 +40,15 @@ Create one entry per outdoor unit. Select its indoor units, check the suggested 
 
 ### 4. Add cards to your dashboard
 
-Refresh Home Assistant, edit a dashboard and choose **Add card**. Search for **ClimatIQ** and pick a room or system from the dropdown. Both cards follow your Home Assistant language. No YAML is needed.
+Refresh Home Assistant, edit a dashboard and choose **Add card**. Search for **ClimatIQ** and pick a room or system from the dropdown. All cards follow your Home Assistant language. No YAML is needed.
 
 | Card | What it shows |
 | --- | --- |
 | Room | Temperature and a marker in the comfort band. Tap to open [feedback and controls](docs/ac/room-dialog.png). |
 | System | Shared outdoor conditions, optional defrost estimate and optional electricity readings. Each multi-split system appears once in the picker. |
+| Flow | [Live equipment diagram](docs/ac/flow-card.png) with room temperatures, unit states, total power and today's energy. |
+
+Select **ClimatIQ · Flow** in the visual editor. Tap the outdoor unit for system details or any indoor unit for its room dialog. Orange dots move toward rooms reporting heating. Blue dots reverse direction during reported cooling. A mode alone does not establish a heat flow. The markers show direction only. Motion respects reduced-motion preferences and can be turned off in the editor.
 
 After you raise or lower the setpoint, you can confirm “Too cold” or “Too warm” as a separate feedback action. No reason is recorded automatically. Shadow mode keeps feedback available and disables device controls.
 
@@ -102,7 +105,7 @@ The activity sensor exposes the data sources, observation time, duty fraction an
 
 If you use mechanical ventilation, choose airflow, supply air **to the rooms** and extract air **from the rooms before heat recovery** on the same ventilation system. Exhaust air after heat recovery and sensors on a water heater measure a different air stream. Each input is optional.
 
-Open the installation’s **Ventilation inputs** diagnostic sensor to check the selected entities, their status and the supply-minus-extract difference in kelvin. The sensor appears when at least one source is configured. Measurements more than ten minutes old are excluded. Partial data can still contribute individual features. The combined airflow term requires all three readings.
+Open the installation’s **Ventilation inputs** diagnostic sensor to check the selected entities, their status and the supply-minus-extract difference in kelvin. The sensor appears when at least one source is configured. Measurements more than ten minutes old are excluded. Partial data can still contribute individual features. The combined airflow term requires all three readings. ClimatIQ evaluates an enhanced forecast only against earlier predictions with the same set of available inputs. Changing a sensor assignment starts a new validation period.
 
 ## When the unit and the room disagree
 

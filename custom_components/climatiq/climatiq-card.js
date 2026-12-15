@@ -802,11 +802,12 @@
           small,#outside,#empty {font-size:.81rem;line-height:1.45;color:var(--muted)}
           button {font:inherit;color:inherit;background:none;border:0;border-radius:12px;padding:0;
             cursor:pointer;touch-action:manipulation;min-height:44px}
-          button:hover {background:var(--secondary-background-color,#f0f4f7)}
+          button:hover {background:var(--secondary-background-color,rgba(127,140,154,.12))}
           button:focus-visible {outline:2px solid var(--primary-color,#007fc1);outline-offset:1px}
-          #diagram {display:grid;grid-template-columns:30% 16% 54%;align-items:center;margin-block:12px;min-height:140px}
-          #outdoor {display:grid;justify-items:center;gap:4px;padding-block:9px;min-width:0}
+          #diagram {display:grid;grid-template-columns:30% 16% 54%;align-items:center;margin-block:12px;min-height:172px}
+          #outdoor {display:grid;position:relative;align-content:center;justify-items:center;min-height:164px;min-width:0}
           #outdoor svg {width:min(95%,116px);display:block;color:var(--ink)}
+          #outdoor .caption {position:absolute;inset:calc(50% + min(10cqi,40px)) 0 auto;display:grid;gap:3px}
           #outdoor b {font-weight:550;font-size:.81rem;overflow-wrap:anywhere}
           #outdoor small {max-width:100%;overflow-wrap:anywhere}
           #pipes {width:100%;height:100%;align-self:stretch;overflow:visible}
@@ -872,7 +873,7 @@
                 </g>
                 <rect x="85" y="55" width="12" height="3" rx="1" stroke="none" fill="var(--primary-color,#139d96)"/>
               </svg>
-              <b id="outLabel"></b><small id="status"></small>
+              <span class="caption"><b id="outLabel"></b><small id="status"></small></span>
             </button>
             <svg id="pipes" aria-hidden="true" preserveAspectRatio="none"></svg>
             <div id="rooms"></div>
@@ -1014,7 +1015,7 @@
       const running = data.compressor_state === "running";
       const motion = this._config.animate !== false;
       el.outdoor.classList.toggle("running", motion && running);
-      el.status.textContent = defrost ? labels.defrost : data.defrost_state === "possible" ? labels.possible
+      el.status.textContent = defrost ? labels.defrost : this._config.show_defrost !== false && data.defrost_state === "possible" ? labels.possible
         : running ? (data.compressor_source === "sensor" ? labels.running : labels.inferred)
         : data.compressor_state === "idle" ? labels.idle : monitor ? labels.unknown : "";
 

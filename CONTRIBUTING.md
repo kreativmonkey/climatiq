@@ -57,13 +57,3 @@ Vor einem Beitrag die tatsächlich ausgewählten Dateien mit
 `git diff --cached --name-only` und `git diff --cached` prüfen. Keine echten
 Entity-IDs, Messreihen, Zugangsdaten oder personenbezogenen Angaben ergänzen.
 Eine Ignore-Regel entfernt bereits versionierte Dateien nicht aus dem Index.
-
-## Abgelöster Prototyp
-
-Die frühere Implementierung unter `climatiq/` und `appdaemon/` einschließlich
-ihres Testbaums `tests/`, alter Analyseskripte, Datenbilder und Sprint-Dokumente
-ist entfernt. Ihre Tests importierten ausschließlich das alte Python-Paket;
-die aktuelle HA-/App-Teststrecke läuft unter `integration_tests/`. Der separate
-Legacy-Workflow `.github/workflows/ci.yml` und dessen ML-/InfluxDB-/AppDaemon-
-Abhängigkeiten sind damit ebenfalls entfallen. `scripts/package_ha.py` und die
-aktuelle HA-CI bleiben erhalten. Die Git-Historie wird nicht umgeschrieben.

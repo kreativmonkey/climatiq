@@ -3,12 +3,6 @@
 .direnv/
 .analysis/
 operations.local
-ac_optimizer/entities.json
-ac_optimizer/shadow-config.json
-ac_optimizer/study-verdicts.json
-ac_optimizer/models/
-ac_optimizer/appdaemon_app/apps.yaml*
-ac_optimizer/deploy/
 docs/ac/LOKAL.md
 docs/ac/BETREUUNG.md
 docs/ac/VERSUCHSJOURNAL.md
