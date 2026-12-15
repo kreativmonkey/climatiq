@@ -3,9 +3,12 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import sync_playwright
 
-SCRIPT = (
-    Path(__file__).resolve().parents[1] / "custom_components/climatiq/climatiq-card.js"
-)
+SCRIPT = Path(__file__).with_name("climatiq-card.js")
+if not SCRIPT.is_file():
+    SCRIPT = (
+        Path(__file__).resolve().parents[1]
+        / "custom_components/climatiq/climatiq-card.js"
+    )
 
 
 @pytest.fixture
@@ -285,3 +288,120 @@ def test_native_pause_explained_on_card(page):
     automation(page, "active", None)
     page.locator(".summary").click()
     assert "30 minutes" in page.locator("#manual").inner_text()
+
+
+def shadow(page, state="proposed", target=22.5, step=-0.5, **changes):
+    page.evaluate(
+        """attributes => {
+          const sensor=hass.states['sensor.room'];
+          hass.states['sensor.room']={...sensor,attributes:{...sensor.attributes,...attributes}};
+          card.hass={...hass,states:{...hass.states}};
+        }""",
+        {
+            "shadow_control": True,
+            "shadow_state": state,
+            "shadow_setpoint_c": target,
+            "shadow_step_c": step,
+            **changes,
+        },
+    )
+
+
+@pytest.mark.parametrize("language", ["de", "en"])
+@pytest.mark.parametrize(
+    "state,de,en",
+    [
+        ("waiting", "Wartet auf Messwerte", "Waiting for readings"),
+        ("blocked", "Gesperrt", "Blocked"),
+        ("hold", "Sollwert halten", "Hold setpoint"),
+        ("proposed", "Änderung vorgeschlagen", "Change proposed"),
+        ("unavailable", "Nicht verfügbar", "Unavailable"),
+    ],
+)
+def test_shadow_states_and_target(page, language, state, de, en):
+    page.evaluate(
+        "language => card.setConfig({entity:'sensor.room',language})", language
+    )
+    shadow(
+        page, state, None if state in ("waiting", "blocked", "unavailable") else 22.5
+    )
+    assert not page.locator("#automation").is_visible()
+    page.locator(".summary").click()
+    text = page.locator("#automation").inner_text()
+    assert (de if language == "de" else en) in text
+    assert ("Schattenregelung" if language == "de" else "Shadow control") in text
+    assert ("Nicht verbunden" if language == "de" else "Not connected") not in text
+    if state in ("hold", "proposed"):
+        assert ("22,5 °C" if language == "de" else "22.5 °C") in text
+    else:
+        assert "—" in text
+    assert (
+        "bleibt unverändert" if language == "de" else "remains unchanged"
+    ) in page.locator("#separate").inner_text()
+    assert page.locator("#target").inner_text() == "23 °C"
+    assert not page.locator("#manual").is_visible()
+    assert not page.locator("#resume").is_visible()
+    for selector in ("#plus", "#minus"):
+        assert page.locator(selector).is_disabled()
+        assert page.locator(selector).get_attribute("aria-disabled") == "true"
+    assert page.evaluate("calls") == []
+
+
+@pytest.mark.parametrize("language", ["de", "en"])
+def test_shadow_service_bypass_and_feedback(page, language):
+    page.evaluate(
+        "language => card.setConfig({entity:'sensor.room',language})", language
+    )
+    automation(page, "paused")
+    shadow(page)
+    page.locator(".summary").click()
+    page.evaluate("""async () => {
+        for(const id of ['plus','minus','resume']) {
+          const button=card.shadowRoot.getElementById(id);
+          button.disabled=false;
+          button.hidden=false;
+          button.removeAttribute('aria-disabled');
+          button.click();
+        }
+        await card._adjust(1);
+        await card._adjust(-1);
+        await card._comfortAction('resume');
+    }""")
+    assert page.evaluate("calls") == []
+    # Feedback also remains usable when no climate entity is connected.
+    page.evaluate("delete hass.states['climate.living']")
+    shadow(page)
+    for kind in ("too_cold", "too_warm", "comfortable", "too_loud", "draft"):
+        page.locator(f'[data-kind="{kind}"]').click()
+        assert page.evaluate("calls.at(-1)") == [
+            "climatiq",
+            "feedback",
+            {"entity_id": "sensor.room", "feedback": kind},
+        ]
+    assert len(page.evaluate("calls")) == 5
+
+
+def test_shadow_fahrenheit_mobile_and_transition(page):
+    page.set_viewport_size({"width": 320, "height": 700})
+    page.evaluate(
+        "hass.config={unit_system:{temperature:'°F'}}; card.setConfig({entity:'sensor.room',language:'en'})"
+    )
+    shadow(page, target=20, step=0.5, preview_reason="hold", preview_c=25)
+    page.locator(".summary").click()
+    text = page.locator("#automation").inner_text()
+    assert "68 °F" in text
+    assert "+0.9 °F" in text
+    assert not page.locator("#preview").is_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.locator('[data-kind="comfortable"]').focus()
+    page.keyboard.press("Space")
+    assert len(page.evaluate("calls")) == 1
+    shadow(page, state="unexpected", target="<b>unsafe</b>", step=None)
+    assert "Unavailable" in page.locator("#automation").inner_text()
+    assert "<b>" not in page.locator("#automation").inner_text()
+    shadow(page, shadow_control=False)
+    automation(page, "paused")
+    assert page.locator("#resume").is_visible()
+    assert not page.locator("#plus").is_disabled()
+    page.locator("#plus").click()
+    assert page.evaluate("calls.at(-1)[0]") == "climate"

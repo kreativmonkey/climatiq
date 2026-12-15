@@ -112,7 +112,9 @@ async def test_flow_and_entities(
     assert entry.state is config_entries.ConfigEntryState.LOADED
     assert entry.data["controller_status"] is None
     assert entry.data["enable_preview"] is False
+    assert entry.data["shadow_control"] is False
     assert "native_control" not in entry.data
+
     assert [item["slot"] for item in entry.data["units"]] == list(range(count))
     entities = [
         state
@@ -849,3 +851,246 @@ async def test_native_rejects_outdoor_sensor_as_room_source(
     )
     assert result["errors"] == {"temperature": "native_external_temperature"}
     assert "native_control" not in entry.data
+
+
+@pytest.mark.parametrize("reconfigure", [False, True])
+async def test_shadow_option_and_missing_sensors(
+    hass, enable_custom_integrations, aioclient_mock, reconfigure
+):
+    native_states(hass)
+    hass.states.async_remove("sensor.room")
+    aioclient_mock.get(URL + "/v1/health", json={"service": "climatiq", "api": 1})
+    if reconfigure:
+        entry, result = await plant(hass, aioclient_mock, [unit("climate.one")])
+        flow = result["flow_id"]
+    else:
+        entry = None
+        flow = await start(hass)
+        result = await hass.config_entries.flow.async_configure(flow)
+    marker = next(
+        key for key in result["data_schema"].schema if key == "shadow_control"
+    )
+    assert marker.default() is False
+    with patch.object(type(hass.services), "async_call") as services:
+        result = await hass.config_entries.flow.async_configure(
+            flow,
+            {
+                **SETUP,
+                "climate": [] if reconfigure else SETUP["climate"],
+                "shadow_control": True,
+            },
+        )
+        assert result["step_id"] == "room"
+        with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+            result = await hass.config_entries.flow.async_configure(flow, LIMITS)
+            await hass.async_block_till_done()
+        services.assert_not_called()
+    if entry is None:
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        entry = result["result"]
+    else:
+        assert result["reason"] == "reconfigure_successful"
+    assert entry.data["shadow_control"] is True
+    assert not entry.data.get("native_control")
+    assert entry.data["controller_status"] is None
+    assert entry.data["units"][0]["temperature"] is None
+    assert "step_override_c" not in entry.data["units"][0]
+
+
+@pytest.mark.parametrize("conflict", ["native_control", "controller_status"])
+async def test_shadow_modes_are_exclusive(
+    hass, enable_custom_integrations, aioclient_mock, conflict
+):
+    native_states(hass)
+    hass.states.async_set("sensor.controller", "active")
+    entry, result = await plant(hass, aioclient_mock, [unit("climate.one")])
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            "url": URL,
+            "name": "Shadow",
+            "shadow_control": True,
+            conflict: True if conflict == "native_control" else "sensor.controller",
+        },
+    )
+    assert result["errors"] == {"shadow_control": "shadow_controller_conflict"}
+    assert "shadow_control" not in entry.data
+
+
+async def test_shadow_initial_setup_rejects_appdaemon_coupling(
+    hass, enable_custom_integrations, aioclient_mock
+):
+    native_states(hass)
+    hass.states.async_set("sensor.controller", "active")
+    flow = await start(hass)
+    result = await hass.config_entries.flow.async_configure(
+        flow,
+        {**SETUP, "shadow_control": True, "controller_status": "sensor.controller"},
+    )
+    assert result["errors"] == {"shadow_control": "shadow_controller_conflict"}
+
+
+@pytest.mark.parametrize("mode", ["native_control", "shadow_control"])
+@pytest.mark.parametrize("choice", ["auto", "1.0"])
+async def test_control_step_auto_and_whole_degrees(
+    hass, enable_custom_integrations, aioclient_mock, mode, choice
+):
+    native_states(hass)
+    entry, result = await plant(hass, aioclient_mock, [unit("climate.one", slot=4)])
+    flow = result["flow_id"]
+    await hass.config_entries.flow.async_configure(
+        flow, {"url": URL, "name": "Control", mode: True}
+    )
+    request = {"temperature": "sensor.room", "step_override_c": choice}
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(flow, request)
+        if mode == "native_control":
+            assert result["step_id"] == "native_confirm"
+            assert not entry.data.get("native_control")
+            result = await hass.config_entries.flow.async_configure(
+                flow, {"confirm_other_controllers_disabled": True}
+            )
+        await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    saved = entry.data["units"][0]
+    assert saved["slot"] == 4
+    if choice == "1.0":
+        assert saved["step_override_c"] == 1.0
+        assert type(saved["step_override_c"]) is float
+    else:
+        assert "step_override_c" not in saved
+
+
+@pytest.mark.parametrize("choice", [None, "auto"])
+async def test_existing_step_override_preserved_or_cleared(
+    hass, enable_custom_integrations, aioclient_mock, choice
+):
+    native_states(hass)
+    entry, result = await plant(
+        hass,
+        aioclient_mock,
+        [unit("climate.one", slot=2, step_override_c=1.0)],
+        shadow_control=True,
+    )
+    assert suggested(result)["shadow_control"] is True
+    flow = result["flow_id"]
+    result = await hass.config_entries.flow.async_configure(
+        flow, {"url": URL, "name": "Control", "shadow_control": True}
+    )
+    assert suggested(result)["step_override_c"] == "1.0"
+    request = {} if choice is None else {"step_override_c": choice}
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(flow, request)
+        await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    if choice is None:
+        assert entry.data["units"][0]["step_override_c"] == 1.0
+    else:
+        assert "step_override_c" not in entry.data["units"][0]
+
+
+@pytest.mark.parametrize("mode", ["native_control", "shadow_control"])
+@pytest.mark.parametrize(
+    ("profile", "choice"),
+    [
+        ({"min_temp": 16.5}, "1.0"),
+        ({"min_temp": 16.2}, "auto"),
+        ({"max_temp": 16.1}, "auto"),
+        ({"target_temp_step": None}, "1.0"),
+        ({"target_temp_step": 0.1}, "auto"),
+        ({"target_temp_step": 0.1}, "1.0"),
+        ({"max_temp": float("inf")}, "1.0"),
+    ],
+)
+async def test_both_control_modes_reject_invalid_grids(
+    hass, enable_custom_integrations, aioclient_mock, mode, profile, choice
+):
+    native_states(hass, **profile)
+    entry, result = await plant(hass, aioclient_mock, [unit("climate.one")])
+    flow = result["flow_id"]
+    await hass.config_entries.flow.async_configure(
+        flow, {"url": URL, "name": "Control", mode: True}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        flow, {"temperature": "sensor.room", "step_override_c": choice}
+    )
+    assert result["step_id"] == "room"
+    assert result["errors"]["step_override_c"] == "invalid_control_grid"
+    assert mode not in entry.data
+
+
+async def test_shadow_accepts_unavailable_external_sensor(
+    hass, enable_custom_integrations, aioclient_mock
+):
+    native_states(hass)
+    hass.states.async_set(
+        "sensor.room",
+        "unavailable",
+        {"device_class": "temperature", "unit_of_measurement": "°C"},
+    )
+    entry, result = await plant(hass, aioclient_mock, [unit("climate.one")])
+    flow = result["flow_id"]
+    await hass.config_entries.flow.async_configure(
+        flow, {"url": URL, "name": "Shadow", "shadow_control": True}
+    )
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            flow, {"temperature": "sensor.room"}
+        )
+        await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data["shadow_control"] is True
+    assert entry.data["units"][0]["temperature"] == "sensor.room"
+
+
+async def test_native_final_confirmation_rechecks_grid_override(
+    hass, enable_custom_integrations, aioclient_mock
+):
+    native_states(hass)
+    entry, result = await plant(hass, aioclient_mock, [unit("climate.one")])
+    flow = result["flow_id"]
+    await hass.config_entries.flow.async_configure(
+        flow, {"url": URL, "name": "Native", "native_control": True}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        flow, {"temperature": "sensor.room", "step_override_c": "1.0"}
+    )
+    assert result["step_id"] == "native_confirm"
+    native_states(hass, min_temp=16.5)
+    result = await hass.config_entries.flow.async_configure(
+        flow, {"confirm_other_controllers_disabled": True}
+    )
+    assert result["reason"] == "invalid_control_grid"
+    assert "native_control" not in entry.data
+
+
+async def test_retired_entry_stays_intact_and_allows_new_system(
+    hass, enable_custom_integrations, aioclient_mock
+):
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    old = {
+        "devices": ["climate.one"],
+        "targets": {"climate.one": 21},
+        "device_temp_sensors": {},
+    }
+    entry = MockConfigEntry(domain="climatiq", title="Old", data=old.copy())
+    entry.add_to_hass(hass)
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is config_entries.ConfigEntryState.SETUP_ERROR
+    result = await hass.config_entries.flow.async_init(
+        "climatiq",
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "entry_id": entry.entry_id,
+        },
+    )
+    assert result["reason"] == "legacy_entry"
+    assert dict(entry.data) == old
+    native_states(hass)
+    aioclient_mock.get(URL + "/v1/health", json={"service": "climatiq", "api": 1})
+    key = await start(hass)
+    result = await hass.config_entries.flow.async_configure(
+        key, {**SETUP, "shadow_control": True}
+    )
+    assert result["step_id"] == "room"

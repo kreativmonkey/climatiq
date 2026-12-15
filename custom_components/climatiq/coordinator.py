@@ -17,7 +17,7 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 from homeassistant.util import dt as dt_util
 
 from .api import BackendError, assess, preview
-from .native import NativeControl
+from .native import NativeControl, input_snapshot, shadow_assessment
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -54,8 +54,11 @@ def _reading(hass, entity_id, *, climate=False, humidity=False):
 class ClimatIQCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry):
         self.feedback_lock = asyncio.Lock()
+        self.shadow = entry.data.get("shadow_control") is True
         self.native = (
-            NativeControl(hass, entry) if entry.data.get("native_control") else None
+            NativeControl(hass, entry)
+            if not self.shadow and entry.data.get("native_control") is True
+            else None
         )
         self.samples = {
             unit["climate"]: deque(maxlen=32) for unit in entry.data["units"]
@@ -97,13 +100,27 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 return value / 1.8 if scale == UnitOfTemperature.FAHRENHEIT else value
             return TemperatureConverter.convert(value, scale, UnitOfTemperature.CELSIUS)
 
+        step = temperature("target_temp_step")
+        if "step_override_c" in unit:
+            # Never assume finer resolution than the reported profile.
+            override = unit["step_override_c"]
+            low = temperature("min_temp")
+            step = (
+                1.0
+                if type(override) in (float, int)
+                and override == 1
+                and step in (0.5, 1)
+                and low is not None
+                and low % 1 == 0
+                else None
+            )
         return {
             "mode": mode,
             "min_c": room["min_c"],
             "max_c": room["max_c"],
             "device_min_c": temperature("min_temp"),
             "device_max_c": temperature("max_temp"),
-            "step_c": temperature("target_temp_step"),
+            "step_c": step,
             "setpoint_c": temperature("temperature"),
             "samples": [
                 [round((now - stamp).total_seconds(), 6), value]
@@ -115,6 +132,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
     async def _async_update_data(self):
         config = self.config_entry.data
         snapshot = self.native.snapshot() if self.native else None
+        if self.shadow:
+            snapshot = input_snapshot(self.hass, config["units"])
         now = dt_util.utcnow()
         humidity = _reading(self.hass, config["outdoor_humidity"], humidity=True)
         rooms = []
@@ -134,7 +153,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             "humidity_pct": humidity,
             "units": rooms,
         }
-        if config.get("enable_preview") or self.native:
+        if config.get("enable_preview") or self.native or self.shadow:
             profiles = [
                 self._profile(unit, room, now)
                 for unit, room in zip(config["units"], rooms, strict=True)
@@ -154,7 +173,13 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             }
             for room, state in zip(rooms, states, strict=True)
         ]
-        if config.get("enable_preview"):
+        if self.shadow:
+            decisions = await shadow_assessment(
+                self.hass, config, profiles, payload["outdoor_c"], snapshot
+            )
+            for result, decision in zip(results, decisions, strict=True):
+                result.update(decision)
+        elif config.get("enable_preview"):
             try:
                 decisions = await preview(
                     self.hass,
@@ -169,7 +194,10 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 )
         if self.native:
             await self.native.cycle(profiles, payload["outdoor_c"], snapshot)
-            for room, unit in zip(results, config["units"], strict=True):
+            for room, unit, profile in zip(
+                results, config["units"], profiles, strict=True
+            ):
+                room["control_step_c"] = profile["step_c"]
                 room["automation_state"], room["pause_until"] = self.native.status(
                     unit["climate"]
                 )

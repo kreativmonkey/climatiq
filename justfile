@@ -18,7 +18,7 @@ ha-check: ha-package
     ruff check --isolated custom_components app integration_tests scripts/package_ha.py
     ruff format --isolated --check custom_components app integration_tests scripts/package_ha.py
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -c /dev/null -p no:cacheprovider -q integration_tests/test_server.py integration_tests/test_control.py
-    .venv/bin/python -m pytest -c /dev/null -p no:cacheprovider --asyncio-mode=auto -q integration_tests/test_integration.py integration_tests/test_actions.py integration_tests/test_native.py
+    .venv/bin/python -m pytest -c /dev/null -p no:cacheprovider --asyncio-mode=auto -q integration_tests/test_integration.py integration_tests/test_actions.py integration_tests/test_native.py integration_tests/test_shadow.py
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest -c /dev/null -p no:cacheprovider -q integration_tests/test_card.py
 
 ac-test *args:

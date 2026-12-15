@@ -1,8 +1,10 @@
-# ClimatIQ für Home Assistant · 0.3.0
+# ClimatIQ für Home Assistant · Integration 0.4.0 · App 0.3.0
 
 Die Einrichtung aktiviert zunächst nur die Komfortbewertung. Optional gibt es eine schaltfreie Heizvorschau und eine separat freizugebende Heizregelung. Die App berechnet und validiert Heizschritte. Ausschließlich die HA-Integration sendet Stellbefehle. Ein HA-Token wird nicht benötigt. Mit der Raumkarte kannst du außerdem eine Empfindung melden, den Gerätesollwert ändern oder eine Handpause beenden.
 
 ## Installation in einer Testumgebung
+
+**Wechsel von der alten Geräteintegration** `ha-climatiq`. Beide Projekte belegen `custom_components/climatiq`. Vor der Installation die HA-Konfiguration und den alten Komponentenordner sichern, verwendete Entitäten prüfen und den alten Geräteeintrag deaktivieren. Den Eintrag für die Rückkehr behalten. Nach dem Neustart eine neue Anlage einrichten. Bestehende ClimatIQ-Anlagen mit Komfortsensoren können direkt aktualisiert werden.
 
 1. **App** auf Home Assistant OS unter **Einstellungen → Apps → App installieren → ⋮ → Repositories** direkt `https://github.com/kreativmonkey/climatiq` hinzufügen, ClimatIQ installieren und starten. Version 0.3.0 enthält `repository.yaml` im Repository-Root. Die Installation erfolgt direkt aus dem Hauptbranch. [Repository hinzufügen](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fkreativmonkey%2Fclimatiq).
 2. **Integration** im Marketplace als benutzerdefiniertes Repository `https://github.com/kreativmonkey/climatiq` mit Typ **Integration** hinzufügen und installieren. Danach Home Assistant neu starten. Alternativ `custom_components/climatiq` aus dem Repository vollständig nach `<config>/custom_components/climatiq` kopieren und Home Assistant neu starten. Ein ZIP-Archiv ist nicht erforderlich.
@@ -37,6 +39,14 @@ Für eine einzelne Anlagenkarte stattdessen `type: custom:climatiq-system-card` 
 **Heizvorschau.** Die optionale Vorschau berechnet pro Abruf einen einzelnen Schritt des Raumreglers. Als Ziel dient die Mitte des Komfortbereichs. Sie nutzt aktuelle Messungen, Gerätegrenzen und das gemeldete Raster. Bei Kühlung oder unklarem Betriebsmodus eines Innengeräts wird die Heizvorschau der ganzen Anlage gesperrt. Die Vorschau schaltet nichts, hat keinen dauerhaften Lernstand und kann vom laufenden Regler mit Zeitplan, bestätigten Stellschritten und individuellen Grenzen abweichen.
 
 Die Abtauschätzung bezieht sich auf ein gemeinsames Außengerät. Sie kann auf mehreren Karten erscheinen und darf nicht addiert werden. Ohne Temperatur keine Schätzung, ohne Feuchtemessung konservative Annahme. Der Ansatz berücksichtigt keine tatsächliche Verdichterlaufzeit. `show_defrost: false` blendet den Hinweis aus.
+
+## Beobachten und vergleichen
+
+Bei der Einrichtung oder unter **Neu konfigurieren** den **Schattenbetrieb** auswählen. Native Regelung ausschalten und den AppDaemon-Statussensor leer lassen. Der vorhandene Regler bleibt zuständig. ClimatIQ fragt alle 30 Sekunden die Heizentscheidung der App ab. Der Schattenbetrieb erzeugt keine Stellbefehle und sperrt Plus, Minus und Rückgabe auf der Karte. Komfortrückmeldungen bleiben verfügbar.
+
+Die Attribute des Komfortsensors zeigen den beobachteten Sollwert (`shadow_observed_c`), den vorgeschlagenen neuen Wert (`shadow_setpoint_c`), die Änderung mit Vorzeichen (`shadow_step_c`) und die wirksame Schrittweite (`control_step_c`). Der Status `waiting` bedeutet, dass weitere Messungen fehlen. `blocked` steht für ein gesperrtes Gerät, zum Beispiel bei ausgeschalteter Heizung oder veraltetem Raumfühler. Bei `hold` ist für dieses Gerät kein Schritt vorgesehen. `proposed` zeigt einen Vorschlag, `unavailable` eine fehlende oder verworfene Antwort. Die Vorschläge sind Momentaufnahmen. Gerätebestätigungen, manuelle Pausen und die Wartezeit nach einem Befehl werden hier nicht simuliert.
+
+**Auto** folgt der gemeldeten Schrittweite von 0,5 oder 1 K. Bei Geräten, die halbe Grad runden, lässt sich pro Innengerät 1 K auswählen. Im nativen Betrieb zeigt `last_readback` die letzte Anforderung und die Rückmeldung an. Eine Abweichung pausiert den Regler und ändert die Schrittweite nicht eigenmächtig.
 
 ## Optionale native Heizregelung
 

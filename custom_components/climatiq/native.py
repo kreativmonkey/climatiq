@@ -99,6 +99,82 @@ def _safe_step(profile, command):
     return False
 
 
+def input_snapshot(hass, units):
+    """Include report times so even a same-value refresh invalidates a decision."""
+    return tuple(
+        (state, state.last_reported) if (state := hass.states.get(entity)) else None
+        for unit in units
+        for entity in (unit["climate"], unit["temperature"])
+        if entity
+    )
+
+
+def fresh_temperature(hass, unit):
+    sensor = hass.states.get(unit["temperature"]) if unit.get("temperature") else None
+    return bool(
+        sensor
+        and sensor.attributes.get("unit_of_measurement") == "°C"
+        and 0 <= (dt_util.utcnow() - sensor.last_reported).total_seconds() <= 300
+    )
+
+
+async def shadow_assessment(hass, config, profiles, outdoor, snapshot):
+    """Ask the real planner what it would do, without a store or service relay."""
+    units = []
+    results = []
+    conflict = any(profile["mode"] == "other" for profile in profiles)
+    for unit, profile in zip(config["units"], profiles, strict=True):
+        device = hass.states.get(unit["climate"])
+        blocked = (
+            conflict
+            or hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS
+            or not fresh_temperature(hass, unit)
+            or not _eligible(profile, device)
+        )
+        samples = profile["samples"]
+        ready = bool(
+            samples and any(samples[-1][0] + 60 <= age <= 600 for age, _ in samples)
+        )
+        units.append({**profile, "blocked": blocked or not ready})
+        results.append(
+            {
+                "shadow_control": True,
+                "shadow_state": "blocked"
+                if blocked
+                else "hold"
+                if ready
+                else "waiting",
+                "shadow_observed_c": profile["setpoint_c"],
+                "shadow_setpoint_c": None,
+                "shadow_step_c": None,
+                "control_step_c": profile["step_c"],
+            }
+        )
+    try:
+        command = await control(
+            hass,
+            config["url"],
+            {"units": units, "outdoor_c": outdoor, "request_id": uuid4().hex},
+        )
+        if snapshot != input_snapshot(hass, config["units"]):
+            raise BackendError
+        if command is not None:
+            index = command["index"]
+            if not _safe_step(units[index], command) or not fresh_temperature(
+                hass, config["units"][index]
+            ):
+                raise BackendError
+            results[index].update(
+                shadow_state="proposed",
+                shadow_setpoint_c=command["to_c"],
+                shadow_step_c=command["to_c"] - command["from_c"],
+            )
+    except BackendError:
+        for result in results:
+            result["shadow_state"] = "unavailable"
+    return results
+
+
 class NativeControl:
     """Only HA owns entity IDs, manual overrides, persistence and service calls."""
 
@@ -146,17 +222,7 @@ class NativeControl:
         )
 
     def snapshot(self):
-        return (
-            self.revision,
-            tuple(
-                (state, state.last_reported)
-                if (state := self.hass.states.get(entity))
-                else None
-                for unit in self.units
-                for entity in (unit["climate"], unit["temperature"])
-                if entity
-            ),
-        )
+        return self.revision, input_snapshot(self.hass, self.units)
 
     @callback
     def _changed(self, event):
@@ -189,6 +255,25 @@ class NativeControl:
         expired = expected and now >= dt_util.parse_datetime(pending["expires"])
         if settings is None and not expired:
             return False
+        if expected and (expired or settings != old or settings == pending["settings"]):
+            confirmed = not expired and settings == pending["settings"]
+            self.data.setdefault("readback", {})[entity] = {
+                "requested_c": pending["settings"][1],
+                "observed_c": settings[1] if settings else None,
+                "result": "confirmed"
+                if confirmed
+                else "timeout"
+                if expired
+                else "changed",
+                "at": now.isoformat(),
+            }
+            if not confirmed:
+                _LOGGER.warning(
+                    "Heating step unconfirmed for %s (requested %s, observed %s). Pausing control",
+                    entity,
+                    pending["settings"][1],
+                    settings[1] if settings else None,
+                )
         if expected and not expired and settings == pending["settings"]:
             self.data["pending"] = None
         elif expired or (old is not None and settings != old):
@@ -268,12 +353,7 @@ class NativeControl:
         return True
 
     def _fresh(self, index):
-        sensor = self.hass.states.get(self.units[index]["temperature"])
-        return (
-            sensor
-            and sensor.attributes.get("unit_of_measurement") == "°C"
-            and 0 <= (dt_util.utcnow() - sensor.last_reported).total_seconds() <= 300
-        )
+        return fresh_temperature(self.hass, self.units[index])
 
     async def cycle(self, profiles, outdoor, snapshot):
         if not self.running or not self._compatible() or snapshot != self.snapshot():

@@ -5,6 +5,7 @@ from pathlib import Path
 from homeassistant.components import frontend
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.const import Platform
+from homeassistant.exceptions import ConfigEntryError
 
 DOMAIN = "climatiq"
 PLATFORMS = [Platform.SENSOR]
@@ -24,7 +25,18 @@ async def async_setup(hass, config):
     return True
 
 
+def legacy_entry(entry):
+    """The original device integration used the same domain and schema version."""
+    return "units" not in entry.data and "devices" in entry.data
+
+
 async def async_setup_entry(hass, entry):
+    if legacy_entry(entry):
+        raise ConfigEntryError(
+            "This entry belongs to the retired device integration. Disable it and add a new ClimatIQ system. Its original settings are preserved.",
+            translation_domain=DOMAIN,
+            translation_key="legacy_entry",
+        )
     from .coordinator import ClimatIQCoordinator
 
     coordinator = ClimatIQCoordinator(hass, entry)

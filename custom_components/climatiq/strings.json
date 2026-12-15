@@ -4,7 +4,7 @@
     "step": {
       "user": {
         "title": "Set up an installation",
-        "description": "Choose all indoor units connected to one outdoor unit. If exactly one ClimatIQ app is installed, its address is suggested. Setup starts in monitoring mode. Leave the legacy status sensor empty for a new installation.",
+        "description": "Select the indoor units connected to one outdoor unit. Leave the legacy status sensor empty for a new installation. Shadow control calculates proposals without sending commands. It disables manual adjustments on the card and hand-back. Leave native control and AppDaemon coupling off for this mode.",
         "data": {
           "url": "Backend URL",
           "name": "Installation name",
@@ -12,32 +12,35 @@
           "outdoor_temperature": "Outdoor temperature sensor (optional)",
           "outdoor_humidity": "Outdoor humidity sensor (optional)",
           "controller_status": "Legacy AppDaemon status sensor (optional)",
-          "enable_preview": "Show heating preview (no device commands)"
+          "enable_preview": "Show backend heating preview (calculation only)",
+          "shadow_control": "Shadow control (no device writes)"
         }
       },
       "room": {
         "title": "Indoor unit {current} of {total}",
-        "description": "{climate} ({entity_id}) · Check the room sensor and comfort range in °C. Without a sensor, the card shows the indoor unit reading. Automatic heating control requires an external room sensor in °C and limits between 16 and 28 °C.",
+        "description": "{climate} ({entity_id}) · Choose comfort limits in °C and an external room sensor. Without a room sensor, only monitoring is available. Heating control requires limits between 16 and 28 °C. Auto follows the reported step. Select 1 K if the unit rounds half degrees.",
         "data": {
           "temperature": "Room temperature sensor (optional)",
           "min_c": "Minimum comfortable temperature (°C)",
           "max_c": "Maximum comfortable temperature (°C)",
           "climate": "Indoor unit (including renamed entities)",
-          "remove": "Remove this indoor unit from the installation"
+          "remove": "Remove this indoor unit from the installation",
+          "step_override_c": "Device setpoint step"
         }
       },
       "reconfigure": {
         "title": "Reconfigure system",
-        "description": "Select only additional units here. Edit, remap or remove existing units in the next step. Native heating control changes device setpoints. Leave the legacy status sensor empty and disable other controllers before you confirm.",
+        "description": "Select additional units here. Edit or remove existing units in the next step. Native heating control changes device setpoints. Shadow control calculates proposals without sending commands. It disables manual adjustments on the card and hand-back. Leave native control and AppDaemon coupling off for this mode.",
         "data": {
           "url": "Backend URL",
           "name": "Installation name",
           "outdoor_temperature": "Outdoor temperature sensor (optional)",
           "outdoor_humidity": "Outdoor humidity sensor (optional)",
           "controller_status": "Legacy AppDaemon status sensor (optional)",
-          "enable_preview": "Show heating preview (no device commands)",
+          "enable_preview": "Show backend heating preview (calculation only)",
           "climate": "Additional indoor units (optional)",
-          "native_control": "Enable native heating control (opt-in, actual device control)"
+          "native_control": "Enable native heating control (opt-in, actual device control)",
+          "shadow_control": "Shadow control (no device writes)"
         }
       },
       "native_confirm": {
@@ -63,12 +66,18 @@
       "native_comfort_range": "Native heating control requires 16 °C ≤ minimum < maximum ≤ 28 °C.",
       "native_external_temperature": "Select an external room sensor with the temperature device class and a valid finite reading in °C. The outdoor temperature sensor cannot be used.",
       "native_device_profile": "The indoor unit must be available and support a single temperature setpoint. Valid device limits (minimum < maximum) in °C and a step of 0.5 or 1 °C are required.",
-      "native_confirmation_required": "Explicitly confirm that all other controllers for these devices are disabled."
+      "native_confirmation_required": "Explicitly confirm that all other controllers for these devices are disabled.",
+      "shadow_controller_conflict": "Shadow control requires native control to be off and no AppDaemon status sensor to be selected. Choose only one control mode.",
+      "invalid_step_override": "Select Auto or 1 °C.",
+      "invalid_control_grid": "The device needs valid temperature limits and a reported step of 0.5 or 1 °C. The effective grid must be aligned at the device minimum and allow at least one full step. With a 1 °C override, the minimum must be a whole Celsius degree."
     },
     "abort": {
       "duplicate_climate": "An indoor unit was assigned to another ClimatIQ entry during setup. Start setup again.",
       "reconfigure_successful": "The system has been updated.",
-      "native_not_requested": "Native heating control has not been prepared through reconfiguration. Start reconfiguration again."
+      "native_not_requested": "Native heating control has not been prepared through reconfiguration. Start reconfiguration again.",
+      "shadow_controller_conflict": "Shadow control requires native control to be off and no AppDaemon status sensor to be selected. Choose only one control mode.",
+      "invalid_control_grid": "The device grid is no longer valid. Check its limits and step, then restart setup. Changes have not been saved.",
+      "legacy_entry": "This entry belongs to the earlier device integration. Disable it and add a new ClimatIQ system. Your previous settings are preserved."
     }
   },
   "entity": {
@@ -121,6 +130,17 @@
         "too_loud": "Too loud",
         "draft": "Draft"
       }
+    },
+    "control_step": {
+      "options": {
+        "auto": "Auto (reported step)",
+        "1.0": "1 °C (whole degrees only)"
+      }
+    }
+  },
+  "exceptions": {
+    "legacy_entry": {
+      "message": "This entry belongs to the earlier device integration. Disable it and add a new ClimatIQ system. Your previous settings are preserved."
     }
   }
 }

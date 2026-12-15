@@ -13,8 +13,9 @@ from homeassistant.components.climate import ClimateEntityFeature
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, UnitOfTemperature
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import device_registry as dr, entity_registry as er, selector
+from homeassistant.util.unit_conversion import TemperatureConverter
 
-from . import DOMAIN
+from . import DOMAIN, legacy_entry
 from .api import BackendError, check_backend, normalize_url, suggest_url
 
 
@@ -98,6 +99,8 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_reconfigure(self, user_input=None) -> FlowResult:
         """Keep indoor unit identities stable when revising measurements."""
         self._existing = self._get_reconfigure_entry()
+        if legacy_entry(self._existing):
+            return self.async_abort(reason="legacy_entry")
         return await self.async_step_user(user_input)
 
     async def async_step_user(
@@ -133,6 +136,11 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if not self._is_controller_status(user_input.get("controller_status")):
                 errors["controller_status"] = "invalid_controller_status"
             native_control = bool(existing and user_input.get("native_control", False))
+            shadow_control = user_input.get("shadow_control", False)
+            if shadow_control and (
+                native_control or user_input.get("controller_status") is not None
+            ):
+                errors["shadow_control"] = "shadow_controller_conflict"
             if native_control:
                 if user_input.get("controller_status") is not None:
                     errors["controller_status"] = "native_controller_conflict"
@@ -156,6 +164,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         "outdoor_humidity": user_input.get("outdoor_humidity"),
                         "controller_status": user_input.get("controller_status"),
                         "enable_preview": user_input.get("enable_preview", False),
+                        "shadow_control": shadow_control,
                     }
                     if existing:
                         self._data["native_control"] = native_control
@@ -187,6 +196,9 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             selector.EntitySelectorConfig(domain="sensor")
         )
         fields[vol.Optional("enable_preview", default=False)] = (
+            selector.BooleanSelector()
+        )
+        fields[vol.Optional("shadow_control", default=False)] = (
             selector.BooleanSelector()
         )
         if existing:
@@ -251,35 +263,45 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             max_c = float(user_input.get("max_c", template.get("max_c", math.nan)))
             if not math.isfinite(min_c) or not math.isfinite(max_c) or min_c >= max_c:
                 errors["min_c"] = "invalid_range"
+            # Missing input preserves an existing override. Explicit Auto clears it.
+            override = user_input.get(
+                "step_override_c",
+                "1.0" if template.get("step_override_c") == 1.0 else "auto",
+            )
+            unit = {
+                **template,
+                "climate": climate,
+                "temperature": temperature,
+                "min_c": min_c,
+                "max_c": max_c,
+            }
+            unit.pop("step_override_c", None)
+            if override == "1.0":
+                unit["step_override_c"] = 1.0
+            elif override != "auto":
+                errors["step_override_c"] = "invalid_step_override"
             if self._data.get("native_control", False):
-                errors.update(
-                    self._native_unit_errors(
-                        {
-                            "climate": climate,
-                            "temperature": temperature,
-                            "min_c": min_c,
-                            "max_c": max_c,
-                        }
-                    )
-                )
+                errors.update(self._native_unit_errors(unit))
+            if self._data.get("native_control") or self._data.get("shadow_control"):
+                if not self._valid_control_grid(unit):
+                    errors["step_override_c"] = "invalid_control_grid"
             if not self._existing and set(self._climates) & self._used_climates():
                 return self.async_abort(reason="duplicate_climate")
             if not errors:
-                self._units.append(
-                    {
-                        **template,
-                        "climate": climate,
-                        "temperature": temperature,
-                        "min_c": min_c,
-                        "max_c": max_c,
-                    }
-                )
+                self._units.append(unit)
                 self._room_index += 1
                 return await self._async_advance()
 
         schema = vol.Schema(
             {
                 vol.Optional("temperature"): _sensor_selector("temperature"),
+                vol.Optional("step_override_c"): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=["auto", "1.0"],
+                        mode=selector.SelectSelectorMode.DROPDOWN,
+                        translation_key="control_step",
+                    )
+                ),
                 (
                     vol.Optional("min_c") if retained else vol.Required("min_c")
                 ): selector.NumberSelector(
@@ -322,6 +344,9 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             elif (temperature := self._suggest_temperature(climate)) is not None:
                 suggestions["temperature"] = temperature
+            suggestions["step_override_c"] = (
+                "1.0" if template.get("step_override_c") == 1.0 else "auto"
+            )
         state = self.hass.states.get(climate)
         return self.async_show_form(
             step_id="room",
@@ -344,6 +369,36 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if self._data.get("native_control", False):
             return await self.async_step_native_confirm()
         return self._async_finish()
+
+    def _valid_control_grid(self, unit: dict[str, Any]) -> bool:
+        """Use a Celsius grid anchored at the device minimum, like the backend."""
+        climate = self.hass.states.get(unit["climate"])
+        if climate is None:
+            return False
+        attrs = climate.attributes
+        low, high = attrs.get("min_temp"), attrs.get("max_temp")
+        reported_step = attrs.get("target_temp_step")
+        if (
+            any(
+                type(value) not in (int, float) or not math.isfinite(value)
+                for value in (low, high, reported_step)
+            )
+            or reported_step <= 0
+        ):
+            return False
+        scale = self.hass.config.units.temperature_unit
+        low = TemperatureConverter.convert(low, scale, UnitOfTemperature.CELSIUS)
+        high = TemperatureConverter.convert(high, scale, UnitOfTemperature.CELSIUS)
+        reported_step = (
+            reported_step / 1.8
+            if scale == UnitOfTemperature.FAHRENHEIT
+            else reported_step
+        )
+        step = unit.get("step_override_c", reported_step)
+        # An override may coarsen a valid profile, not invent missing device data.
+        if reported_step not in (0.5, 1) or step not in (0.5, 1):
+            return False
+        return high - low >= step and low % step == 0
 
     def _native_unit_errors(self, unit: dict[str, Any]) -> dict[str, str]:
         """Require usable external Celsius readings and a supported device profile."""
@@ -372,7 +427,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         attrs = climate.attributes if climate else {}
         features = attrs.get("supported_features")
         device_low, device_high = attrs.get("min_temp"), attrs.get("max_temp")
-        step = attrs.get("target_temp_step")
+        step = unit.get("step_override_c", attrs.get("target_temp_step"))
         if (
             climate is None
             or climate.state in (STATE_UNKNOWN, STATE_UNAVAILABLE)
@@ -439,6 +494,14 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def _async_finish(self) -> FlowResult:
         """Persist once; setup itself never sends device commands."""
+        if self._data.get("shadow_control") and (
+            self._data.get("native_control")
+            or self._data.get("controller_status") is not None
+        ):
+            return self.async_abort(reason="shadow_controller_conflict")
+        if self._data.get("native_control") or self._data.get("shadow_control"):
+            if any(not self._valid_control_grid(unit) for unit in self._units):
+                return self.async_abort(reason="invalid_control_grid")
         data = {**self._data, "units": self._units}
         if self._existing:
             return self.async_update_reload_and_abort(

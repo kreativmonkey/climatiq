@@ -138,6 +138,38 @@ async def exercise_control(hass, entry, backend, sensor_id):
 
     hass.services.async_register("climate", "set_temperature", apply)
     flow = hass.config_entries.flow
+    shadow = await flow.async_init(
+        "climatiq",
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "entry_id": entry.entry_id,
+        },
+    )
+    key = shadow["flow_id"]
+    await flow.async_configure(
+        key, {"url": backend, "name": "Shadow", "shadow_control": True}
+    )
+    end = await flow.async_configure(
+        key,
+        {
+            "temperature": "sensor.room",
+            "min_c": 20,
+            "max_c": 23,
+            "step_override_c": "auto",
+        },
+    )
+    assert end["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    coordinator = entry.runtime_data
+    assert coordinator.native is None
+    samples = coordinator.samples["climate.test"]
+    samples.appendleft((samples[-1][0] - timedelta(minutes=2), 19.0))
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    attrs = hass.states.get(sensor_id).attributes
+    assert attrs["shadow_state"] == "proposed" and attrs["shadow_setpoint_c"] == 22.5
+    assert not writes
+    print("OK: shadow planner proposed 22.5 without writing")
     result = await flow.async_init(
         "climatiq",
         context={

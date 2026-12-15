@@ -10,7 +10,7 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 - **You're in control.** Manual changes pause native heating control for 30 minutes. Resume earlier from the room card.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · 0.3.0** &nbsp; Setup starts in monitoring mode. Automatic control is opt-in and intended for supervised testing.
+**Experimental · Integration 0.4.0 · App 0.3.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 ## Get started
 
@@ -23,6 +23,8 @@ Use Home Assistant OS with Apps on an amd64 or aarch64 host. Your indoor units m
 Confirm the repository, find **ClimatIQ** under **Settings → Apps**, then install and start it. The app includes the heating planner and command checks. It needs no Home Assistant token.
 
 ### 2. Install the integration
+
+> **Coming from the earlier device integration?** The retired `ha-climatiq` component uses the same folder and domain. Back up Home Assistant and the old files, check dependencies and disable the old entry before installing. Keep it disabled for rollback. Create a fresh system after the restart. Existing installations of the ClimatIQ hub with room comfort sensors can update in place.
 
 [![Open ClimatIQ in Home Assistant Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=kreativmonkey&repository=climatiq&category=integration)
 
@@ -43,12 +45,20 @@ strategy:
   type: custom:climatiq
 ```
 
+## Compare the planner with your current controller
+
+Select **Shadow control** during setup or reconfiguration. Leave native control and the legacy status sensor off. The integration requests the same heating decision as native control every 30 seconds. It never dispatches that decision or opens a manual pause. The room card disables temperature adjustments and hand-back. Comfort feedback stays available.
+
+Use the room sensor's history to compare the actual setpoint (`shadow_observed_c`) with a proposed change (`shadow_setpoint_c`, signed difference in `shadow_step_c`). `control_step_c` shows the configured resolution. Proposals are independent snapshots. They can repeat while waiting for the actual room conditions to change. Shadow mode does not simulate device acknowledgements, manual overrides or cooldowns. A proposal is not evidence of energy savings.
+
+**Auto** follows the indoor unit's reported step, typically 0.5 K. If a device rounds half degrees, choose **1 K** for that unit. Native control records the last requested and observed values under `last_readback` and pauses on a mismatch. A single unexpected reading does not change the setting.
+
 ## Try heating control
 
 Start by checking the readings and recording comfort feedback. Feedback stays in Home Assistant and does not change temperatures or train a model yet. The optional heating preview runs a separate simulation and can differ from actual commands.
 
 1. Verify that each indoor unit accepts its advertised **0.5 or 1 °C** step. Choose a separate room temperature sensor for each controlled room and use Celsius in Home Assistant.
-2. Disable other controllers for these units. Open **Settings → Devices & services → ClimatIQ → Reconfigure**, enable native heating control and confirm the device list.
+2. Disable other controllers for these units. Open **Settings → Devices & services → ClimatIQ → Reconfigure**, turn off shadow control, enable native heating control and confirm the device list.
 3. Observe the first adjustments. ClimatIQ changes only units already in **Heat** mode. It never switches power, mode or fan speed. A conflicting mode blocks the entire group.
 
 The app requires a sustained deviation and checks the temperature trend. Home Assistant checks the response against current device state, sends at most one step per outdoor unit every 15 minutes and watches for confirmation. Reconfigure again to disable control.

@@ -31,6 +31,9 @@
       feedbackFailed: "Feedback nicht gespeichert. Bitte erneut versuchen.",
       automation: "Automatik", disconnected: "Nicht verbunden", paused: "Manuell pausiert", excluded: "Zum Schutz ausgeschlossen",
       preview: "Heizvorschau ohne Schaltung", noPreview: "Kein Sollwertvorschlag", conflict: "Betriebsarten der Anlage prüfen",
+      shadow: "Schattenregelung", shadowWaiting: "Wartet auf Messwerte", shadowBlocked: "Gesperrt",
+      shadowHold: "Sollwert halten", shadowProposed: "Änderung vorgeschlagen", shadowUnavailable: "Nicht verfügbar",
+      shadowTarget: "Vorschau-Sollwert", shadowNote: "Nur Vorschau. Der echte Gerätesollwert bleibt unverändert.",
       automationBlocked: "Gesperrt", active: "Aktiv", automationUnknown: "Unbekannt", until: "bis",
       resume: "Zurück zur Automatik", resumed: "Rückgabe an die Automatik bestätigt.",
       resumeFailed: "Rückgabe nicht bestätigt. Bitte Status prüfen und erneut versuchen."
@@ -62,6 +65,9 @@
       feedbackFailed: "Feedback not saved. Please try again.",
       automation: "Automation", disconnected: "Not connected", paused: "Paused", excluded: "Excluded",
       preview: "Heating preview only", noPreview: "No proposed setpoint", conflict: "Check system operating modes",
+      shadow: "Shadow control", shadowWaiting: "Waiting for readings", shadowBlocked: "Blocked",
+      shadowHold: "Hold setpoint", shadowProposed: "Change proposed", shadowUnavailable: "Unavailable",
+      shadowTarget: "Preview setpoint", shadowNote: "Preview only. The actual device setpoint remains unchanged.",
       automationBlocked: "Blocked", active: "Active", automationUnknown: "Unknown", until: "until",
       resume: "Return to automation", resumed: "Return to automation confirmed.",
       resumeFailed: "Return not confirmed. Check the status and try again."
@@ -234,7 +240,7 @@
       const unitValid = unit === "°C" || unit === "°F";
       const step = finite(device.target_temp_step) && device.target_temp_step > 0
         ? device.target_temp_step : NaN;
-      const canAdjust = !!attrs.climatiq_system && sensor?.state !== "unavailable" && !!climate && ["heat", "cool"].includes(climate.state) &&
+      const canAdjust = attrs.shadow_control !== true && !!attrs.climatiq_system && sensor?.state !== "unavailable" && !!climate && ["heat", "cool"].includes(climate.state) &&
         Number.isInteger(device.supported_features) && (device.supported_features & 1) !== 0 &&
         unitValid && finite(device.temperature) && finite(device.min_temp) && finite(device.max_temp) &&
         device.min_temp < device.max_temp && finite(step) && step > 0 &&
@@ -261,6 +267,7 @@
       const labels = TEXT[de ? "de" : "en"];
       this.lang = de ? "de" : "en";
       const model = this._model();
+      const shadow = model.attrs.shadow_control === true;
       const number = value => new Intl.NumberFormat(this.lang, { maximumFractionDigits:2 }).format(value);
       const temp = (value, unit) => finite(value) && ["°C", "°F"].includes(unit) ? `${number(value)} ${unit}` : "—";
       const displayUnit = this._hass?.config?.unit_system?.temperature === "°F" ? "°F" : "°C";
@@ -274,7 +281,7 @@
         button.setAttribute("aria-disabled", String(this._pending || !canFeedback));
       }
       const automation = model.attrs.automation_state;
-      this._el.preview.hidden = !model.attrs.preview_reason || model.state === "unavailable";
+      this._el.preview.hidden = shadow || !model.attrs.preview_reason || model.state === "unavailable";
       const forecast = finite(model.attrs.preview_c) ? comfort(model.attrs.preview_c) :
         model.attrs.preview_reason === "mode_conflict" ? labels.conflict : labels.noPreview;
       set("preview", labels.preview + ": " + forecast);
@@ -286,8 +293,20 @@
       set("automation", `${labels.automation}: ${stateLabel}` +
         (automation === "paused" && validPause ? ` · ${labels.until} ${new Intl.DateTimeFormat(this.lang,
           {dateStyle:"short", timeStyle:"short"}).format(new Date(pause))}` : ""));
-      this._el.resume.hidden = automation !== "paused";
-      this._el.resume.setAttribute("aria-disabled", String(this._pending || !canFeedback || !validPause));
+      if (shadow) {
+        const shadowState = model.state !== "unavailable" &&
+          ["waiting", "blocked", "hold", "proposed"].includes(model.attrs.shadow_state)
+          ? model.attrs.shadow_state : "unavailable";
+        const shadowLabel = ({waiting:labels.shadowWaiting, blocked:labels.shadowBlocked,
+          hold:labels.shadowHold, proposed:labels.shadowProposed})[shadowState] || labels.shadowUnavailable;
+        const target = shadowState === "unavailable" ? "—" : comfort(model.attrs.shadow_setpoint_c);
+        const step = model.attrs.shadow_step_c;
+        const delta = finite(step) && ["hold", "proposed"].includes(shadowState)
+          ? ` (${step > 0 ? "+" : ""}${number(displayUnit === "°F" ? step * 9 / 5 : step)} ${displayUnit})` : "";
+        set("automation", `${labels.shadow}: ${shadowLabel} · ${labels.shadowTarget}: ${target}${delta}`);
+      }
+      this._el.resume.hidden = shadow || automation !== "paused";
+      this._el.resume.setAttribute("aria-disabled", String(shadow || this._pending || !canFeedback || !validPause));
       set("name", String(model.device.friendly_name || model.attrs.system_name || labels.name));
       set("room", comfort(model.state === "unavailable" ? null : model.attrs.room_c));
       this._el.room.setAttribute("aria-label", `${labels.room}: ${comfort(model.state === "unavailable" ? null : model.attrs.room_c)}`);
@@ -314,18 +333,22 @@
       set("humidity", labels.humidity);
 
       for (const id of ["separate", "blocked", "more"]) set(id, labels[id]);
+      if (shadow) set("separate", labels.shadowNote);
       set("manual", model.attrs.native_control ? labels.nativeManual : labels.manual);
+      this._el.manual.hidden = shadow;
       set("targetLabel", labels.target);
       set("target", temp(model.device.temperature, model.unit));
       set("mode", labels[model.climate?.state] || labels.other);
       set("limits", model.canAdjust ? `${labels.limits}: ${temp(model.device.min_temp, model.unit)} – ${temp(model.device.max_temp, model.unit)} · ${labels.step}: ${temp(model.step, model.unit)}` : "");
       this._el.limits.hidden = !model.canAdjust;
-      this._el.blocked.hidden = model.canAdjust;
+      this._el.blocked.hidden = shadow || model.canAdjust;
       this._el.minus.setAttribute("aria-label", labels.less);
       this._el.plus.setAttribute("aria-label", labels.plus);
 
       this._el.minus.setAttribute("aria-disabled", String(this._pending || this._next(model, -1) === null));
       this._el.plus.setAttribute("aria-disabled", String(this._pending || this._next(model, 1) === null));
+      this._el.minus.disabled = shadow;
+      this._el.plus.disabled = shadow;
       this._el.more.setAttribute("aria-disabled", String(!model.climate));
       const rate = model.attrs.defrost_per_hour;
       set("forecast", labels.forecast);
@@ -348,7 +371,7 @@
         if (!["too_cold", "too_warm", "comfortable", "too_loud", "draft"].includes(kind)) return;
         data.feedback = kind;
       } else if (service === "resume") {
-        if (attrs.automation_state !== "paused" || typeof attrs.pause_until !== "string" ||
+        if (attrs.shadow_control === true || attrs.automation_state !== "paused" || typeof attrs.pause_until !== "string" ||
             !/^\d{4}-\d{2}-\d{2}T/.test(attrs.pause_until) || !Number.isFinite(Date.parse(attrs.pause_until))) return;
         data.pause_until = attrs.pause_until;
       } else return;
@@ -370,6 +393,7 @@
     async _adjust(direction) {
       if (this._pending) return;
       const model = this._model();
+      if (model.attrs.shadow_control === true) return;
       const temperature = this._next(model, direction);
       if (temperature === null || typeof this._hass?.callService !== "function") return;
       const generation = this._generation;

@@ -359,3 +359,25 @@ async def test_mismatched_response_id_never_accepted(hass, plant):
         await refresh(hass, entry)
     assert writes == []
     assert entry.runtime_data.native.status(CLIMATE)[0] == "disconnected"
+
+
+async def test_unexpected_rounding_is_visible_without_changing_resolution(hass, plant):
+    entry, writes, _ = plant
+    seed(entry)
+    await refresh(hass, entry)
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23})
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    controller = entry.runtime_data.native
+    result = (await controller.store.async_load())["readback"][CLIMATE]
+    assert (result["requested_c"], result["observed_c"], result["result"]) == (
+        22.5,
+        23,
+        "changed",
+    )
+    assert controller.status(CLIMATE)[0] == "paused"
+    sensor = next(iter(hass.data["climatiq"]))
+    attrs = hass.states.get(sensor.entity_id).attributes
+    assert attrs["last_readback"] == result
+    assert attrs["control_step_c"] == 0.5
+    assert len(writes) == 1

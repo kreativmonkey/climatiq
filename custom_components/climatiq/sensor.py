@@ -45,7 +45,9 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
         self._index = index
         self.unit = unit
         self.climate = unit["climate"]
-        self.status_id = entry.data.get("controller_status")
+        self.status_id = (
+            None if coordinator.shadow else entry.data.get("controller_status")
+        )
         self.request = self.confirmation = None
         self._attr_unique_id = f"{entry.entry_id}_comfort_{unit.get('slot', index)}"
         self._attr_name = f"ClimatIQ {unit['climate'].split('.')[1]} comfort"
@@ -113,6 +115,10 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
     def extra_state_attributes(self):
         result = self.coordinator.data[self._index].copy()
         result.pop("comfort")
+        if self.coordinator.native:
+            result["last_readback"] = self.coordinator.native.data.get(
+                "readback", {}
+            ).get(self.climate)
         state, until = self.automation
         return {
             **result,
