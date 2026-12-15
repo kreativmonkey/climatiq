@@ -27,6 +27,7 @@ from homeassistant.util.unit_conversion import PowerConverter
 
 from . import DOMAIN
 from .metrics import daily_metrics
+from .monitoring import monitoring_metrics
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -169,6 +170,7 @@ class PowerMetric(PlantMetric):
 async def plant_metrics(hass, entry):
     """Keep control and room readings available even without Recorder."""
     entities = []
+    entities.extend(await monitoring_metrics(hass, entry))
     if entry.data.get("power_sensor"):
         entities.append(PowerMetric(entry))
     energy = entry.data.get("energy_sensor")
