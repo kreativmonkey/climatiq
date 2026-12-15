@@ -1,4 +1,4 @@
-# ClimatIQ
+# <img src="custom_components/climatiq/brand/icon.png" width="48" height="48" alt=""> ClimatIQ
 
 <img align="right" width="290" src="docs/ac/room-card.png" alt="Living room at 22.3 °C with an indicator inside the comfort range">
 

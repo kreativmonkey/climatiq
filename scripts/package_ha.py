@@ -9,6 +9,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
 COMPONENT = "custom_components/climatiq"
 INTEGRATION = (
+    "brand/icon.png",
+    "brand/icon@2x.png",
+    "brand/logo.png",
     "__init__.py",
     "actions.py",
     "native.py",
@@ -27,6 +30,8 @@ INTEGRATION = (
     "dashboard.yaml",
 )
 APP = (
+    "icon.png",
+    "logo.png",
     "Dockerfile",
     "config.yaml",
     "server.py",
@@ -55,6 +60,7 @@ def main():
         for path in (
             "README.md",
             "docs/ac/room-card.png",
+            "docs/ac/room-dialog.png",
             "docs/ac/INTEGRATION.md",
             "app/DOCS.md",
         ):
