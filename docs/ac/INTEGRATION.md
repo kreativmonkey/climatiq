@@ -1,11 +1,11 @@
-# ClimatIQ für Home Assistant · 0.2.0
+# ClimatIQ für Home Assistant · 0.3.0
 
-Entwicklungsstand für eine getrennte Testinstanz. Die Einrichtung schaltet keine Geräte. Die App liefert die Komfortbewertung und auf Wunsch eine Heizvorschau. Mit der Raumkarte kannst du eine Empfindung melden, den Gerätesollwert ändern oder eine Handpause beim verbundenen Regler beenden. Die letzten beiden Funktionen können die Heizung beeinflussen.
+Die Einrichtung aktiviert zunächst nur die Komfortbewertung. Optional gibt es eine schaltfreie Heizvorschau und eine separat freizugebende Heizregelung. Die App berechnet und validiert Heizschritte. Ausschließlich die HA-Integration sendet Stellbefehle. Ein HA-Token wird nicht benötigt. Mit der Raumkarte kannst du außerdem eine Empfindung melden, den Gerätesollwert ändern oder eine Handpause beenden.
 
 ## Installation in einer Testumgebung
 
-1. **Backend** auf Home Assistant OS: aus `climatiq-app.zip` den Ordner `climatiq` vollständig in das Verzeichnis für lokale Apps kopieren. Die App-Liste aktualisieren, ClimatIQ installieren und starten. Alternativ ein eigenes App-Repository mit dem gesamten Archivinhalt einschließlich `repository.yaml` verwenden. Der Quellordner `app/` allein enthält nicht das gemeinsam genutzte Abtaumodell.
-2. **Integration** aus `climatiq-integration.zip` installieren. Den Ordner `custom_components/climatiq` in das Konfigurationsverzeichnis kopieren. Home Assistant neu starten. Es gibt noch keinen Marketplace-Eintrag.
+1. **App** auf Home Assistant OS unter **Einstellungen → Apps → App installieren → ⋮ → Repositories** direkt `https://github.com/kreativmonkey/climatiq` hinzufügen, ClimatIQ installieren und starten. Version 0.3.0 enthält `repository.yaml` im Repository-Root. Die Installation erfolgt direkt aus dem Hauptbranch. [Repository hinzufügen](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fkreativmonkey%2Fclimatiq).
+2. **Integration** im Marketplace als benutzerdefiniertes Repository `https://github.com/kreativmonkey/climatiq` mit Typ **Integration** hinzufügen und installieren. Danach Home Assistant neu starten. Alternativ `custom_components/climatiq` aus dem Repository vollständig nach `<config>/custom_components/climatiq` kopieren und Home Assistant neu starten. Ein ZIP-Archiv ist nicht erforderlich.
 3. Unter **Einstellungen → Geräte & Dienste → Integration hinzufügen** ClimatIQ wählen. Bei genau einer installierten ClimatIQ-App schlägt der Assistent die interne URL vor. Der Nutzer bestätigt sie. Ohne Supervisor oder bei mehreren Treffern die Adresse des eigenen Backends angeben. Der Assistent prüft Erreichbarkeit und API-Version. Er installiert oder startet keine App.
 4. Pro Außengerät einen Eintrag anlegen. Bei Single-Split ein Innengerät wählen, bei Multi-Split alle angeschlossenen Innengeräte gemeinsam auswählen. Für weitere unabhängige Anlagen die Integration erneut hinzufügen. Ein Innengerät kann nur einer Anlage gehören. Die Auswahl der gemeinsamen Außeneinheit muss der Betreiber prüfen. Außenfühler für Temperatur und relative Feuchte sind optional.
 5. Je Innengerät Komfortgrenzen in °C angeben. Einen eindeutigen Temperaturfühler im selben HA-Bereich schlägt der Assistent vor. Bei mehreren Kandidaten selbst auswählen. Ohne separaten Fühler gilt die vom Innengerät gemeldete Temperatur, die vom Raumkomfort abweichen kann. Ist ein konfigurierter Sensor nicht verfügbar, bleibt der Wert unbekannt. Die App erhält nur Messwerte und Grenzen, keine Namen oder Entitäts-IDs.
@@ -21,7 +21,7 @@ strategy:
   type: custom:climatiq
 ```
 
-Alternativ eine einzelne Karte mit der tatsächlichen ID des von ClimatIQ angelegten Komfortsensors einfügen:
+Alternativ eine einzelne Karte mit der tatsächlichen ID des von ClimatIQ angelegten Komfortsensors einfügen.
 
 ```yaml
 type: custom:climatiq-card
@@ -38,30 +38,25 @@ Für eine einzelne Anlagenkarte stattdessen `type: custom:climatiq-system-card` 
 
 Die Abtauschätzung bezieht sich auf ein gemeinsames Außengerät. Sie kann auf mehreren Karten erscheinen und darf nicht addiert werden. Ohne Temperatur keine Schätzung, ohne Feuchtemessung konservative Annahme. Der Ansatz berücksichtigt keine tatsächliche Verdichterlaufzeit. `show_defrost: false` blendet den Hinweis aus.
 
-## Optionale Rückgabe an die Automatik
+## Optionale native Heizregelung
 
-Voraussetzung ist ein vorhandener, kompatibler Planer mit signierten Heizplänen und genau einem AppDaemon-Ausführer je Anlage. Der Planer ist kein Bestandteil der Pakete. Ohne diese Anbindung bleibt „Nicht verbunden“ korrekt. Die Rückmeldungen funktionieren unabhängig davon.
+Unter **Neu konfigurieren** die native Heizregelung aktivieren, den AppDaemon-Statussensor leer lassen und abschließend bestätigen, dass alle anderen Regler für diese Geräte deaktiviert sind. Erforderlich sind HA und Geräte in °C, externe Raumtemperatursensoren mit gültigen °C-Werten, Komfortgrenzen zwischen 16 und 28 °C sowie Geräte mit Einzeltemperatur, gemeldeten Grenzen und 0,5- oder 1-Grad-Raster.
 
-1. Konfiguration, Ausführer, Raumregler und Zustandsdatei sichern. Zuerst getrennt mit Testgeräten prüfen. Niemals einen zweiten Ausführer für dieselben Geräte starten. Bei mehreren Anlagen eigene IDs für Status, Modus und Szene sowie getrennte Zustandsdateien und Protokolle verwenden.
-2. Beide Python-Dateien aus `climatiq-executor.zip` gemeinsam verwenden. Unter `heads` müssen alle vom Plan abgedeckten Geräte explizit konfiguriert sein. Je Gerät `comfort_sensor` auf die tatsächliche ClimatIQ-Sensor-ID setzen. Beispiel für einen Ausschnitt aus einem bereits eingerichteten Ausführer:
+Die App plant je Abruf höchstens einen Sollwertschritt für die gesamte Anlage. Bei mehreren geeigneten Geräten hat die größte Abweichung Vorrang. Die Messwerte müssen mindestens 60 Sekunden auseinanderliegen und innerhalb der letzten zehn Minuten erfasst worden sein. Der jüngste darf höchstens fünf Minuten alt sein. Steigt die Temperatur bereits in Richtung Komfortbereich oder fällt sie entsprechend, wartet die Regelung. Sie erhöht den Sollwert höchstens bis zur oberen Komfortgrenze und senkt ihn höchstens bis zur unteren. Die HA-Integration verwaltet Pausen, Zustand und Gerätebestätigung, prüft die Antwort erneut und leitet ausschließlich `climate.set_temperature` weiter. Zwischen Stellversuchen liegen mindestens 15 Minuten. Die Regelung startet keine ausgeschalteten Geräte und ändert weder Betriebsart noch Lüfter. Kühlung oder ein unklarer Betriebsmodus eines Geräts sperrt Heizschritte für die gesamte Anlage. Bei fehlenden Voraussetzungen oder Backend-Ausfall erfolgen keine neuen Stellbefehle.
 
-```yaml
-status_entity: sensor.controller_a
-heads:
-  zone_1:
-    climate: climate.indoor_a
-    sensor: sensor.room_a
-    comfort_sensor: sensor.system_a_climatiq_indoor_a_comfort
-```
+Ein erkannter Handeingriff an Betriebsart, Sollwert oder Lüfter pausiert das betreffende Gerät für 30 Minuten. Fehlt die Bestätigung nach 90 Sekunden, pausiert die Regelung ebenfalls. „Zurück zur Automatik“ hebt nur die noch identische Pause nach dauerhafter Speicherung auf. Die Aktion schaltet nichts. Ein folgender regulärer Abruf prüft den nächsten Schritt. Zum Abschalten die native Heizregelung unter **Neu konfigurieren** deaktivieren. Bereits gesetzte Sollwerte bleiben bestehen.
 
-3. Bestehende Sonderfunktionen explizit zuordnen. `tv_head: true` gilt für höchstens ein Gerät mit Fernseher-Lüftergrenze, `strong_warm_anchor: true` für die bisherige stärkere Warmkorrektur und `legacy_night: true` für ältere Nachtpläne. Gerätebereich und Schrittweite prüfen. Dieser Ausführer unterstützt Heizbetrieb in °C mit 0,5- oder 1-Grad-Raster und dem bisherigen Lüfterprofil. Bei fehlender Schrittweite ist ein ausdrücklich eingestelltes, geprüftes `setpoint_step` erforderlich. Ein engeres reales Raster hat Vorrang vor den angezeigten Möglichkeiten des Geräts. Unpassende Befehle blockiert der Ausführer.
-4. Unter **Neu konfigurieren** den zugehörigen Statussensor auswählen. Nach einer Umbenennung beide Seiten prüfen. Bei einer Handpause zeigt die Karte das Ende an. „Zurück zur Automatik“ gibt nur diese Pause frei. Geräteschutz, andere Geräte und neuere Eingriffe bleiben erhalten. Die Aktion erfolgt nur bei gültigem aktivem Plan außerhalb der Wartung. Die Bestätigung bedeutet, dass der Ausführer die Pause dauerhaft aufgehoben hat. Der nächste reguläre Durchlauf berechnet den Stellbedarf. Es findet kein erzwungenes Aus- und Einschalten statt.
+Die bestehende Heizvorschau bleibt separat aktivierbar und schaltet auch bei eingeschalteter nativer Regelung selbst nichts. Ihr Vorschlag ist keine Ausführungsbestätigung.
 
-Bei fehlender Bestätigung nach zehn Sekunden den aktualisierten Status prüfen. Eine verlorene Antwort kann auch nach erfolgreicher Speicherung auftreten. Bei „Zum Schutz ausgeschlossen“ bleibt die Schutzfrist aktiv. Zum Rückbau die Kopplung im Assistenten lösen und den vorherigen Ausführer mit passender Konfiguration und Zustand wiederherstellen. Das Entfernen der Integration stoppt einen externen Regler nicht.
+## Migration von der AppDaemon-Brücke
+
+Die Kopplung an einen vorhandenen AppDaemon-Ausführer dient der Migration bestehender Anlagen und wird für die native Regelung nicht benötigt. Beide dürfen dieselben Geräte nicht gleichzeitig regeln. Für die Brücke je Kopf `comfort_sensor` explizit auf den ClimatIQ-Komfortsensor setzen und unter **Neu konfigurieren** den passenden Statussensor auswählen. Mehrere Anlagen benötigen getrennte Ausführer mit eigenen Status-, Modus- und Szenen-IDs sowie Zustandsdateien und Protokollen.
+
+„Zurück zur Automatik“ gibt beim kompatiblen Ausführer nur die identische aktive Pause unter einem gültigen Experimentplan außerhalb der Wartung frei. Schutzfristen bleiben erhalten. Der nächste reguläre Zyklus entscheidet über Stellbefehle. Bei fehlender Bestätigung nach zehn Sekunden den aktualisierten Status prüfen. Vor dem Wechsel zur nativen Regelung den externen Ausführer stoppen und die Statuskopplung lösen. Das Entfernen der Integration allein stoppt keinen externen Regler.
 
 ## Betrieb und Entfernen
 
-Alle 30 Sekunden erfolgt eine Bewertung je Anlage. Bei einem Ausfall wird der Komfortsensor nicht verfügbar. Nach wiederhergestellter Verbindung aktualisiert sich der Zustand. Unter **Neu konfigurieren** zusätzliche Geräte auswählen. Im Raumdialog lassen sich Geräte entfernen, nach Umbenennung neu zuordnen und Fühler und Grenzen ändern. Bestehende Sensor-IDs bleiben erhalten. Neue oder entfernte Geräte müssen auch im separaten Planer und Ausführer berücksichtigt werden.
+Alle 30 Sekunden erfolgt eine Bewertung je Anlage. Bei einem Ausfall wird der Komfortsensor nicht verfügbar. Nach wiederhergestellter Verbindung aktualisiert sich der Zustand. Unter **Neu konfigurieren** zusätzliche Geräte auswählen. Im Raumdialog lassen sich Geräte entfernen, nach Umbenennung neu zuordnen und Fühler und Grenzen ändern. Bestehende Sensor-IDs bleiben erhalten. Nur bei der alten AppDaemon-Brücke müssen Änderungen zusätzlich im externen Planer und Ausführer nachgeführt werden.
 
 Zum Entfernen Karten bzw. Testdashboard löschen, Integrationseinträge entfernen und danach die App stoppen. Bei manueller Installation den Ordner der Integration entfernen und Home Assistant neu starten. Bereits gesendete manuelle Sollwerte werden dadurch nicht zurückgestellt.
 

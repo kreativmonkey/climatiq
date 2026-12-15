@@ -17,6 +17,7 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 from homeassistant.util import dt as dt_util
 
 from .api import BackendError, assess, preview
+from .native import NativeControl
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -53,6 +54,9 @@ def _reading(hass, entity_id, *, climate=False, humidity=False):
 class ClimatIQCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry):
         self.feedback_lock = asyncio.Lock()
+        self.native = (
+            NativeControl(hass, entry) if entry.data.get("native_control") else None
+        )
         self.samples = {
             unit["climate"]: deque(maxlen=32) for unit in entry.data["units"]
         }
@@ -110,6 +114,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
 
     async def _async_update_data(self):
         config = self.config_entry.data
+        snapshot = self.native.snapshot() if self.native else None
+        now = dt_util.utcnow()
         humidity = _reading(self.hass, config["outdoor_humidity"], humidity=True)
         rooms = []
         for unit in config["units"]:
@@ -128,6 +134,11 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             "humidity_pct": humidity,
             "units": rooms,
         }
+        if config.get("enable_preview") or self.native:
+            profiles = [
+                self._profile(unit, room, now)
+                for unit, room in zip(config["units"], rooms, strict=True)
+            ]
         try:
             states, rate = await assess(self.hass, config["url"], payload)
         except BackendError as exc:
@@ -144,11 +155,6 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             for room, state in zip(rooms, states, strict=True)
         ]
         if config.get("enable_preview"):
-            now = dt_util.utcnow()
-            profiles = [
-                self._profile(unit, room, now)
-                for unit, room in zip(config["units"], rooms, strict=True)
-            ]
             try:
                 decisions = await preview(
                     self.hass,
@@ -160,5 +166,11 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             for result, decision in zip(results, decisions, strict=True):
                 result.update(
                     preview_c=decision["setpoint_c"], preview_reason=decision["reason"]
+                )
+        if self.native:
+            await self.native.cycle(profiles, payload["outdoor_c"], snapshot)
+            for room, unit in zip(results, config["units"], strict=True):
+                room["automation_state"], room["pause_until"] = self.native.status(
+                    unit["climate"]
                 )
         return results

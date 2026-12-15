@@ -28,17 +28,29 @@ async def async_setup_entry(hass, entry):
     from .coordinator import ClimatIQCoordinator
 
     coordinator = ClimatIQCoordinator(hass, entry)
+    if coordinator.native:
+        await coordinator.native.load()
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    if coordinator.native:
+        coordinator.native.start()
     return True
 
 
 async def async_unload_entry(hass, entry):
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    native = entry.runtime_data.native
+    if native:
+        await native.stop()
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if native and not unloaded:
+        native.running = True
+    return unloaded
 
 
 async def async_remove_entry(hass, entry):
     from .actions import history
+    from .native import controller_store
 
     await history(hass, entry.entry_id).async_remove()
+    await controller_store(hass, entry.entry_id).async_remove()

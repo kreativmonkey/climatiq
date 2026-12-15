@@ -4,20 +4,20 @@
     "step": {
       "user": {
         "title": "Anlage einrichten",
-        "description": "Wähle die Innengeräte eines gemeinsamen Außengeräts. Die Adresse einer installierten ClimatIQ-App wird bei eindeutiger Zuordnung vorgeschlagen. Die Einrichtung schaltet keine Geräte. Wähle einen Statussensor nur bei ausdrücklich aktivierter AppDaemon-Kopplung. Ohne Auswahl besteht keine Kopplung. Der Schatten-Regler ist standardmäßig aus und darf keine Geräte steuern.",
+        "description": "Wähle die Innengeräte eines gemeinsamen Außengeräts. ClimatIQ schlägt die Adresse der App vor, wenn genau eine installiert ist. Die Einrichtung startet ohne automatische Stellbefehle. Den Statussensor kannst du bei einer neuen Anlage leer lassen.",
         "data": {
           "url": "Backend-URL",
           "name": "Name der Anlage",
           "climate": "Innengeräte",
           "outdoor_temperature": "Außentemperatursensor (optional)",
           "outdoor_humidity": "Außenfeuchtesensor (optional)",
-          "controller_status": "AppDaemon-Statussensor (optional, nur bei aktiver Kopplung)",
-          "enable_preview": "Schatten-Regler aktivieren (nur Vorschau)"
+          "controller_status": "Statussensor einer bestehenden AppDaemon-Steuerung (optional)",
+          "enable_preview": "Heizvorschau anzeigen (ohne Stellbefehle)"
         }
       },
       "room": {
         "title": "Innengerät {current} von {total}",
-        "description": "{climate} ({entity_id}) · Prüfe den vorgeschlagenen Raumfühler. Ohne Auswahl gilt der Messwert des Innengeräts. Die Grenzen gelten für die Komfortanzeige und die optionale Heizvorschau. Bei einer Umbenennung das Gerät neu zuordnen. Beim Entfernen ignoriert ClimatIQ die übrigen Angaben.",
+        "description": "{climate} ({entity_id}) · Prüfe den Raumfühler und die Komfortgrenzen in °C. Ohne Raumfühler zeigt ClimatIQ die Temperatur des Innengeräts an. Für die automatische Heizregelung brauchst du einen externen Raumfühler in °C und Grenzen zwischen 16 und 28 °C.",
         "data": {
           "temperature": "Raumtemperatursensor (optional)",
           "min_c": "Untere Komforttemperatur (°C)",
@@ -28,15 +28,23 @@
       },
       "reconfigure": {
         "title": "Anlage anpassen",
-        "description": "Wähle nur zusätzliche Innengeräte aus. Bestehende Geräte kannst du im nächsten Schritt anpassen, nach einer Umbenennung neu zuordnen oder entfernen. Die Änderungen werden am Ende gespeichert. Der Statussensor verbindet die Anlage mit einem eingerichteten Ausführer.",
+        "description": "Wähle hier nur zusätzliche Geräte aus. Bestehende Geräte kannst du im nächsten Schritt ändern oder entfernen. Die automatische Heizregelung verändert Gerätesollwerte. Lass dafür den alten Statussensor leer und deaktiviere andere Regler. Du bestätigst die Änderungen zum Schluss.",
         "data": {
           "url": "Backend-URL",
           "name": "Name der Anlage",
           "outdoor_temperature": "Außentemperatursensor (optional)",
           "outdoor_humidity": "Außenfeuchtesensor (optional)",
-          "controller_status": "AppDaemon-Statussensor (optional, nur bei aktiver Kopplung)",
-          "enable_preview": "Schatten-Regler aktivieren (nur Vorschau)",
-          "climate": "Zusätzliche Innengeräte (optional)"
+          "controller_status": "Statussensor einer bestehenden AppDaemon-Steuerung (optional)",
+          "enable_preview": "Heizvorschau anzeigen (ohne Stellbefehle)",
+          "climate": "Zusätzliche Innengeräte (optional)",
+          "native_control": "Native Heizregelung aktivieren (Opt-in, echte Gerätesteuerung)"
+        }
+      },
+      "native_confirm": {
+        "title": "Native Heizregelung ausdrücklich freigeben",
+        "description": "Nach dem Speichern kann ClimatIQ die Heizsollwerte von {climates} ändern. Deaktiviere zuerst alle anderen Regler und Automationen für diese Geräte. Manuelle Änderungen pausieren die Regelung für 30 Minuten.",
+        "data": {
+          "confirm_other_controllers_disabled": "Ich habe alle anderen Regler für diese Geräte deaktiviert und gebe die native Heizregelung frei."
         }
       }
     },
@@ -49,11 +57,18 @@
       "invalid_climate": "Wähle vorhandene Climate-Entitäten aus.",
       "invalid_sensor": "Wähle einen passenden Sensor. Der Außenfühler kann nicht gleichzeitig als Raumfühler dienen.",
       "invalid_range": "Gib endliche Temperaturen ein. Die untere Grenze muss kleiner als die obere sein.",
-      "invalid_controller_status": "Wähle einen vorhandenen Sensor für die ausdrücklich aktivierte AppDaemon-Kopplung oder lasse das Feld leer."
+      "invalid_controller_status": "Wähle einen vorhandenen Sensor für die ausdrücklich aktivierte AppDaemon-Kopplung oder lasse das Feld leer.",
+      "native_controller_conflict": "Native Heizregelung und AppDaemon-Kopplung dürfen nicht gleichzeitig aktiv sein. Entferne den Statussensor oder deaktiviere die native Regelung.",
+      "native_celsius_required": "Native Heizregelung erfordert °C als Temperatureinheit in Home Assistant.",
+      "native_comfort_range": "Native Heizregelung erfordert 16 °C ≤ Untergrenze < Obergrenze ≤ 28 °C.",
+      "native_external_temperature": "Wähle einen externen Raumtemperatursensor der Geräteklasse Temperatur mit gültigem, endlichem Messwert in °C. Der Außentemperatursensor ist dafür nicht zulässig.",
+      "native_device_profile": "Das Innengerät muss verfügbar sein und einen einzelnen Temperatursollwert unterstützen. Erforderlich sind gültige Gerätegrenzen (Minimum < Maximum) in °C und eine Schrittweite von 0,5 oder 1 °C.",
+      "native_confirmation_required": "Bestätige ausdrücklich, dass alle anderen Regler für diese Geräte deaktiviert sind."
     },
     "abort": {
       "duplicate_climate": "Ein Innengerät wurde während der Einrichtung einem anderen ClimatIQ-Eintrag zugeordnet. Starte die Einrichtung erneut.",
-      "reconfigure_successful": "Die Anlage wurde aktualisiert."
+      "reconfigure_successful": "Die Anlage wurde aktualisiert.",
+      "native_not_requested": "Native Heizregelung wurde nicht über die Anlagenanpassung vorbereitet. Starte die Anpassung erneut."
     }
   },
   "entity": {

@@ -76,6 +76,28 @@ async def check_backend(hass, url):
         raise BackendError
 
 
+async def control(hass, url, payload):
+    data = await _request(hass, url, "control", payload)
+    if (
+        set(data) != {"request_id", "command"}
+        or data["request_id"] != payload["request_id"]
+    ):
+        raise BackendError
+    command = data["command"]
+    if command is not None and (
+        not isinstance(command, dict)
+        or set(command) != {"index", "from_c", "to_c"}
+        or type(command["index"]) is not int
+        or not 0 <= command["index"] < len(payload["units"])
+        or any(
+            type(command[key]) not in (int, float) or not 16 <= command[key] <= 30
+            for key in ("from_c", "to_c")
+        )
+    ):
+        raise BackendError
+    return command
+
+
 async def assess(hass, url, payload):
     data = await _request(hass, url, "assess", payload)
     states = data.get("comfort")

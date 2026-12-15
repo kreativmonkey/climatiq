@@ -11,6 +11,7 @@ COMPONENT = "custom_components/climatiq"
 INTEGRATION = (
     "__init__.py",
     "actions.py",
+    "native.py",
     "services.yaml",
     "api.py",
     "config_flow.py",
@@ -23,7 +24,16 @@ INTEGRATION = (
     "climatiq-card.js",
     "dashboard.yaml",
 )
-APP = ("Dockerfile", "config.yaml", "server.py", "preview.py", "DOCS.md")
+APP = (
+    "Dockerfile",
+    "config.yaml",
+    "server.py",
+    "preview.py",
+    "control.py",
+    "DOCS.md",
+    "ac_optimizer/defrost.py",
+    "ac_optimizer/appdaemon_app/room_regulator.py",
+)
 
 
 def archive(destination, paths):
@@ -40,12 +50,15 @@ def main():
             f"{COMPONENT}/{name}": f"{COMPONENT}/{name}" for name in INTEGRATION
         }
         integration["hacs.json"] = "hacs.json"
-        integration["README.md"] = "docs/ac/INTEGRATION.md"
+        for path in (
+            "README.md",
+            "docs/ac/room-card.png",
+            "docs/ac/INTEGRATION.md",
+            "app/DOCS.md",
+        ):
+            integration[path] = path
         app = {f"climatiq/{name}": f"app/{name}" for name in APP}
-        app["climatiq/ac_optimizer/defrost.py"] = "ac_optimizer/defrost.py"
-        regulator = "ac_optimizer/appdaemon_app/room_regulator.py"
-        app[f"climatiq/{regulator}"] = regulator
-        app["repository.yaml"] = "app/repository.yaml"
+        app["repository.yaml"] = "repository.yaml"
         manifest = json.loads((ROOT / COMPONENT / "manifest.json").read_text())
         if manifest["domain"] != "climatiq":
             raise ValueError("Unexpected integration domain")
@@ -54,7 +67,7 @@ def main():
         archive(
             staging / "climatiq-executor.zip",
             {
-                "room_regulator.py": regulator,
+                "room_regulator.py": "app/ac_optimizer/appdaemon_app/room_regulator.py",
                 "ac_optimizer_executor.py": "ac_optimizer/appdaemon_app/ac_optimizer_executor.py",
             },
         )

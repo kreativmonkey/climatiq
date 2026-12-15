@@ -1,18 +1,65 @@
 # ClimatIQ
 
-ClimatIQ zeigt Raumkomfort für Single- und Multisplit-Klimaanlagen in Home Assistant. Die lokale App berechnet eine Heizvorschau und schätzt Abtauungen. Die Raumkarte nimmt Komfortmeldungen entgegen, bedient den Gerätesollwert und kann eine Handpause beim verbundenen Regler beenden.
+<img align="right" width="270" src="docs/ac/room-card.png" alt="Living room at 22.3 °C with comfort feedback, a paused controller and a button to resume heating control">
 
-**Entwicklungsstand 0.2.0** · Die Einrichtung sendet keine Stellbefehle. Die Heizvorschau ist optional und startet ausgeschaltet. Die automatische Rückgabe erfordert einen kompatiblen AppDaemon-Ausführer mit signiertem Plan. Ein eigenständiger Planer für neue Installationen und eine Freigabe für unbeaufsichtigten Betrieb stehen noch aus.
+**Room comfort and local heating control for single-split and multi-split air conditioners in Home Assistant.**
 
-## Einstieg
+Set a comfort range for each room. See how warm it is by the sofa, adjust the indoor unit and tell ClimatIQ when the room feels cold or the fan sounds too loud.
 
-- [Installation, Anlagenverwaltung, Karte und Rückgabe](docs/ac/INTEGRATION.md)
-- [Lokale API](app/DOCS.md)
-- [Früherer ClimatIQ-Entwurf](README-legacy.md) mit den getrennten Verzeichnissen `climatiq/` und `appdaemon/`. Die alte und die neue Steuerung dürfen nicht gleichzeitig auf dieselben Geräte schreiben.
+- **One view per outdoor unit.** Group indoor units and see which rooms are outside their comfort range.
+- **You're in control.** Manual changes pause native heating control for 30 minutes. Resume earlier from the room card.
+- **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-## Entwicklung
+**Experimental · 0.3.0** &nbsp; Setup starts in monitoring mode. Automatic control is opt-in and intended for supervised testing.
 
-Mit Nix und aktivierten Flakes die Prüfumgebung einrichten und den Stand vor einem Test auf Geräten prüfen.
+## Get started
+
+Use Home Assistant OS with Apps on an amd64 or aarch64 host. Your indoor units must already be available as `climate` entities.
+
+### 1. Install the app
+
+[![Add the ClimatIQ app repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fkreativmonkey%2Fclimatiq)
+
+Confirm the repository, find **ClimatIQ** under **Settings → Apps**, then install and start it. The app includes the heating planner and command checks. It needs no Home Assistant token.
+
+### 2. Install the integration
+
+[![Open ClimatIQ in Home Assistant Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=kreativmonkey&repository=climatiq&category=integration)
+
+Download the custom integration and restart Home Assistant. If the repository is missing, add `https://github.com/kreativmonkey/climatiq` as a custom **Integration** repository in Marketplace or HACS. For a manual installation, copy [`custom_components/climatiq`](custom_components/climatiq) into your Home Assistant `config/custom_components/` directory and restart.
+
+<br clear="right">
+
+### 3. Connect your rooms
+
+[![Add the ClimatIQ integration to Home Assistant](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=climatiq)
+
+Create one entry per outdoor unit. Select its indoor units, check the suggested app URL and choose a comfort range for each room. If you have an external temperature sensor, use it to measure where you sit. Outdoor temperature and humidity improve the defrost estimate.
+
+For a new dashboard, paste this [template](custom_components/climatiq/dashboard.yaml) into its raw configuration editor. The integration loads the cards automatically.
+
+```yaml
+strategy:
+  type: custom:climatiq
+```
+
+## Try heating control
+
+Start by checking the readings and recording comfort feedback. Feedback stays in Home Assistant and does not change temperatures or train a model yet. The optional heating preview runs a separate simulation and can differ from actual commands.
+
+1. Verify that each indoor unit accepts its advertised **0.5 or 1 °C** step. Choose a separate room temperature sensor for each controlled room and use Celsius in Home Assistant.
+2. Disable other controllers for these units. Open **Settings → Devices & services → ClimatIQ → Reconfigure**, enable native heating control and confirm the device list.
+3. Observe the first adjustments. ClimatIQ changes only units already in **Heat** mode. It never switches power, mode or fan speed. A conflicting mode blocks the entire group.
+
+The app requires a sustained deviation and checks the temperature trend. Home Assistant checks the response against current device state, sends at most one step per outdoor unit every 15 minutes and watches for confirmation. Reconfigure again to disable control.
+
+**Upgrading from an earlier experiment?** AppDaemon is only relevant to the [legacy controller](README-legacy.md) and its optional hand-back adapter. New installations need just the app and integration. The experimental heating loop does not include predictive energy scheduling or tariff optimization.
+
+## Documentation and development
+
+[App and HTTP API](app/DOCS.md) · [Installation und Bedienung auf Deutsch](docs/ac/INTEGRATION.md) · [Report a problem](https://github.com/kreativmonkey/climatiq/issues)
+
+With Nix flakes enabled, run the checks from the repository root. Setup downloads dependencies. The smoke test uses a temporary Home Assistant instance on localhost port 18173 and simulated devices.
 
 ```sh
 nix develop -c just ha-setup
@@ -21,6 +68,4 @@ nix develop -c just ac-check
 nix develop -c just ha-smoke
 ```
 
-`ha-check` prüft HTTP, Home Assistant und die Karten in Chromium. `ac-check` prüft Regler und Ausführer mit simulierten Geräten. `ha-smoke` startet Home Assistant mit den entpackten Archiven in einem temporären Verzeichnis auf localhost. Port 18173 muss frei sein. Die Ersteinrichtung benötigt Netzwerkzugriff.
-
-`nix develop -c just ha-package` erstellt unter `dist/` je ein ZIP für Integration, App und optionalen Ausführer. Der Quellbaum ist kein direkt installierbares App-Repository.
+`nix develop -c just ha-package` builds ZIP archives under `dist/`. The standalone executor archive is for legacy installations only.

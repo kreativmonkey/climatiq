@@ -14,6 +14,7 @@
       unknownHint: "Eine Komfortbewertung ist derzeit nicht möglich.",
       humidity: "Außenfeuchte fehlt. Die Schätzung nimmt gesättigte Luft an.",
       target: "Gerätesollwert", separate: "Ändert nur den Sollwert am Innengerät.",
+      nativeManual: "Manuelle Änderungen pausieren die Heizregelung für 30 Minuten. Du kannst sie jederzeit wieder freigeben.",
       manual: "Manuelle Änderungen können die Automatik pausieren oder von ihr überschrieben werden.",
       blocked: "Manuelle Änderung nur in Heizen/Kühlen mit unterstütztem Einzelsollwert und gültigen Gerätewerten möglich.",
       heat: "Heizen", cool: "Kühlen", other: "Anderer Modus", off: "Aus",
@@ -44,6 +45,7 @@
       unknownHint: "A comfort assessment is currently unavailable.",
       humidity: "Outdoor humidity unavailable. Estimate assumes saturated air.",
       target: "Device setpoint", separate: "The device target temperature, separate from the room comfort band.",
+      nativeManual: "Manual changes pause heating control for 30 minutes. Use Return to automation to resume sooner.",
       manual: "Manual changes may pause automation or be overridden by it.",
       blocked: "Manual adjustment requires Heat/Cool mode, single-target support and valid device values.",
       heat: "Heating", cool: "Cooling", other: "Other mode", off: "Off",
@@ -311,7 +313,8 @@
       this._el.source.hidden = !model.sensor || model.state === "unavailable";
       set("humidity", labels.humidity);
 
-      for (const id of ["separate", "manual", "blocked", "more"]) set(id, labels[id]);
+      for (const id of ["separate", "blocked", "more"]) set(id, labels[id]);
+      set("manual", model.attrs.native_control ? labels.nativeManual : labels.manual);
       set("targetLabel", labels.target);
       set("target", temp(model.device.temperature, model.unit));
       set("mode", labels[model.climate?.state] || labels.other);

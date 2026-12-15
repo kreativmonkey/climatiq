@@ -112,6 +112,7 @@ async def test_flow_and_entities(
     assert entry.state is config_entries.ConfigEntryState.LOADED
     assert entry.data["controller_status"] is None
     assert entry.data["enable_preview"] is False
+    assert "native_control" not in entry.data
     assert [item["slot"] for item in entry.data["units"]] == list(range(count))
     entities = [
         state
@@ -475,3 +476,376 @@ async def test_manage_internal_duplicate_and_new_slot_not_reused(
     assert result["reason"] == "reconfigure_successful"
     assert entry.data["units"][0]["slot"] == 0
     assert entry.data["units"][1]["slot"] not in (0, 1, "previous-added")
+
+
+def native_states(hass, **profile):
+    """Publish profiles only; no service or device is called by these tests."""
+    hass.states.async_set(
+        "climate.one",
+        "heat",
+        {
+            "supported_features": 1,
+            "min_temp": 16,
+            "max_temp": 30,
+            "target_temp_step": 0.5,
+            "temperature": 22,
+            **profile,
+        },
+    )
+    hass.states.async_set(
+        "sensor.room",
+        "21",
+        {"device_class": "temperature", "unit_of_measurement": "°C"},
+    )
+
+
+@pytest.mark.parametrize("step", [0.5, 1])
+async def test_native_activation_requires_final_confirmation(
+    hass, enable_custom_integrations, aioclient_mock, step
+):
+    native_states(hass, target_temp_step=step)
+    entry, result = await plant(hass, aioclient_mock, [unit("climate.one", slot=7)])
+    field = next(key for key in result["data_schema"].schema if key == "native_control")
+    assert field.default() is False
+    flow = result["flow_id"]
+    await hass.config_entries.flow.async_configure(
+        flow, {"url": URL, "name": "Native", "native_control": True}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        flow, {"temperature": "sensor.room", "min_c": 16, "max_c": 28}
+    )
+    assert result["step_id"] == "native_confirm"
+    assert "native_control" not in entry.data
+    result = await hass.config_entries.flow.async_configure(
+        flow, {"confirm_other_controllers_disabled": False}
+    )
+    assert result["errors"] == {
+        "confirm_other_controllers_disabled": "native_confirmation_required"
+    }
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            flow, {"confirm_other_controllers_disabled": True}
+        )
+        await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data["native_control"] is True
+    assert entry.data["controller_status"] is None
+    assert entry.data["units"][0]["slot"] == 7
+    assert "confirm_other_controllers_disabled" not in entry.data
+
+
+async def test_native_option_absent_on_initial_setup(hass, enable_custom_integrations):
+    flow = await start(hass)
+    result = await hass.config_entries.flow.async_configure(flow)
+    assert "native_control" not in result["data_schema"].schema
+    result = await hass.config_entries.flow.async_init(
+        "climatiq", context={"source": config_entries.SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(result["flow_id"])
+    assert result["step_id"] == "user"
+
+
+@pytest.mark.parametrize("fahrenheit", [False, True])
+async def test_native_blocks_coupling_and_fahrenheit(
+    hass, enable_custom_integrations, aioclient_mock, fahrenheit
+):
+    from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
+
+    native_states(hass)
+    hass.states.async_set("sensor.controller", "active")
+    entry, result = await plant(hass, aioclient_mock, [unit("climate.one")])
+    if fahrenheit:
+        hass.config.units = US_CUSTOMARY_SYSTEM
+    request = {"url": URL, "name": "Native", "native_control": True}
+    if not fahrenheit:
+        request["controller_status"] = "sensor.controller"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], request)
+    assert result["errors"] == (
+        {"native_control": "native_celsius_required"}
+        if fahrenheit
+        else {"controller_status": "native_controller_conflict"}
+    )
+    assert "native_control" not in entry.data
+
+
+@pytest.mark.parametrize(
+    ("profile", "room", "sensor_attrs", "sensor_value", "field", "error"),
+    [
+        ({}, {}, {}, "21", "temperature", "native_external_temperature"),
+        (
+            {},
+            {"temperature": "sensor.room"},
+            {"unit_of_measurement": "°F"},
+            "70",
+            "temperature",
+            "native_external_temperature",
+        ),
+        (
+            {},
+            {"temperature": "sensor.room"},
+            {},
+            "unavailable",
+            "temperature",
+            "native_external_temperature",
+        ),
+        (
+            {},
+            {"temperature": "sensor.room"},
+            {},
+            "nan",
+            "temperature",
+            "native_external_temperature",
+        ),
+        (
+            {},
+            {"temperature": "sensor.room"},
+            {"device_class": "humidity"},
+            "21",
+            "temperature",
+            "native_external_temperature",
+        ),
+        (
+            {},
+            {"temperature": "sensor.room", "min_c": 15.5},
+            {},
+            "21",
+            "min_c",
+            "native_comfort_range",
+        ),
+        (
+            {},
+            {"temperature": "sensor.room", "max_c": 28.5},
+            {},
+            "21",
+            "min_c",
+            "native_comfort_range",
+        ),
+        (
+            {},
+            {"temperature": "sensor.room", "min_c": 23, "max_c": 23},
+            {},
+            "21",
+            "min_c",
+            "native_comfort_range",
+        ),
+        (
+            {"target_temp_step": 0.1},
+            {"temperature": "sensor.room"},
+            {},
+            "21",
+            "climate",
+            "native_device_profile",
+        ),
+        (
+            {"target_temp_step": None},
+            {"temperature": "sensor.room"},
+            {},
+            "21",
+            "climate",
+            "native_device_profile",
+        ),
+        (
+            {"target_temp_step": True},
+            {"temperature": "sensor.room"},
+            {},
+            "21",
+            "climate",
+            "native_device_profile",
+        ),
+        (
+            {"supported_features": 2},
+            {"temperature": "sensor.room"},
+            {},
+            "21",
+            "climate",
+            "native_device_profile",
+        ),
+        (
+            {"min_temp": None},
+            {"temperature": "sensor.room"},
+            {},
+            "21",
+            "climate",
+            "native_device_profile",
+        ),
+        (
+            {"max_temp": float("inf")},
+            {"temperature": "sensor.room"},
+            {},
+            "21",
+            "climate",
+            "native_device_profile",
+        ),
+        (
+            {"min_temp": 30},
+            {"temperature": "sensor.room"},
+            {},
+            "21",
+            "climate",
+            "native_device_profile",
+        ),
+        (
+            {"temperature_unit": "°F"},
+            {"temperature": "sensor.room"},
+            {},
+            "21",
+            "climate",
+            "native_device_profile",
+        ),
+    ],
+)
+async def test_native_room_guards(
+    hass,
+    enable_custom_integrations,
+    aioclient_mock,
+    profile,
+    room,
+    sensor_attrs,
+    sensor_value,
+    field,
+    error,
+):
+    native_states(hass, **profile)
+    hass.states.async_set(
+        "sensor.room",
+        sensor_value,
+        {"device_class": "temperature", "unit_of_measurement": "°C", **sensor_attrs},
+    )
+    entry, result = await plant(hass, aioclient_mock, [unit("climate.one")])
+    flow = result["flow_id"]
+    await hass.config_entries.flow.async_configure(
+        flow, {"url": URL, "name": "Native", "native_control": True}
+    )
+    result = await hass.config_entries.flow.async_configure(flow, {**LIMITS, **room})
+    assert result["step_id"] == "room"
+    assert result["errors"][field] == error
+    assert "native_control" not in entry.data
+
+
+@pytest.mark.parametrize("change", ["profile", "sensor", "units", "duplicate"])
+async def test_native_rechecks_before_commit(
+    hass, enable_custom_integrations, aioclient_mock, change
+):
+    from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    native_states(hass)
+    entry, result = await plant(hass, aioclient_mock, [unit("climate.one")])
+    flow = result["flow_id"]
+    await hass.config_entries.flow.async_configure(
+        flow, {"url": URL, "name": "Native", "native_control": True}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        flow, {"temperature": "sensor.room"}
+    )
+    assert result["step_id"] == "native_confirm"
+    if change == "profile":
+        native_states(hass, supported_features=0)
+    elif change == "sensor":
+        hass.states.async_set("sensor.room", "unavailable")
+    elif change == "units":
+        hass.config.units = US_CUSTOMARY_SYSTEM
+    else:
+        other = MockConfigEntry(
+            domain="climatiq", data={"units": [unit("climate.one")]}
+        )
+        other.add_to_hass(hass)
+    result = await hass.config_entries.flow.async_configure(
+        flow, {"confirm_other_controllers_disabled": True}
+    )
+    if change == "duplicate":
+        assert result["reason"] == "duplicate_climate"
+    else:
+        assert result["step_id"] == "native_confirm"
+        assert (
+            result["errors"]["base"]
+            == {
+                "profile": "native_device_profile",
+                "sensor": "native_external_temperature",
+                "units": "native_celsius_required",
+            }[change]
+        )
+    assert "native_control" not in entry.data
+
+
+async def test_native_disable_keeps_appdaemon_compatible(
+    hass, enable_custom_integrations, aioclient_mock
+):
+    hass.states.async_set("climate.one", "heat")
+    hass.states.async_set("sensor.controller", "active")
+    entry, result = await plant(
+        hass,
+        aioclient_mock,
+        [unit("climate.one")],
+        native_control=True,
+    )
+    assert suggested(result)["native_control"] is True
+    flow = result["flow_id"]
+    await hass.config_entries.flow.async_configure(
+        flow,
+        {
+            "url": URL,
+            "name": "External",
+            "native_control": False,
+            "controller_status": "sensor.controller",
+        },
+    )
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(flow, {})
+        await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data["native_control"] is False
+    assert entry.data["controller_status"] == "sensor.controller"
+
+
+async def test_native_confirmation_after_all_rooms_and_no_service_calls(
+    hass, enable_custom_integrations, aioclient_mock
+):
+    native_states(hass)
+    hass.states.async_set(
+        "climate.two", "heat", dict(hass.states.get("climate.one").attributes)
+    )
+    entry, result = await plant(
+        hass, aioclient_mock, [unit("climate.one"), unit("climate.two")]
+    )
+    flow = result["flow_id"]
+    with patch.object(type(hass.services), "async_call") as services:
+        await hass.config_entries.flow.async_configure(
+            flow, {"url": URL, "name": "Native", "native_control": True}
+        )
+        result = await hass.config_entries.flow.async_configure(
+            flow, {"temperature": "sensor.room"}
+        )
+        assert result["step_id"] == "room"
+        assert "native_control" not in entry.data
+        result = await hass.config_entries.flow.async_configure(
+            flow, {"temperature": "sensor.room"}
+        )
+        assert result["step_id"] == "native_confirm"
+        assert (
+            result["description_placeholders"]["climates"] == "climate.one, climate.two"
+        )
+        assert "native_control" not in entry.data
+        services.assert_not_called()
+
+
+async def test_native_rejects_outdoor_sensor_as_room_source(
+    hass, enable_custom_integrations, aioclient_mock
+):
+    native_states(hass)
+    entry, result = await plant(hass, aioclient_mock, [unit("climate.one")])
+    flow = result["flow_id"]
+    await hass.config_entries.flow.async_configure(
+        flow,
+        {
+            "url": URL,
+            "name": "Native",
+            "native_control": True,
+            "outdoor_temperature": "sensor.room",
+        },
+    )
+    result = await hass.config_entries.flow.async_configure(
+        flow, {"temperature": "sensor.room"}
+    )
+    assert result["errors"] == {"temperature": "native_external_temperature"}
+    assert "native_control" not in entry.data

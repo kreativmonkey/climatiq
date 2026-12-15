@@ -62,6 +62,8 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def automation(self):
+        if self.coordinator.native:
+            return self.coordinator.native.status(self.climate)
         status = self.hass.states.get(self.status_id) if self.status_id else None
         return automation(status, self.entity_id, self.climate)
 
@@ -116,6 +118,7 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
             **result,
             "climate_entity": self.climate,
             "temperature_entity": self.unit["temperature"],
+            **({"native_control": True} if self.coordinator.native else {}),
             "automation_state": state,
             "pause_until": until,
             **({"climatiq_resume": self.request} if self.request else {}),

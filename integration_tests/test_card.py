@@ -275,3 +275,13 @@ def test_feedback_keyboard_and_mobile(page):
     page.keyboard.press("Escape")
     assert not page.locator("#details").is_visible()
     assert page.evaluate("card.shadowRoot.activeElement.className") == "summary"
+
+
+def test_native_pause_explained_on_card(page):
+    page.evaluate("""() => {
+        hass.states['sensor.room'].attributes.native_control=true;
+        card.setConfig({entity:"sensor.room",language:"en"});
+    }""")
+    automation(page, "active", None)
+    page.locator(".summary").click()
+    assert "30 minutes" in page.locator("#manual").inner_text()

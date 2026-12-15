@@ -1,7 +1,7 @@
 name: ClimatIQ
-version: "0.2.0"
+version: "0.3.0"
 slug: climatiq
-description: Local comfort, defrost and heating preview API
+description: Local comfort monitoring, heating planner and command validation
 arch:
   - aarch64
   - amd64

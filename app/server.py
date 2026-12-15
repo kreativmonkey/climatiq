@@ -9,8 +9,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from ac_optimizer.defrost import DefrostConfig, defrost_rate_per_run_h
 
 if __package__:
+    from .control import control
     from .preview import preview
 else:
+    from control import control
     from preview import preview
 
 MAX_BODY = 65536
@@ -110,7 +112,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {"service": "climatiq", "api": 1})
 
     def do_POST(self):
-        if self.path not in ("/v1/assess", "/v1/preview"):
+        if self.path not in ("/v1/assess", "/v1/preview", "/v1/control"):
             self.send_error(404)
             return
         lengths = self.headers.get_all("Content-Length", [])
@@ -143,7 +145,11 @@ class Handler(BaseHTTPRequestHandler):
                 object_pairs_hook=unique_object,
                 parse_constant=lambda _: number(None),
             )
-            result = assess(data) if self.path == "/v1/assess" else preview(data)
+            result = {
+                "/v1/assess": assess,
+                "/v1/preview": preview,
+                "/v1/control": control,
+            }[self.path](data)
         except TimeoutError:
             self.send_error(408)
             return

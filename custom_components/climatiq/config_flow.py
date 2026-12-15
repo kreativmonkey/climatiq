@@ -9,6 +9,8 @@ from uuid import uuid4
 import voluptuous as vol
 
 from homeassistant import config_entries
+from homeassistant.components.climate import ClimateEntityFeature
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, UnitOfTemperature
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import device_registry as dr, entity_registry as er, selector
 
@@ -130,6 +132,12 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     errors[field] = "invalid_sensor"
             if not self._is_controller_status(user_input.get("controller_status")):
                 errors["controller_status"] = "invalid_controller_status"
+            native_control = bool(existing and user_input.get("native_control", False))
+            if native_control:
+                if user_input.get("controller_status") is not None:
+                    errors["controller_status"] = "native_controller_conflict"
+                if self.hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS:
+                    errors["native_control"] = "native_celsius_required"
             try:
                 url = normalize_url(user_input["url"])
             except ValueError:
@@ -149,6 +157,8 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         "controller_status": user_input.get("controller_status"),
                         "enable_preview": user_input.get("enable_preview", False),
                     }
+                    if existing:
+                        self._data["native_control"] = native_control
                     self._templates = [
                         {**unit, "slot": unit.get("slot", index)}
                         for index, unit in enumerate(previous.get("units", []))
@@ -179,6 +189,10 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         fields[vol.Optional("enable_preview", default=False)] = (
             selector.BooleanSelector()
         )
+        if existing:
+            fields[vol.Optional("native_control", default=False)] = (
+                selector.BooleanSelector()
+            )
         suggestions = user_input
         if suggestions is None:
             suggestions = (
@@ -237,6 +251,17 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             max_c = float(user_input.get("max_c", template.get("max_c", math.nan)))
             if not math.isfinite(min_c) or not math.isfinite(max_c) or min_c >= max_c:
                 errors["min_c"] = "invalid_range"
+            if self._data.get("native_control", False):
+                errors.update(
+                    self._native_unit_errors(
+                        {
+                            "climate": climate,
+                            "temperature": temperature,
+                            "min_c": min_c,
+                            "max_c": max_c,
+                        }
+                    )
+                )
             if not self._existing and set(self._climates) & self._used_climates():
                 return self.async_abort(reason="duplicate_climate")
             if not errors:
@@ -316,6 +341,104 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self.async_step_room()
         if any(unit["climate"] in self._used_climates() for unit in self._units):
             return self.async_abort(reason="duplicate_climate")
+        if self._data.get("native_control", False):
+            return await self.async_step_native_confirm()
+        return self._async_finish()
+
+    def _native_unit_errors(self, unit: dict[str, Any]) -> dict[str, str]:
+        """Require usable external Celsius readings and a supported device profile."""
+        errors: dict[str, str] = {}
+        low, high = unit["min_c"], unit["max_c"]
+        if not (16 <= low < high <= 28):
+            errors["min_c"] = "native_comfort_range"
+        temperature = unit.get("temperature")
+        source = self.hass.states.get(temperature) if temperature else None
+        if (
+            not self._is_sensor(temperature, "temperature")
+            or temperature == self._data.get("outdoor_temperature")
+            or source is None
+            or source.state in (STATE_UNKNOWN, STATE_UNAVAILABLE)
+            or source.attributes.get("unit_of_measurement") != UnitOfTemperature.CELSIUS
+        ):
+            errors["temperature"] = "native_external_temperature"
+        else:
+            try:
+                if not math.isfinite(float(source.state)):
+                    errors["temperature"] = "native_external_temperature"
+            except (ValueError, OverflowError):
+                errors["temperature"] = "native_external_temperature"
+
+        climate = self.hass.states.get(unit["climate"])
+        attrs = climate.attributes if climate else {}
+        features = attrs.get("supported_features")
+        device_low, device_high = attrs.get("min_temp"), attrs.get("max_temp")
+        step = attrs.get("target_temp_step")
+        if (
+            climate is None
+            or climate.state in (STATE_UNKNOWN, STATE_UNAVAILABLE)
+            or self.hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS
+            or attrs.get("temperature_unit", UnitOfTemperature.CELSIUS)
+            != UnitOfTemperature.CELSIUS
+            or not isinstance(features, int)
+            or isinstance(features, bool)
+            or not features & ClimateEntityFeature.TARGET_TEMPERATURE
+            or type(step) not in (int, float)
+            or step not in (0.5, 1)
+            or type(device_low) not in (int, float)
+            or type(device_high) not in (int, float)
+            or not math.isfinite(device_low)
+            or not math.isfinite(device_high)
+            or device_low >= device_high
+        ):
+            errors["climate"] = "native_device_profile"
+        return errors
+
+    async def async_step_native_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Never persist native control without an explicit final confirmation."""
+        if (
+            not self._existing
+            or not self._data.get("native_control")
+            or not self._units
+        ):
+            return self.async_abort(reason="native_not_requested")
+        climates = [unit["climate"] for unit in self._units]
+        if len(climates) != len(set(climates)) or set(climates) & self._used_climates():
+            return self.async_abort(reason="duplicate_climate")
+        errors: dict[str, str] = {}
+        if self._data.get("controller_status") is not None:
+            errors["base"] = "native_controller_conflict"
+        elif self.hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS:
+            errors["base"] = "native_celsius_required"
+        else:
+            # Recheck live attributes on every visit, including the final submit.
+            for unit in self._units:
+                if unit_errors := self._native_unit_errors(unit):
+                    errors["base"] = next(iter(unit_errors.values()))
+                    break
+        if user_input is not None:
+            if user_input.get("confirm_other_controllers_disabled") is not True:
+                errors["confirm_other_controllers_disabled"] = (
+                    "native_confirmation_required"
+                )
+            if not errors:
+                return self._async_finish()
+        return self.async_show_form(
+            step_id="native_confirm",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("confirm_other_controllers_disabled"): (
+                        selector.BooleanSelector()
+                    )
+                }
+            ),
+            errors=errors,
+            description_placeholders={"climates": ", ".join(climates)},
+        )
+
+    def _async_finish(self) -> FlowResult:
+        """Persist once; setup itself never sends device commands."""
         data = {**self._data, "units": self._units}
         if self._existing:
             return self.async_update_reload_and_abort(

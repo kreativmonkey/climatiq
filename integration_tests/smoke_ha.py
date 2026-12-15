@@ -1,6 +1,7 @@
 """Exercise both built archives in a temporary Home Assistant, without real devices."""
 
 import asyncio
+from datetime import timedelta
 from pathlib import Path
 import sys
 import tempfile
@@ -44,12 +45,14 @@ async def exercise(config_dir, backend):
             {
                 "current_temperature": 21,
                 "temperature": 22,
+                "supported_features": 1,
                 "min_temp": 16,
                 "max_temp": 30,
                 "target_temp_step": 0.5,
             },
         )
         for sensor, kind, value, unit in (
+            ("room", "temperature", "19", "°C"),
             ("outdoor", "temperature", "3", "°C"),
             ("relative", "humidity", "90", "%"),
         ):
@@ -107,6 +110,7 @@ async def exercise(config_dir, backend):
                     response.status == 200
                     and "ll-strategy-dashboard-climatiq" in await response.text()
                 )
+        await exercise_control(hass, result["result"], backend, sensor.entity_id)
         assert await hass.config_entries.async_unload(result["result"].entry_id)
         history_file = (
             config_dir / ".storage" / f"climatiq.{result['result'].entry_id}.feedback"
@@ -118,6 +122,64 @@ async def exercise(config_dir, backend):
         print("OK: config flow, HTTP assessment, sensor, card resource and unload")
     finally:
         await hass.async_stop()
+
+
+async def exercise_control(hass, entry, backend, sensor_id):
+    """Run the packaged app over HTTP and a simulated HA climate service."""
+    writes = []
+
+    def report(target):
+        attrs = dict(hass.states.get("climate.test").attributes)
+        hass.states.async_set("climate.test", "heat", {**attrs, "temperature": target})
+
+    async def apply(call):
+        writes.append(dict(call.data))
+        report(call.data["temperature"])
+
+    hass.services.async_register("climate", "set_temperature", apply)
+    flow = hass.config_entries.flow
+    result = await flow.async_init(
+        "climatiq",
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "entry_id": entry.entry_id,
+        },
+    )
+    key = result["flow_id"]
+    result = await flow.async_configure(
+        key, {"url": backend, "name": "Test", "native_control": True}
+    )
+    assert result["step_id"] == "room", result
+    result = await flow.async_configure(
+        key, {"temperature": "sensor.room", "min_c": 20, "max_c": 23}
+    )
+    assert result["step_id"] == "native_confirm", result
+    result = await flow.async_configure(
+        key, {"confirm_other_controllers_disabled": True}
+    )
+    assert result["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    assert entry.state is config_entries.ConfigEntryState.LOADED and not writes
+    coordinator = entry.runtime_data
+    samples = coordinator.samples["climate.test"]
+    samples.appendleft((samples[-1][0] - timedelta(minutes=2), 19.0))
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert writes == [{"entity_id": "climate.test", "temperature": 22.5}], writes
+    assert hass.states.get(sensor_id).attributes["automation_state"] == "active"
+    report(23)
+    await hass.async_block_till_done()
+    attrs = hass.states.get(sensor_id).attributes
+    assert attrs["automation_state"] == "paused"
+    await hass.services.async_call(
+        "climatiq",
+        "resume",
+        {"entity_id": sensor_id, "pause_until": attrs["pause_until"]},
+        blocking=True,
+    )
+    assert hass.states.get(sensor_id).attributes["automation_state"] == "active"
+    assert len(writes) == 1
+    print("OK: opt-in, HTTP heating command, device readback, pause and resume")
 
 
 def main():

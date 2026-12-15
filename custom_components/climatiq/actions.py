@@ -115,6 +115,10 @@ async def _resume(sensor, until):
         raise ServiceValidationError(
             "Manual pause changed or automation is unavailable"
         )
+    if sensor.coordinator.native:
+        await sensor.coordinator.native.resume(sensor.climate, until)
+        sensor.async_write_ha_state()
+        return
     sensor.confirmation = asyncio.get_running_loop().create_future()
     sensor.request = {
         "id": uuid4().hex,
