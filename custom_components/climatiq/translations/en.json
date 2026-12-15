@@ -53,7 +53,11 @@
           "climate": "Indoor unit (including renamed entities)",
           "remove": "Remove this indoor unit from the installation",
           "step_override_c": "Device setpoint step",
-          "humidity": "Indoor relative humidity (optional)"
+          "humidity": "Indoor relative humidity (optional)",
+          "setpoint_margin_c": "Additional device setpoint range (K, optional)"
+        },
+        "data_description": {
+          "setpoint_margin_c": "0 disables this option. With an external room sensor, allow an already-heating unit's device setpoint up to this amount above the upper or below the lower comfort limit. The room comfort limits do not change; the device grid and 16–30 °C hard limits still apply. Requires ClimatIQ App ≥0.4.0."
         }
       },
       "reconfigure": {
@@ -124,6 +128,8 @@
       "native_confirmation_required": "Explicitly confirm that all other controllers for these devices are disabled.",
       "shadow_controller_conflict": "Shadow control requires native control to be off and no AppDaemon status sensor to be selected. Choose only one control mode.",
       "invalid_step_override": "Select Auto or 1 °C.",
+      "invalid_setpoint_margin": "Enter a finite number from 0 to 3 K in steps of 0.5 K.",
+      "setpoint_margin_requires_sensor": "A positive device setpoint margin requires an external room temperature sensor. Select one or set the margin to 0.",
       "invalid_control_grid": "The device needs valid temperature limits and a reported step of 0.5 or 1 °C. The effective grid must be aligned at the device minimum and allow at least one full step. With a 1 °C override, the minimum must be a whole Celsius degree.",
       "invalid_energy_sensor": "Select an energy device-class counter. When available, it must use Wh, kWh or MWh and the total or total_increasing state class.",
       "invalid_power_sensor": "Select a power device-class sensor. When available, its unit must be W, kW or MW.",

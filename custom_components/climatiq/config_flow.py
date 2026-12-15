@@ -25,6 +25,17 @@ def _sensor_selector(device_class: str) -> selector.EntitySelector:
     )
 
 
+class _SetpointMarginSelector(selector.NumberSelector):
+    """Keep raw input for strict validation and translated errors in the flow.
+
+    NumberSelector normally coerces strings and booleans to floats. Preserve
+    those types so they cannot silently become an enabled device margin.
+    """
+
+    def __call__(self, data: Any) -> Any:
+        return data
+
+
 _OBSERVATION_INPUTS = {
     "ventilation_flow": "volume_flow_rate",
     "supply_temperature": "temperature",
@@ -441,6 +452,24 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 unit["step_override_c"] = 1.0
             elif override != "auto":
                 errors["step_override_c"] = "invalid_step_override"
+            # A suggestion is visual only: omitted input must retain the saved
+            # margin, whereas an explicit zero removes this optional setting.
+            margin = user_input.get(
+                "setpoint_margin_c", template.get("setpoint_margin_c", 0)
+            )
+            unit.pop("setpoint_margin_c", None)
+            if (
+                type(margin) not in (int, float)
+                or not 0 <= margin <= 3
+                or not math.isfinite(margin)
+                or margin % 0.5 != 0
+            ):
+                errors["setpoint_margin_c"] = "invalid_setpoint_margin"
+            elif margin > 0:
+                if not temperature or "temperature" in errors:
+                    errors["setpoint_margin_c"] = "setpoint_margin_requires_sensor"
+                else:
+                    unit["setpoint_margin_c"] = float(margin)
             if self._data.get("native_control", False):
                 errors.update(self._native_unit_errors(unit))
             if self._data.get("native_control") or self._data.get("shadow_control"):
@@ -457,6 +486,15 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             {
                 vol.Optional("temperature"): _sensor_selector("temperature"),
                 vol.Optional("humidity"): _sensor_selector("humidity"),
+                vol.Optional("setpoint_margin_c"): _SetpointMarginSelector(
+                    selector.NumberSelectorConfig(
+                        min=0,
+                        max=3,
+                        step=0.5,
+                        unit_of_measurement="K",
+                        mode=selector.NumberSelectorMode.BOX,
+                    )
+                ),
                 vol.Optional("step_override_c"): selector.SelectSelector(
                     selector.SelectSelectorConfig(
                         options=["auto", "1.0"],
@@ -510,6 +548,10 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "1.0" if template.get("step_override_c") == 1.0 else "auto"
             )
         state = self.hass.states.get(climate)
+        suggestions = {
+            "setpoint_margin_c": template.get("setpoint_margin_c", 0),
+            **suggestions,
+        }
         return self.async_show_form(
             step_id="room",
             data_schema=self.add_suggested_values_to_schema(schema, suggestions),

@@ -1,4 +1,6 @@
 from unittest.mock import patch
+import json
+from pathlib import Path
 
 import pytest
 
@@ -987,6 +989,241 @@ async def test_existing_step_override_preserved_or_cleared(
         assert entry.data["units"][0]["step_override_c"] == 1.0
     else:
         assert "step_override_c" not in entry.data["units"][0]
+
+
+async def margin_room(hass, aioclient_mock, reconfigure, *, outdoor=None, **saved):
+    """Reach the room form without enabling or calling a device controller."""
+    native_states(hass)
+    aioclient_mock.get(URL + "/v1/health", json={"service": "climatiq", "api": 1})
+    if reconfigure:
+        entry, result = await plant(
+            hass,
+            aioclient_mock,
+            [unit("climate.one", slot=4, temperature="sensor.room", **saved)],
+        )
+        flow = result["flow_id"]
+    else:
+        entry = None
+        flow = await start(hass)
+    result = await hass.config_entries.flow.async_configure(
+        flow,
+        {
+            **SETUP,
+            "climate": [] if reconfigure else SETUP["climate"],
+            **({"outdoor_temperature": outdoor} if outdoor else {}),
+        },
+    )
+    assert result["step_id"] == "room"
+    return entry, flow, result
+
+
+@pytest.mark.parametrize("reconfigure", [False, True])
+@pytest.mark.parametrize("margin", [0, 0.5, 1, 1.5, 2, 2.5, 3])
+async def test_setpoint_margin_setup_and_reconfigure(
+    hass, enable_custom_integrations, aioclient_mock, reconfigure, margin
+):
+    entry, flow, result = await margin_room(hass, aioclient_mock, reconfigure)
+    assert suggested(result)["setpoint_margin_c"] == 0
+    marker = next(
+        key for key in result["data_schema"].schema if key == "setpoint_margin_c"
+    )
+    field = result["data_schema"].schema[marker]
+    assert field.config == {
+        "min": 0,
+        "max": 3,
+        "step": 0.5,
+        "unit_of_measurement": "K",
+        "mode": "box",
+    }
+    assert field.serialize() == {"selector": {"number": field.config}}
+    # Visual defaults must not materialize an omitted value during validation.
+    assert "setpoint_margin_c" not in result["data_schema"](LIMITS)
+    with (
+        patch("custom_components.climatiq.async_setup_entry", return_value=True),
+        patch.object(type(hass.services), "async_call") as services,
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            flow, {**LIMITS, "temperature": "sensor.room", "setpoint_margin_c": margin}
+        )
+        await hass.async_block_till_done()
+        services.assert_not_called()
+    if entry is None:
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        entry = result["result"]
+    else:
+        assert result["reason"] == "reconfigure_successful"
+    saved = entry.data["units"][0]
+    assert (saved["min_c"], saved["max_c"]) == (20, 23)
+    assert saved["slot"] == (4 if reconfigure else 0)
+    assert "step_override_c" not in saved
+    if margin:
+        assert saved["setpoint_margin_c"] == margin
+        assert type(saved["setpoint_margin_c"]) is float
+    else:
+        assert "setpoint_margin_c" not in saved
+
+
+@pytest.mark.parametrize("reconfigure", [False, True])
+@pytest.mark.parametrize("submitted", [{}, {"setpoint_margin_c": 0}])
+async def test_disabled_setpoint_margin_adds_no_unit_fields(
+    hass, enable_custom_integrations, aioclient_mock, reconfigure, submitted
+):
+    entry, flow, _ = await margin_room(hass, aioclient_mock, reconfigure)
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            flow, {**LIMITS, **submitted}
+        )
+        await hass.async_block_till_done()
+    entry = entry or result["result"]
+    assert entry.data["units"][0] == unit("climate.one", slot=4 if reconfigure else 0)
+
+
+@pytest.mark.parametrize(
+    "submitted, expected",
+    [
+        ({}, 1.5),
+        ({"setpoint_margin_c": 0}, None),
+        ({"setpoint_margin_c": 3}, 3),
+    ],
+)
+async def test_existing_setpoint_margin_preserved_changed_or_removed(
+    hass, enable_custom_integrations, aioclient_mock, submitted, expected
+):
+    entry, flow, result = await margin_room(
+        hass, aioclient_mock, True, setpoint_margin_c=1.5
+    )
+    assert suggested(result)["setpoint_margin_c"] == 1.5
+    assert "setpoint_margin_c" not in result["data_schema"](
+        {"temperature": "sensor.room"}
+    )
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            flow, {"temperature": "sensor.room", **submitted}
+        )
+        await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    saved = entry.data["units"][0]
+    assert (saved["min_c"], saved["max_c"]) == (20, 23)
+    if expected is None:
+        assert "setpoint_margin_c" not in saved
+    else:
+        assert saved["setpoint_margin_c"] == expected
+
+
+@pytest.mark.parametrize(
+    "margin",
+    [
+        True,
+        False,
+        None,
+        "1.0",
+        -0.5,
+        3.5,
+        0.25,
+        2.1,
+        float("nan"),
+        float("inf"),
+        -float("inf"),
+        10**400,
+        [],
+        {},
+    ],
+)
+async def test_invalid_setpoint_margin_is_not_saved(
+    hass, enable_custom_integrations, aioclient_mock, margin
+):
+    entry, flow, _ = await margin_room(hass, aioclient_mock, True, setpoint_margin_c=1)
+    original = dict(entry.data)
+    result = await hass.config_entries.flow.async_configure(
+        flow, {"temperature": "sensor.room", "setpoint_margin_c": margin}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"setpoint_margin_c": "invalid_setpoint_margin"}
+    assert entry.data == original
+
+
+@pytest.mark.parametrize(
+    "temperature", [None, "sensor.missing", "sensor.humidity", "sensor.outdoor"]
+)
+async def test_positive_setpoint_margin_requires_external_room_sensor(
+    hass, enable_custom_integrations, aioclient_mock, temperature
+):
+    hass.states.async_set("sensor.humidity", "40", {"device_class": "humidity"})
+    hass.states.async_set("sensor.outdoor", "5", {"device_class": "temperature"})
+    # The source type and exclusion rules are the same as for the room itself.
+    _, flow, _ = await margin_room(
+        hass, aioclient_mock, False, outdoor="sensor.outdoor"
+    )
+    result = await hass.config_entries.flow.async_configure(
+        flow,
+        {
+            **LIMITS,
+            **({"temperature": temperature} if temperature else {}),
+            "setpoint_margin_c": 0.5,
+        },
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"]["setpoint_margin_c"] == "setpoint_margin_requires_sensor"
+
+
+def test_setpoint_margin_translations_and_compatibility_hint():
+    root = Path(__file__).resolve().parents[1] / "custom_components" / "climatiq"
+    paths = [
+        root / "strings.json",
+        root / "translations" / "en.json",
+        root / "translations" / "de.json",
+    ]
+    texts = [json.loads(path.read_text()) for path in paths]
+    for text in texts:
+        room = text["config"]["step"]["room"]
+        assert room["data"]["setpoint_margin_c"]
+        assert "App ≥0.4.0" in room["data_description"]["setpoint_margin_c"]
+        for error in ("invalid_setpoint_margin", "setpoint_margin_requires_sensor"):
+            assert text["config"]["error"][error]
+    assert texts[0] == texts[1]
+
+
+async def test_setpoint_margin_stays_per_unit(
+    hass, enable_custom_integrations, aioclient_mock
+):
+    native_states(hass)
+    hass.states.async_set("climate.two", "heat")
+    aioclient_mock.get(URL + "/v1/health", json={"service": "climatiq", "api": 1})
+    flow = await start(hass)
+    await hass.config_entries.flow.async_configure(
+        flow, {**SETUP, "climate": ["climate.one", "climate.two"]}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        flow, {**LIMITS, "temperature": "sensor.room", "setpoint_margin_c": 3}
+    )
+    assert result["step_id"] == "room"
+    assert suggested(result)["setpoint_margin_c"] == 0
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(flow, LIMITS)
+        await hass.async_block_till_done()
+    first, second = result["result"].data["units"]
+    assert first["setpoint_margin_c"] == 3
+    assert "setpoint_margin_c" not in second
+    assert (
+        (first["min_c"], first["max_c"])
+        == (second["min_c"], second["max_c"])
+        == (20, 23)
+    )
+
+
+async def test_setpoint_margin_does_not_bypass_device_grid_validation(
+    hass, enable_custom_integrations, aioclient_mock
+):
+    native_states(hass, target_temp_step=0.3)
+    _, result = await plant(hass, aioclient_mock, [unit("climate.one")])
+    flow = result["flow_id"]
+    await hass.config_entries.flow.async_configure(
+        flow, {"url": URL, "name": "Shadow", "shadow_control": True}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        flow, {"temperature": "sensor.room", "setpoint_margin_c": 3}
+    )
+    assert result["errors"] == {"step_override_c": "invalid_control_grid"}
 
 
 @pytest.mark.parametrize("mode", ["native_control", "shadow_control"])
