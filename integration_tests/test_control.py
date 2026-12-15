@@ -9,6 +9,7 @@ import sys
 import threading
 from pathlib import Path
 from http.client import HTTPConnection, HTTPResponse
+from unittest.mock import patch
 
 import pytest
 
@@ -749,3 +750,291 @@ def test_standalone_import():
         "to_c": 22.5,
     }
     assert completed.stderr == ""
+
+
+def economic_unit(action="advance", **changes):
+    return unit(
+        **{
+            "economic_step": action,
+            "setpoint_c": 22 if action == "advance" else 22.5,
+            "samples": [[180, 21.5], [60, 21.4]],
+            **changes,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "action,current,target",
+    [
+        ("advance", 22, 22.5),
+        ("advance", 20, 20.5),
+        ("advance", 23.5, 24),
+        ("return", 22.5, 22),
+        ("return", 20.5, 20),
+        ("return", 24, 23.5),
+    ],
+)
+def test_attested_economic_step_keeps_existing_wire_shape(
+    call, action, current, target
+):
+    data = payload([economic_unit(action, setpoint_c=current)])
+    original = copy.deepcopy(data)
+    expected = {
+        "request_id": REQUEST_ID,
+        "command": {"index": 0, "from_c": float(current), "to_c": float(target)},
+    }
+    assert call(data) == expected
+    assert call(data) == expected  # Pure relay; HA owns the one-shot attestation.
+    assert data == original
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"blocked": True},
+        {"mode": "off"},
+        {"mode": "other"},
+        {"step_c": 1},
+        {"step_c": 0.3},
+        {"step_c": None},
+        {"setpoint_c": None},
+        {"setpoint_c": 22.25},
+        {"setpoint_c": 19.5},
+        {"setpoint_c": 24.5},
+        {"device_min_c": None},
+        {"device_max_c": None},
+        {"device_min_c": 22.25},
+        {"device_max_c": 22.4},
+        {"setpoint_margin_c": 0},
+        {"setpoint_margin_c": 1},
+        {"allow_heat_start": True},
+        {"min_c": 15.9},
+        {"max_c": 28.1},
+        {"samples": []},
+        {"samples": [[0, 21.4]]},
+        {"samples": [[400, 21.5], [300.0001, 21.4]]},
+        {"samples": [[600.0001, 21.5], [0, 21.4]]},
+    ],
+)
+@pytest.mark.parametrize("action", ["advance", "return"])
+def test_economic_step_cannot_bypass_device_profile_or_fresh_evidence(
+    call, changes, action
+):
+    assert call(payload([economic_unit(action, **changes)]))["command"] is None
+
+
+@pytest.mark.parametrize(
+    "samples",
+    [
+        [[60, 21.4], [0, 21.4]],
+        [[600, 21.5], [300, 21.4]],
+        [[0, 21.4], [180, 21.5]],
+        [[601, 19], [180, 21.5], [60, 21.4]],
+        [[180, 20], [60, 20]],
+    ],
+)
+def test_economic_advance_accepts_exact_time_and_comfort_boundaries(call, samples):
+    assert call(payload([economic_unit(samples=samples)]))["command"] == {
+        "index": 0,
+        "from_c": 22,
+        "to_c": 22.5,
+    }
+
+
+@pytest.mark.parametrize(
+    "samples",
+    [
+        [[180, 21.4], [60, 21.5]],  # Last comparison rises.
+        [[300, 20], [150, 22], [0, 21.9]],  # Last pair falls but whole trend rises.
+        [[180, 22.1], [60, 22.1]],  # Above the comfort midpoint.
+        [[180, 19.5], [60, 21.4]],  # Historical cold report in the window.
+        [[180, 24.5], [60, 21.4]],  # Historical hot report in the window.
+    ],
+)
+def test_economic_advance_requires_in_band_non_rising_lower_half(call, samples):
+    assert call(payload([economic_unit(samples=samples)]))["command"] is None
+
+
+@pytest.mark.parametrize(
+    "samples",
+    [
+        [[180, 21.4], [60, 21.8]],  # Return does not require a falling trend.
+        [[180, 19.5], [0, 20]],  # Latest has recovered to the exact floor.
+        [[180, 25], [60, 24.2]],  # Cooling overheat: no normal correction due.
+    ],
+)
+def test_economic_return_requires_latest_not_below_floor(call, samples):
+    assert call(payload([economic_unit("return", samples=samples)]))["command"] == {
+        "index": 0,
+        "from_c": 22.5,
+        "to_c": 22,
+    }
+
+
+@pytest.mark.parametrize("action,current", [("advance", 24), ("return", 20)])
+def test_economic_step_cannot_cross_user_band(call, action, current):
+    assert call(payload([economic_unit(action, setpoint_c=current)]))["command"] is None
+
+
+@pytest.mark.parametrize("action", ["advance", "return"])
+def test_normal_command_wins_over_economy_regardless_of_configuration_order(
+    call, action
+):
+    assert call(payload([economic_unit(action), unit()]))["command"] == {
+        "index": 1,
+        "from_c": 22,
+        "to_c": 22.5,
+    }
+    assert call(payload([unit(), economic_unit(action)]))["command"]["index"] == 0
+
+
+@pytest.mark.parametrize("action", ["advance", "return"])
+def test_rollback_keeps_priority_over_both_normal_and_economic_commands(call, action):
+    assert call(payload([economic_unit(action), unit(), rollback_unit()]))[
+        "command"
+    ] == {"index": 2, "from_c": 25, "to_c": 24.5}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"blocked": True},  # A pause does not erase the cold demand.
+        {"setpoint_c": 24},  # Normal command cannot exceed its cap.
+        {"samples": [[180, 19.2], [0, 19.5]]},  # Already recovering but still too cold.
+        {"samples": [[0, 19.5]]},  # Not enough evidence for regular control.
+        {"samples": []},  # Unknown active room.
+        {"samples": [[500, 21], [301, 21]]},  # Stale active room.
+    ],
+)
+@pytest.mark.parametrize("action", ["advance", "return"])
+def test_unresolved_comfort_need_or_unknown_active_room_blocks_economy(
+    call, changes, action
+):
+    assert call(payload([economic_unit(action), unit(**changes)]))["command"] is None
+
+
+@pytest.mark.parametrize("action", ["advance", "return"])
+def test_economy_can_act_when_other_devices_are_within_band(call, action):
+    comfortable = unit(samples=[[180, 22], [60, 22]])
+    assert call(payload([comfortable, economic_unit(action)]))["command"]["index"] == 1
+
+
+def test_attested_return_precedes_new_economic_advance_and_only_one_is_proposed(call):
+    assert call(payload([economic_unit(), economic_unit("return")]))["command"] == {
+        "index": 1,
+        "from_c": 22.5,
+        "to_c": 22,
+    }
+    assert call(payload([economic_unit(), economic_unit()]))["command"]["index"] == 0
+
+
+def test_regular_heat_start_is_not_replaced_by_an_economic_move(call):
+    starting = unit(
+        mode="off",
+        allow_heat_start=True,
+        setpoint_c=16,
+        samples=[[300, 19], [150, 19], [0, 19]],
+    )
+    assert call(payload([economic_unit(), starting]))["command"] == {
+        "index": 1,
+        "from_c": 16,
+        "to_c": 22,
+        "hvac_mode": "heat",
+    }
+
+
+@pytest.mark.parametrize("action", ["advance", "return"])
+def test_economic_flag_does_not_change_existing_normal_or_rollback_paths(call, action):
+    ordinary = payload([unit(economic_step=action)])
+    assert call(ordinary) == call(payload([unit()]))
+    assert call(payload([rollback_unit(economic_step=action)])) == call(
+        payload([rollback_unit()])
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        True,
+        False,
+        0,
+        1,
+        "Advance",
+        "RETURN",
+        "advance ",
+        "",
+        [],
+        {},
+        float("nan"),
+    ],
+)
+def test_malformed_economic_step_rejects_whole_request_before_normal_action(
+    endpoint, value
+):
+    data = payload([unit(), economic_unit(economic_step=value)])
+    with pytest.raises(ValueError):
+        planner.control(data)
+    assert http(endpoint, json.dumps(data)) == (400, {"error": "request_rejected"})
+
+
+def test_economic_unit_does_not_add_preview_fields_or_change_preview_validation(
+    endpoint,
+):
+    data = {
+        "outdoor_c": None,
+        "units": [{k: v for k, v in economic_unit().items() if k != "blocked"}],
+    }
+    assert http(endpoint, json.dumps(data), path="/v1/preview")[0] == 400
+
+
+@pytest.mark.parametrize("action", ["advance", "return"])
+def test_off_peer_with_passive_solar_gain_does_not_veto_economy(call, action):
+    passive = unit(mode="off", samples=[[180, 25], [0, 26]])
+    assert call(payload([economic_unit(action), passive]))["command"]["index"] == 0
+
+
+@pytest.mark.parametrize(
+    "samples", [[], [[500, 19], [301, 19]], [[500, 25], [301, 26]]]
+)
+@pytest.mark.parametrize("allowed_start", [False, True])
+def test_stale_off_peer_cannot_block_attested_return(call, samples, allowed_start):
+    peer = unit(mode="off", allow_heat_start=allowed_start, samples=samples)
+    assert call(payload([peer, economic_unit("return")]))["command"] == {
+        "index": 1,
+        "from_c": 22.5,
+        "to_c": 22,
+    }
+
+
+def test_no_economic_attestation_does_not_add_any_direction_evaluation():
+    quiet = unit(samples=[[180, 22], [60, 22]])
+    with patch.object(
+        planner, "_direction", side_effect=AssertionError("unexpected direction check")
+    ):
+        assert planner.control(payload([quiet]))["command"] is None
+
+
+def test_economic_guard_does_not_call_direction_for_an_off_peer():
+    passive = unit(mode="off", samples=[[180, 25], [0, 26]])
+    with patch.object(
+        planner, "_direction", side_effect=AssertionError("unexpected direction check")
+    ):
+        assert (
+            planner.control(payload([economic_unit("return"), passive]))["command"][
+                "index"
+            ]
+            == 0
+        )
+
+
+def test_advance_needs_sixty_seconds_but_attested_return_can_use_two_fresh_reports(
+    call,
+):
+    samples = [[30, 21.5], [0, 21.4]]
+    assert call(payload([economic_unit(samples=samples)]))["command"] is None
+    assert call(payload([economic_unit("return", samples=samples)]))["command"] == {
+        "index": 0,
+        "from_c": 22.5,
+        "to_c": 22,
+    }
