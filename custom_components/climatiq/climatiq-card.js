@@ -29,6 +29,7 @@
       too_cold: "Zu kühl", too_warm: "Zu warm", comfortable: "Angenehm", too_loud: "Zu laut", draft: "Zugluft",
       feedbackSaved: "Feedback lokal gespeichert. Kein unmittelbares Schalten.",
       feedbackFailed: "Feedback nicht gespeichert. Bitte erneut versuchen.",
+      discarded: "Letzte Meldung entfernt.", discardFailed: "Meldung konnte nicht entfernt werden.",
       automation: "Automatik", disconnected: "Nicht verbunden", paused: "Manuell pausiert", excluded: "Zum Schutz ausgeschlossen",
       preview: "Heizvorschau ohne Schaltung", noPreview: "Kein Sollwertvorschlag", conflict: "Betriebsarten der Anlage prüfen",
       shadow: "Schattenregelung", shadowWaiting: "Wartet auf Messwerte", shadowBlocked: "Gesperrt",
@@ -63,6 +64,7 @@
       too_cold: "Too cold", too_warm: "Too warm", comfortable: "Comfortable", too_loud: "Too loud", draft: "Draft",
       feedbackSaved: "Feedback stored locally. No immediate device changes.",
       feedbackFailed: "Feedback not saved. Please try again.",
+      discarded: "Last report removed.", discardFailed: "Could not remove the report.",
       automation: "Automation", disconnected: "Not connected", paused: "Paused", excluded: "Excluded",
       preview: "Heating preview only", noPreview: "No proposed setpoint", conflict: "Check system operating modes",
       shadow: "Shadow control", shadowWaiting: "Waiting for readings", shadowBlocked: "Blocked",
@@ -188,6 +190,12 @@
               <button type="button" class="action" data-kind="too_loud"></button>
               <button type="button" class="action" data-kind="draft"></button>
             </div>
+            <details id="insights" hidden>
+              <summary id="learningLabel"></summary>
+              <p class="meta" id="learning"></p>
+              <p class="meta" id="thermal" hidden></p>
+              <button type="button" class="action" id="discard" hidden></button>
+            </details>
             <p class="meta" id="automation" role="status"></p>
             <button type="button" class="action" id="resume" hidden></button>
             <p id="feedback" role="status" aria-live="polite" aria-atomic="true" hidden></p>
@@ -256,6 +264,7 @@
         if (kind) this._comfortAction("feedback", kind);
       });
       this._el.resume.addEventListener("click", () => this._comfortAction("resume"));
+      this._el.discard.addEventListener("click", () => this._comfortAction("discard_feedback"));
       this._el.more.addEventListener("click", () => {
         const { climateId } = this._model();
         if (!climateId || !this._hass?.states?.[climateId]) return;
@@ -352,6 +361,29 @@
         button.setAttribute("aria-disabled", String(this._pending || !canFeedback));
       }
       const automation = model.attrs.automation_state;
+      const learning = model.attrs.comfort_learning;
+      this._el.insights.hidden = !learning;
+      if (learning) {
+        set("learningLabel", de ? "Komfortlernen und Prognose" : "Comfort learning and forecast");
+        const progress = de ? `Rückmeldungen an ${learning.days} Tagen` : `Feedback on ${learning.days} days`;
+        const target = finite(learning.suggested_target_c) ?
+          (de ? "Vorschlag " : "Suggestion ") + comfort(learning.suggested_target_c) :
+          (de ? "Noch kein Vorschlag" : "No suggestion yet");
+        set("learning", learning.status === "storage_error" ?
+          (de ? "Meldungen nicht lesbar" : "Reports unavailable") :
+          `${learning.local_hours} · ${progress} · ${target}`);
+        const forecasts = [30, 60].map(minutes => {
+          const value = model.attrs[`thermal_forecast_${minutes}_c`];
+          const selected = model.attrs.thermal_quality?.[minutes]?.selected_model;
+          if (!finite(value) || !["baseline", "optional"].includes(selected)) return "";
+          return `${minutes} min · ${comfort(value)}`;
+        }).filter(Boolean);
+        this._el.thermal.hidden = !forecasts.length;
+        set("thermal", forecasts.join("  /  "));
+        this._el.discard.hidden = !model.attrs.comfort_feedback_last_id || learning.status === "storage_error";
+        this._el.discard.disabled = this._pending || !canFeedback;
+        set("discard", de ? "Letzte Meldung entfernen" : "Remove last report");
+      }
       this._el.preview.hidden = shadow || !model.attrs.preview_reason || model.state === "unavailable";
       const forecast = finite(model.attrs.preview_c) ? comfort(model.attrs.preview_c) :
         model.attrs.preview_reason === "mode_conflict" ? labels.conflict : labels.noPreview;
@@ -436,7 +468,7 @@
       if (!this._el.confirmReason.hidden) set("confirmReason", de
         ? `„${labels[this._reason]}“ als Feedback speichern`
         : `Save “${labels[this._reason]}” as feedback`);
-      this._el.feedback.classList.toggle("error", ["failed", "feedbackFailed", "resumeFailed"].includes(this._message));
+      this._el.feedback.classList.toggle("error", ["failed", "feedbackFailed", "resumeFailed", "discardFailed"].includes(this._message));
       this._el.controls?.setAttribute("aria-busy", String(this._pending));
       this._el.feelings.setAttribute("aria-busy", String(this._pending));
     }
@@ -449,6 +481,10 @@
       if (service === "feedback") {
         if (!["too_cold", "too_warm", "comfortable", "too_loud", "draft"].includes(kind)) return;
         data.feedback = kind;
+        if (attrs.comfort_learning) data.confirmed = true;
+      } else if (service === "discard_feedback") {
+        if (!attrs.comfort_feedback_last_id || !attrs.comfort_learning) return;
+        data.record_id = attrs.comfort_feedback_last_id;
       } else if (service === "resume") {
         if (attrs.shadow_control === true || attrs.automation_state !== "paused" || typeof attrs.pause_until !== "string" ||
             !/^\d{4}-\d{2}-\d{2}T/.test(attrs.pause_until) || !Number.isFinite(Date.parse(attrs.pause_until))) return;
@@ -460,9 +496,13 @@
       this._render();
       try {
         await this._hass.callService("climatiq", service, data);
-        if (generation === this._generation) this._message = service === "feedback" ? "feedbackSaved" : "resumed";
+        if (generation === this._generation) this._message = {
+          feedback:"feedbackSaved", discard_feedback:"discarded", resume:"resumed"
+        }[service];
       } catch (_) {
-        if (generation === this._generation) this._message = service === "feedback" ? "feedbackFailed" : "resumeFailed";
+        if (generation === this._generation) this._message = {
+          feedback:"feedbackFailed", discard_feedback:"discardFailed", resume:"resumeFailed"
+        }[service];
       } finally {
         this._pending = false;
         this._render();

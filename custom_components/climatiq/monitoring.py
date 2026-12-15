@@ -41,6 +41,7 @@ class MonitorData:
     stable_s: float | None = None
     defrost_s: float | None = None
     compressor_on_since: datetime | None = None
+    compressor_start_observed: bool = False
     defrost_on_since: datetime | None = None
     frequency_hz: float | None = None
 
@@ -154,6 +155,7 @@ class PlantMonitor(DataUpdateCoordinator):
         if new_state == "on":
             setattr(data, attr, now)
             if kind == "compressor":
+                data.compressor_start_observed = True
                 data.starts += 1
             return
         self._close_interval(data, kind, now)
@@ -171,8 +173,13 @@ class PlantMonitor(DataUpdateCoordinator):
             data.short_cycles = data.short_cycles or 0
             data.runtime_s += duration
             data.stable_s += max(0.0, duration - self.short_cycle_s)
-            if complete and duration < self.short_cycle_s:
+            if (
+                complete
+                and data.compressor_start_observed
+                and duration < self.short_cycle_s
+            ):
                 data.short_cycles += 1
+            data.compressor_start_observed = False
         else:
             data.defrost_s = data.defrost_s or 0.0
             data.defrost_s += duration
@@ -240,10 +247,6 @@ class MonitoringMetric(CoordinatorEntity, SensorEntity):
         return value
 
 
-class MonitoringCount(MonitoringMetric):
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
-
-
 async def monitoring_metrics(hass, entry):
     if not any(
         entry.data.get(key)
@@ -256,9 +259,9 @@ async def monitoring_metrics(hass, entry):
     if coordinator.compressor:
         entities.extend(
             [
-                MonitoringCount(coordinator, "starts"),
+                MonitoringMetric(coordinator, "starts"),
                 MonitoringMetric(coordinator, "runtime_s", UnitOfTime.MINUTES),
-                MonitoringCount(coordinator, "short_cycles"),
+                MonitoringMetric(coordinator, "short_cycles"),
                 MonitoringMetric(coordinator, "stable_s", UnitOfTime.MINUTES),
             ]
         )

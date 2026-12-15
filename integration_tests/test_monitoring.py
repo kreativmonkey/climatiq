@@ -87,8 +87,32 @@ async def test_monitoring_does_not_integrate_unavailable_gap_or_fake_start(
     await hass.async_block_till_done()
     assert monitor.data.starts == 0
     assert monitor.data.runtime_s == pytest.approx(measured + 300)
-    assert monitor.data.short_cycles == 1
+    assert monitor.data.short_cycles == 0
     assert monitor.data.stable_s == 0
+
+
+async def test_partial_run_at_restart_and_interrupted_long_run(hass, freezer):
+    freezer.move_to("2026-01-15T12:00:00+00:00")
+    config = entry()
+    config.add_to_hass(hass)
+    name = "binary_sensor.compressor"
+    hass.states.async_set(name, "on")
+    monitor = PlantMonitor(hass, config)
+    await monitor.async_start()
+    freezer.tick(timedelta(minutes=2))
+    hass.states.async_set(name, "off")
+    await hass.async_block_till_done()
+    assert monitor.data.short_cycles == monitor.data.starts == 0
+    hass.states.async_set(name, "on")
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(minutes=14))
+    assert monitor.current_stable_s == 240
+    hass.states.async_set(name, "unavailable")
+    await hass.async_block_till_done()
+    assert monitor.data.stable_s == 240
+    assert monitor.data.runtime_s == 960
+    assert monitor.data.starts == 1
+    assert monitor.data.short_cycles == 0
 
 
 async def test_monitoring_entities_are_registered_and_unknown_is_not_zero(

@@ -907,3 +907,35 @@ def test_config_editor_explicit_false_survives_rerender(page, kind):
         "entity": "sensor.other_plant",
     }
     assert page.evaluate("calls") == []
+
+
+def test_learning_confirmation_and_retraction_are_room_scoped(page):
+    page.evaluate("""() => {
+        const room=hass.states["sensor.room"];
+        hass.states["sensor.room"]={...room,attributes:{...room.attributes,
+            shadow_control:true,comfort_feedback_last_id:"first",
+            comfort_learning:{status:"suggested",days:4,local_hours:"18:00–21:00",suggested_target_c:22.5},
+            thermal_forecast_30_c:21.9,thermal_forecast_60_c:20.0,
+            thermal_quality:{"30":{selected_model:"optional"},"60":{selected_model:"persistence"}}}};
+        card.hass={...hass,states:{...hass.states}};
+    }""")
+    page.locator(".summary").click()
+    page.locator("#learningLabel").click()
+    expect(page.locator("#learning")).to_contain_text("22,5 °C")
+    expect(page.locator("#thermal")).to_have_text("30 min · 21,9 °C")
+    assert page.evaluate("calls") == []
+    page.locator("#discard").click()
+    assert page.evaluate("calls") == [
+        [
+            "climatiq",
+            "discard_feedback",
+            {"entity_id": "sensor.room", "record_id": "first"},
+        ]
+    ]
+    page.locator("[data-kind=too_warm]").click()
+    assert page.evaluate("calls.at(-1)") == [
+        "climatiq",
+        "feedback",
+        {"entity_id": "sensor.room", "feedback": "too_warm", "confirmed": True},
+    ]
+    assert page.locator("#plus").is_disabled()

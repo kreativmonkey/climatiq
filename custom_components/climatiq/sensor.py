@@ -31,7 +31,11 @@ async def async_setup_entry(hass, entry, async_add_entities):
         if (
             existing.platform == DOMAIN
             and existing.unique_id.startswith(
-                (f"{entry.entry_id}_comfort_", f"{entry.entry_id}_metric_")
+                (
+                    f"{entry.entry_id}_comfort_",
+                    f"{entry.entry_id}_metric_",
+                    f"{entry.entry_id}_monitor_",
+                )
             )
             and existing.unique_id not in current
         ):

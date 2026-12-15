@@ -1,4 +1,6 @@
-# ClimatIQ · 0.3.0
+# ClimatIQ · 0.3.1
+
+The room regulator now reduces a previous heating correction one step at a time while the measured room is still below target. This affects the stateful regulator and leaves the observation-only decision API compatible with 0.3.0.
 
 The app provides comfort assessment, a separate heating preview, and an opt-in heating planner with command validation. It has no Home Assistant credentials, entity IDs or service access. Only the HA integration relays validated temperature commands. No HA token is required.
 

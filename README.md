@@ -10,7 +10,7 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 - **You're in control.** Manual changes pause native heating control for 30 minutes. Resume earlier from the room card.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.5.0 · App 0.3.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.6.0 · App 0.3.1** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 ## Get started
 
@@ -72,6 +72,16 @@ Select the optional sensors during setup or **Reconfigure** an existing system. 
 A lower value means less electricity per degree day. Compare periods with the same building, meter, base and similar comfort. For a week, divide total kWh by total Kd across the same complete days. Mild days and early mornings can give unstable ratios. Sun, wind, defrosting, preheating and stored heat can shift the result. The meter includes standby and any cooling. Measuring COP would also require the heat delivered.
 
 Daily values use Home Assistant Recorder's five-minute statistics and local midnight. Choose an energy sensor with state class `total` or `total_increasing`. The outdoor sensor needs mean statistics. A dash means the required data is missing or the ratio is undefined because there are no heating degree days. These readings work in shadow mode and do not change control decisions.
+
+## What ClimatIQ learns in observation mode
+
+Open a room and expand **Comfort learning and forecast**. Suggestions stay inside the limits you set. Neither the comfort suggestions nor the temperature forecasts adjust the air conditioner.
+
+- **Time of day.** Explicit comfort reports count once per local day in each three-hour period. The last confirmed temperature report for that room and period wins. After at least three days with the same comfort band in the past 60 days, a 75% majority can shift the suggested target up or down by up to 0.5 °C from the midpoint. Noise and draft reports have no temperature vote. Remove a mistaken report in the dialog. The Home Assistant action `climatiq.reset_comfort` permanently clears the selected room's feedback.
+- **Temperature forecast.** Each room learns from five-minute observations. The integration checks predictions 30 and 60 minutes later. It compares the error of holding the current reading with a basic model and a model that can also use outdoor temperature, system power, room humidity and ventilation. It displays a learned forecast only after validation on at least 12 separate windows. View `thermal_quality` on the comfort sensor for mean absolute errors in °C and the selected model. Training starts over after a reload or restart. Confirmed comfort reports are saved locally.
+- **Optional measurements.** Under **Ventilation and compressor**, add any available airflow, supply and extract temperature sensors. Use the actual outdoor unit's running and defrost signals for starts, runtime and defrost duration. A frequency sensor in Hz adds a separate measurement. Indoor unit heating mode alone cannot establish that the compressor is running.
+
+Compressor counters cover the current integration session. A short cycle requires both a measured start and stop within the configured threshold (default 10 minutes). Runtime beyond the threshold counts only the excess minutes of each observed interval. Unknown periods add no time or starts. A reload or restart resets these counters.
 
 ## Compare the planner with your current controller
 

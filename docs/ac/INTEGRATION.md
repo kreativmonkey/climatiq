@@ -1,4 +1,4 @@
-# ClimatIQ für Home Assistant · Integration 0.5.0 · App 0.3.0
+# ClimatIQ für Home Assistant · Integration 0.6.0 · App 0.3.1
 
 Die Einrichtung aktiviert zunächst nur die Komfortbewertung. Optional gibt es eine schaltfreie Heizvorschau und eine separat freizugebende Heizregelung. Die App berechnet und validiert Heizschritte. Ausschließlich die HA-Integration sendet Stellbefehle. Ein HA-Token wird nicht benötigt. Mit der Raumkarte kannst du außerdem eine Empfindung melden, den Gerätesollwert ändern oder eine Handpause beenden.
 
@@ -51,6 +51,14 @@ Die Basistemperatur ist frei einstellbar von 5 bis 35 °C, Vorgabe 20 °C. Sie v
 Die Integration liest alle fünf Minuten die Kurzzeitstatistiken des Recorders. Sie bildet die Differenz der Zählersummen ab lokaler Mitternacht und berücksichtigt die tatsächliche Tageslänge bei Zeitumstellungen. Für den Quotienten müssen beide Reihen denselben Zeitraum abdecken. Bei der Außentemperatur werden innere Lücken bis zu zwölf Intervallen linear interpoliert. Fehlende Randwerte, längere Wetterlücken oder 0 Kd lassen den Quotienten unbekannt. Ein fehlender Recorder beeinträchtigt die Raumregelung und die aktuelle Leistungsmessung nicht.
 
 Für Vergleiche über mehrere vollständige Heiztage die Summe der kWh durch die Summe der Kd teilen. Gebäude, Zähler, Basis und Komfort sollten vergleichbar bleiben. Besonders morgens und an milden Tagen kann der Quotient stark schwanken. Vorheizen, Sonne, Wind, Abtauung und andere Betriebsarten beeinflussen ihn. Für eine Leistungszahl (COP) fehlt die abgegebene Wärmemenge.
+
+## Lernen und zusätzliche Sensoren
+
+Im Abschnitt **Lüftung und Verdichter** sind alle Eingänge optional. Für die Lüftung sind Volumenstrom, Zuluft und Abluft einzeln auswählbar. Je Raum lässt sich zusätzlich die relative Feuchte angeben. Die Integration beobachtet die Raumtemperatur in Fünfminutenintervallen. Sie prüft Prognosen nach 30 und 60 Minuten gegen die tatsächlich gemessene Temperatur, bevor sie mit dem Ergebnis weiterlernt. In `thermal_quality` stehen die mittleren absoluten Fehler der letzten bis zu 96 getrennten Prüfzeitfenster je Horizont. Nach mindestens 48 Trainingsbeispielen und 12 Prüfzeitfenstern muss ein Modell den Vergleichsfehler um mehr als 2 % senken. Andernfalls bleibt die aktuelle Temperatur die Vergleichsprognose. Der Dialog zeigt nur die besser bewerteten Modellprognosen. Der Modellzustand liegt im Arbeitsspeicher und beginnt nach einem Neuladen neu.
+
+Bei bestätigten Temperaturmeldungen zählt pro Raum, lokalem Kalendertag und festem Dreistundenfenster die letzte Stimme. Für dasselbe Komfortband werden bis zu 60 Tage berücksichtigt. Nach mindestens drei Tagen kann eine Mehrheit von mindestens 75 % eine Verschiebung um bis zu 0,5 K gegenüber der Bandmitte vorschlagen. Der Vorschlag bleibt innerhalb der Grenzen. Lüfteränderungen, Lärm und Zugluft zählen nicht als Temperaturwunsch. Unter **Komfortlernen und Prognose** lässt sich die letzte Meldung entfernen. Die Aktion `climatiq.reset_comfort` löscht den Verlauf des gewählten Raums dauerhaft. Bei automatisierten Aufrufen von `climatiq.feedback` die Bestätigung ausgeschaltet lassen.
+
+Starts, Laufzeit und Kurztakte benötigen ein echtes binäres Verdichtersignal. Die Abtaudauer benötigt ein eigenes binäres Signal. Eine Frequenzmessung in Hz kann unabhängig davon angezeigt werden. Die Zähler beginnen beim Laden der Anlage neu. Unterbrechungen zählen nicht als Laufzeit. Ein Kurztakt benötigt einen beobachteten Start und Stopp unterhalb der konfigurierten Dauer. Bei 14 Minuten Betrieb und einer Grenze von 10 Minuten zählen 4 Minuten zur Laufzeit oberhalb der Kurztaktgrenze. Das allein belegt keine gleichmäßige Verdichterleistung. Alle Auswertungen bleiben von der Gerätesteuerung getrennt.
 
 ## Beobachten und vergleichen
 

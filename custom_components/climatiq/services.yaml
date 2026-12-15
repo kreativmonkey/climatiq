@@ -18,6 +18,33 @@ feedback:
             - comfortable
             - too_loud
             - draft
+    confirmed:
+      required: false
+      default: false
+      selector:
+        boolean:
+discard_feedback:
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          filter:
+            - integration: climatiq
+              domain: sensor
+    record_id:
+      required: true
+      selector:
+        text:
+reset_comfort:
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          filter:
+            - integration: climatiq
+              domain: sensor
 resume:
   fields:
     entity_id:

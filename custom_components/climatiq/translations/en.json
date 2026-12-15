@@ -169,6 +169,24 @@
       },
       "intensity_yesterday": {
         "name": "Electricity per heating degree day yesterday"
+      },
+      "starts": {
+        "name": "Compressor starts"
+      },
+      "runtime_s": {
+        "name": "Compressor runtime"
+      },
+      "short_cycles": {
+        "name": "Short compressor cycles"
+      },
+      "stable_s": {
+        "name": "Runtime beyond short cycle threshold"
+      },
+      "defrost_s": {
+        "name": "Measured defrost duration"
+      },
+      "frequency_hz": {
+        "name": "Compressor frequency"
       }
     }
   },
@@ -184,6 +202,10 @@
         "feedback": {
           "name": "Feedback",
           "description": "How does the room feel right now?"
+        },
+        "confirmed": {
+          "name": "Confirm personal feedback",
+          "description": "Only confirmed feedback contributes to suggestions. Leave off for automated calls."
         }
       }
     },
@@ -198,6 +220,30 @@
         "pause_until": {
           "name": "Pause end",
           "description": "Use the exact current pause_until value."
+        }
+      }
+    },
+    "discard_feedback": {
+      "name": "Remove feedback",
+      "description": "Remove a mistaken report for this room.",
+      "fields": {
+        "entity_id": {
+          "name": "Comfort sensor",
+          "description": "ClimatIQ sensor for the indoor unit."
+        },
+        "record_id": {
+          "name": "Feedback ID",
+          "description": "Find the last ID in comfort_feedback_last_id."
+        }
+      }
+    },
+    "reset_comfort": {
+      "name": "Delete comfort history",
+      "description": "Permanently delete all saved feedback for this room. Other rooms are unaffected.",
+      "fields": {
+        "entity_id": {
+          "name": "Comfort sensor",
+          "description": "ClimatIQ sensor for the indoor unit."
         }
       }
     }

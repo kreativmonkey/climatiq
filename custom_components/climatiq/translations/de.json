@@ -169,6 +169,24 @@
       },
       "intensity_yesterday": {
         "name": "Verbrauch je Heizgradtag gestern"
+      },
+      "starts": {
+        "name": "Verdichterstarts"
+      },
+      "runtime_s": {
+        "name": "Verdichterlaufzeit"
+      },
+      "short_cycles": {
+        "name": "Kurze Verdichterzyklen"
+      },
+      "stable_s": {
+        "name": "Laufzeit oberhalb der Kurztaktgrenze"
+      },
+      "defrost_s": {
+        "name": "Gemessene Abtaudauer"
+      },
+      "frequency_hz": {
+        "name": "Verdichterfrequenz"
       }
     }
   },
@@ -184,6 +202,10 @@
         "feedback": {
           "name": "Rückmeldung",
           "description": "Wie fühlt sich der Raum gerade an?"
+        },
+        "confirmed": {
+          "name": "Persönliche Meldung bestätigen",
+          "description": "Nur bestätigte Meldungen fließen in Vorschläge ein. Für automatische Aufrufe ausgeschaltet lassen."
         }
       }
     },
@@ -198,6 +220,30 @@
         "pause_until": {
           "name": "Pausenende",
           "description": "Aktuellen Wert von pause_until unverändert übernehmen."
+        }
+      }
+    },
+    "discard_feedback": {
+      "name": "Meldung entfernen",
+      "description": "Entfernt eine irrtümliche Meldung für diesen Raum.",
+      "fields": {
+        "entity_id": {
+          "name": "Komfortsensor",
+          "description": "ClimatIQ-Sensor des Innengeräts."
+        },
+        "record_id": {
+          "name": "Meldungs-ID",
+          "description": "Die letzte ID steht im Attribut comfort_feedback_last_id."
+        }
+      }
+    },
+    "reset_comfort": {
+      "name": "Komfortverlauf löschen",
+      "description": "Löscht alle gespeicherten Meldungen dieses Raums dauerhaft. Andere Räume bleiben erhalten.",
+      "fields": {
+        "entity_id": {
+          "name": "Komfortsensor",
+          "description": "ClimatIQ-Sensor des Innengeräts."
         }
       }
     }
