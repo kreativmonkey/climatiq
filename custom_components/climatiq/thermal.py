@@ -4,7 +4,7 @@ Direct 30/60-minute ridge regressions learn temperature changes from five-minute
 observations. Every forecast is frozen at its origin, scored before training on
 its outcome, and compared on identical, non-overlapping validation windows.
 This estimates observed operation, not the causal effect of a proposed command.
-Learning and validation restart with the integration; all buffers are bounded.
+Learning and validation can be snapshotted with thermal_store; buffers are bounded.
 """
 
 from collections import deque
@@ -133,6 +133,7 @@ class ThermalModel:
         self.reported_at = None
         self.input_signature = None
         self.cached_predictions = {}
+        self.last_observed_at = None
 
     def _features(self, temperature, inputs, trend):
         setpoint = inputs.get("setpoint_c")
@@ -312,6 +313,8 @@ class ThermalModel:
             ):
                 return self._held(inputs, signature)
             return unavailable_forecast()
+        if self.last_observed_at is not None and at < self.last_observed_at:
+            return unavailable_forecast("clock_reversed")
         bin_at = at // INTERVAL * INTERVAL
         trend = 0.0
         new_bin = True
@@ -370,6 +373,7 @@ class ThermalModel:
         if new_bin:
             self.previous = (at, temperature)
         self.issued_at = at
+        self.last_observed_at = at
         self.reported_at = inputs.get("room_reported_at")
         self.input_signature = signature
         self.cached_predictions = cached_predictions
