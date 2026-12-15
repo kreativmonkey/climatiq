@@ -152,7 +152,13 @@
           "economic_control": "Allow economic heating decisions (explicit opt-in)",
           "base_load_kw": "House base load without heating (kW, optional)",
           "export_eur_kwh": "Feed-in compensation (€/kWh, optional)",
-          "fixed_eur_kwh": "Fixed electricity tariff (€/kWh, optional)"
+          "fixed_eur_kwh": "Fixed electricity tariff (€/kWh, optional)",
+          "fan_control": "Allow fan control during heating idle (explicit opt-in)",
+          "fan_exploration": "Allow fan-control exploration (separate opt-in)",
+          "fan_max_percent": "Maximum fan speed (%)",
+          "fan_min_percent": "Minimum fan speed (%)",
+          "fan_start_hour": "Fan schedule start hour (inclusive)",
+          "fan_end_hour": "Fan schedule end hour (exclusive)"
         },
         "data_description": {
           "adaptive_range": "Recommendations from verified stable data within current room limits only. No increase of existing maxima and no changes to start permissions or manual pauses.",
@@ -160,7 +166,13 @@
           "economic_control": "Off means compare economics only. On is separate explicit consent for an earlier heating step while the unit is already heating and room temperature remains within comfort limits.",
           "base_load_kw": "House load excluding the AC heating system, from 0 to 100 kW. Leave empty to disable PV surplus projections.",
           "export_eur_kwh": "Compensation for exported PV energy, from 0 to 5 €/kWh. Leave empty to disable export projections.",
-          "fixed_eur_kwh": "Constant tariff from 0 to 5 €/kWh. Use only when no dynamic electricity price is configured."
+          "fixed_eur_kwh": "Constant tariff from 0 to 5 €/kWh. Use only when no dynamic electricity price is configured.",
+          "fan_control": "Allows the configured fan percentage while the indoor unit is heating-idle. Before disabling it, wait until any pending fan setting has been returned.",
+          "fan_exploration": "Separately opts in to learning trials, limited to at most 5% of suitable runtime. Requires fan control.",
+          "fan_max_percent": "Integer from 20 to 100 percent; default 40.",
+          "fan_min_percent": "Integer from 1 to 99 percent; default 20. It must remain below the maximum.",
+          "fan_start_hour": "Integer from 0 to 23, inclusive; default 8.",
+          "fan_end_hour": "Integer from 1 to 24, exclusive; default 20. Start must be earlier than end."
         }
       }
     },
@@ -202,7 +214,11 @@
       "invalid_adaptive_range": "Explicitly enable or disable adaptive recommendations.",
       "invalid_economic_control": "Explicitly enable or disable economic control.",
       "invalid_economic_value": "Enter a finite value within the allowed economic range.",
-      "fixed_tariff_conflict": "A fixed tariff requires no configured dynamic electricity price."
+      "fixed_tariff_conflict": "A fixed tariff requires no configured dynamic electricity price.",
+      "invalid_fan_control": "Explicitly enable or disable fan control.",
+      "invalid_fan_exploration": "Explicitly enable or disable fan exploration.",
+      "fan_exploration_requires_control": "Fan exploration requires fan control.",
+      "invalid_fan_schedule": "Use integer fan settings within the allowed range; start must be before end."
     },
     "abort": {
       "duplicate_climate": "An indoor unit was assigned to another ClimatIQ entry during setup. Start setup again.",

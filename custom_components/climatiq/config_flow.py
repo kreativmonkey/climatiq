@@ -76,6 +76,18 @@ _ECONOMIC_INPUTS = (
     "fixed_eur_kwh",
 )
 
+_FAN_DEFAULTS = {
+    "fan_min_percent": 20,
+    "fan_max_percent": 40,
+    "fan_start_hour": 8,
+    "fan_end_hour": 20,
+}
+_FAN_INPUTS = (
+    "fan_control",
+    "fan_exploration",
+    *_FAN_DEFAULTS,
+)
+
 
 def _observation_section():
     fields = {
@@ -491,6 +503,45 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 is not None
             ):
                 errors["fixed_eur_kwh"] = "fixed_tariff_conflict"
+            fan_control = user_input.get("fan_control", False)
+            fan_exploration = user_input.get("fan_exploration", False)
+            if type(fan_control) is not bool:
+                errors["fan_control"] = "invalid_fan_control"
+            if type(fan_exploration) is not bool:
+                errors["fan_exploration"] = "invalid_fan_exploration"
+            elif fan_exploration and fan_control is not True:
+                errors["fan_exploration"] = "fan_exploration_requires_control"
+            fan_values = {}
+            for field, default in _FAN_DEFAULTS.items():
+                value = user_input.get(field)
+                if value is None:
+                    continue
+                minimum, maximum = {
+                    "fan_min_percent": (1, 99),
+                    "fan_max_percent": (20, 100),
+                    "fan_start_hour": (0, 23),
+                    "fan_end_hour": (1, 24),
+                }[field]
+                if (
+                    type(value) is not int
+                    or isinstance(value, bool)
+                    or not minimum <= value <= maximum
+                ):
+                    errors[field] = "invalid_fan_schedule"
+                else:
+                    fan_values[field] = value
+            if (
+                "fan_start_hour" in fan_values
+                and "fan_end_hour" in fan_values
+                and fan_values["fan_start_hour"] >= fan_values["fan_end_hour"]
+            ):
+                errors["fan_end_hour"] = "invalid_fan_schedule"
+            if (
+                "fan_min_percent" in fan_values
+                and "fan_max_percent" in fan_values
+                and fan_values["fan_min_percent"] >= fan_values["fan_max_percent"]
+            ):
+                errors["fan_max_percent"] = "invalid_fan_schedule"
             if not errors:
                 data = dict(self._existing.data)
                 for field in _LEARNING_INPUTS:
@@ -503,6 +554,15 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if economic_control:
                     data["economic_control"] = True
                 data.update(economic_values)
+                for field in _FAN_INPUTS:
+                    data.pop(field, None)
+                if fan_control:
+                    data["fan_control"] = True
+                if fan_exploration:
+                    data["fan_exploration"] = True
+                for field, value in fan_values.items():
+                    if previous.get(field) is not None or value != _FAN_DEFAULTS[field]:
+                        data[field] = value
                 return self.async_update_reload_and_abort(self._existing, data=data)
         fields = {
             vol.Optional(field): selector.EntitySelector(
@@ -541,6 +601,41 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     mode=selector.NumberSelectorMode.BOX,
                 )
             )
+        fields[vol.Optional("fan_control", default=False)] = _EconomicBooleanSelector()
+        fields[vol.Optional("fan_exploration", default=False)] = (
+            _EconomicBooleanSelector()
+        )
+        fields[vol.Optional("fan_max_percent", default=40)] = _EconomicNumberSelector(
+            selector.NumberSelectorConfig(
+                min=20,
+                max=100,
+                step=1,
+                unit_of_measurement="%",
+                mode=selector.NumberSelectorMode.BOX,
+            )
+        )
+        fields[vol.Optional("fan_min_percent", default=20)] = _EconomicNumberSelector(
+            selector.NumberSelectorConfig(
+                min=1,
+                max=99,
+                step=1,
+                unit_of_measurement="%",
+                mode=selector.NumberSelectorMode.BOX,
+            )
+        )
+        for field, minimum, maximum, default in (
+            ("fan_start_hour", 0, 23, 8),
+            ("fan_end_hour", 1, 24, 20),
+        ):
+            fields[vol.Optional(field, default=default)] = _EconomicNumberSelector(
+                selector.NumberSelectorConfig(
+                    min=minimum,
+                    max=maximum,
+                    step=1,
+                    unit_of_measurement="h",
+                    mode=selector.NumberSelectorMode.BOX,
+                )
+            )
         return self.async_show_form(
             step_id="learning_options",
             data_schema=self.add_suggested_values_to_schema(
@@ -563,6 +658,11 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     **{
                         field: previous[field]
                         for field in ("base_load_kw", "export_eur_kwh", "fixed_eur_kwh")
+                        if previous.get(field) is not None
+                    },
+                    **{
+                        field: previous[field]
+                        for field in _FAN_INPUTS
                         if previous.get(field) is not None
                     },
                 },
