@@ -53,7 +53,11 @@
           "climate": "Innengerät (auch nach Umbenennung)",
           "remove": "Dieses Innengerät aus der Anlage entfernen",
           "step_override_c": "Sollwert-Schrittweite des Geräts",
-          "humidity": "Relative Raumfeuchte (optional)"
+          "humidity": "Relative Raumfeuchte (optional)",
+          "setpoint_margin_c": "Zusätzlicher Gerätesollwertbereich (K, optional)"
+        },
+        "data_description": {
+          "setpoint_margin_c": "0 deaktiviert diese Option. Mit externem Raumfühler darf der Gerätesollwert eines bereits heizenden Geräts um diesen Betrag über der oberen oder unter der unteren Komfortgrenze liegen. Die Raum-Komfortgrenzen ändern sich nicht; Geräteraster und harte Grenzen von 16–30 °C gelten weiterhin. Benötigt ClimatIQ App ≥0.4.0."
         }
       },
       "reconfigure": {
@@ -124,6 +128,8 @@
       "native_confirmation_required": "Bestätige ausdrücklich, dass alle anderen Regler für diese Geräte deaktiviert sind.",
       "shadow_controller_conflict": "Schattenbetrieb ist nur ohne native Regelung und ohne AppDaemon-Statussensor möglich. Wähle genau einen Betriebsmodus.",
       "invalid_step_override": "Wähle Auto oder 1 °C.",
+      "invalid_setpoint_margin": "Gib eine endliche Zahl von 0 bis 3 K in Schritten von 0,5 K ein.",
+      "setpoint_margin_requires_sensor": "Ein positiver Gerätesollwert-Zuschlag benötigt einen externen Raumtemperatursensor. Wähle einen Sensor oder setze den Wert auf 0.",
       "invalid_control_grid": "Das Gerät muss gültige Temperaturgrenzen und eine gemeldete Schrittweite von 0,5 oder 1 °C haben. Das wirksame Raster muss am Geräteminimum beginnen, dort ausgerichtet sein und mindestens einen vollständigen Schritt zulassen. Für 1 °C muss das Minimum ein ganzer Celsiusgrad sein.",
       "invalid_energy_sensor": "Wähle einen Energiezähler der Geräteklasse Energie. Bei verfügbarem Messwert sind Wh, kWh oder MWh und die Zustandsklasse total oder total_increasing erforderlich.",
       "invalid_power_sensor": "Wähle einen Sensor der Geräteklasse Leistung. Bei verfügbarem Messwert muss die Einheit W, kW oder MW sein.",
