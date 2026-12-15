@@ -49,6 +49,82 @@ INPUT = RoomInput(
 
 
 class TestRoomRegulator(unittest.TestCase):
+    def test_preheat_unwind_keeps_one_step_and_waits_for_the_delayed_room(self):
+        # H-32/33: a warm raw reading and old hold evidence hid a cold control value.
+        for grid in (0.5, 1.0):
+            for shift in (0.0, 2.0):
+                with self.subTest(grid=grid, shift=shift):
+                    cfg = replace(CONFIG, step_c=grid, grid_c=grid)
+                    target = replace(
+                        TARGET, target_c=21.5 + shift, floor_c=20.5 + shift
+                    )
+                    base, current = 20 + shift, 24 + shift
+                    inp = replace(
+                        INPUT,
+                        outdoor_c=9,
+                        setpoint_c=current,
+                        temps=readings(
+                            (10, 20.98 + shift), (5, 21.36 + shift), (0, 21.61 + shift)
+                        ),
+                        control_temp_c=21.19 + shift,
+                    )
+                    state = RoomState(
+                        cold_base_setpoint_c=base,
+                        cold_base_floor_c=target.floor_c,
+                        cold_base_target_c=target.target_c,
+                        cold_base_bucket_c=5,
+                        last_step_at=minutes_ago(15),
+                        hold_offset={"5.0": -1.5},
+                        settled_room_c={"5.0": {str(base): 21.6 + shift}},
+                    )
+                    decision, state = regulate(cfg, target, inp, state)
+                    self.assertEqual(
+                        (decision.reason, decision.setpoint_c),
+                        ("cold_unwind", current - grid),
+                    )
+                    self.assertEqual(state.cold_base_setpoint_c, base)
+                    for minute in (5, 10, 15):
+                        now = NOW + timedelta(minutes=minute)
+                        inp = replace(
+                            inp,
+                            now=now,
+                            setpoint_c=current - grid,
+                            temps=(*inp.temps, (now, 21.61 + shift + minute * 0.02)),
+                        )
+                        decision, updated = regulate(cfg, target, inp, state)
+                        if minute < cfg.dead_time_min:
+                            self.assertEqual(decision.setpoint_c, current - grid)
+                            self.assertEqual(updated.last_step_at, state.last_step_at)
+                        else:
+                            self.assertEqual(
+                                (decision.reason, decision.setpoint_c),
+                                ("cold_unwind", current - 2 * grid),
+                            )
+
+    def test_preheat_unwind_still_releases_proven_excess_when_room_has_recovered(self):
+        cfg = replace(CONFIG, step_c=1, grid_c=1)
+        target = replace(TARGET, target_c=21.5, floor_c=20.5)
+        for control in (21.7, 22.0, 23.0):
+            with self.subTest(control=control):
+                inp = replace(
+                    INPUT,
+                    setpoint_c=24,
+                    outdoor_c=9,
+                    control_temp_c=control,
+                    temps=readings((10, 21), (5, 21.4), (0, 21.9)),
+                )
+                state = RoomState(
+                    cold_base_setpoint_c=20,
+                    last_step_at=minutes_ago(15),
+                    hold_offset={"5.0": -1.5},
+                    settled_room_c={"5.0": {"20.0": 21.6}},
+                )
+                decision, state = regulate(cfg, target, inp, state)
+                self.assertEqual(
+                    (decision.reason, decision.setpoint_c), ("cold_unwind", 20)
+                )
+                self.assertIsNone(state.cold_base_setpoint_c)
+
     def unwind_trial(self, grid=1):
         cfg = replace(CONFIG, step_c=grid, grid_c=grid)
         target = replace(TARGET, target_c=21.5, floor_c=21.5)
