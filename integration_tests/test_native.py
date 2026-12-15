@@ -152,6 +152,114 @@ async def test_manual_pause_persists_reload_and_resume_action(hass, plant):
     assert writes == []
 
 
+@pytest.fixture
+async def restart_native(hass, plant, freezer):
+    """Restart only the adapter, retaining its real HA storage and event path."""
+    from custom_components.climatiq.native import NativeControl
+
+    entry, writes, _ = plant
+    await entry.runtime_data.native.stop()
+    # Exercise the manual-off hold path as well as ordinary manual pauses.
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "automatic_heat": [CLIMATE]}
+    )
+    hass.states.async_set(ROOM, "22", {"unit_of_measurement": "°C"})
+    await hass.async_block_till_done()
+    for service in ("set_hvac_mode", "set_fan_mode", "turn_on", "turn_off"):
+
+        async def record(call):
+            writes.append({"service": call.service, **dict(call.data)})
+
+        hass.services.async_register("climate", service, record)
+
+    async def restart(saved, initial, paused):
+        start = dt_util.utcnow()
+        until = (start + timedelta(minutes=20)).isoformat() if paused else None
+        controller = NativeControl(hass, entry)
+        await controller.store.async_save(
+            {
+                "observed": {CLIMATE: saved},
+                "paused": {CLIMATE: until} if paused else {},
+                "pending": None,
+                "next_at": None,
+            }
+        )
+        hass.states.async_set(
+            CLIMATE,
+            initial,
+            {**ATTRS, "temperature": None, "fan_mode": "auto"},
+        )
+        await hass.async_block_till_done()
+        await controller.load()
+        entry.runtime_data.native = controller
+        controller.start()
+
+        async def report(seconds, mode, target, fan):
+            freezer.move_to(start + timedelta(seconds=seconds))
+            hass.states.async_set(
+                CLIMATE,
+                mode,
+                {**ATTRS, "temperature": target, "fan_mode": fan},
+            )
+            await hass.async_block_till_done()
+            await refresh(hass, entry)
+
+        return controller, until, report
+
+    yield restart, writes
+    await entry.runtime_data.native.stop()
+
+
+@pytest.mark.parametrize("saved", [["heat", 23, "20%"], ["off", 20, "20%"]])
+@pytest.mark.parametrize("initial", ["unavailable", "off"])
+@pytest.mark.parametrize("paused", [False, True])
+async def test_restart_partial_settings_do_not_create_manual_pause(
+    restart_native, saved, initial, paused
+):
+    restart, writes = restart_native
+    controller, until, report = await restart(saved, initial, paused)
+    expected_paused = {CLIMATE: until} if paused else {}
+    phases = [
+        (5, "off", None, "auto"),
+        (10, "off", 23, "auto"),
+        (15, "heat", 23, "auto"),
+        (20, "heat", 23, "20%"),
+    ]
+    observations = [(copy.deepcopy(controller.data), list(writes))]
+    for phase in phases:
+        await report(*phase)
+        observations.append((copy.deepcopy(controller.data), list(writes)))
+    # Also poll after the grace period: the recovered snapshot is the baseline,
+    # even when the saved baseline was off at a different target.
+    await report(61, "heat", 23, "20%")
+    observations.append((copy.deepcopy(controller.data), list(writes)))
+    for data, sent in observations:
+        assert data["paused"] == expected_paused
+        assert not data.get("held", {}).get(CLIMATE)
+        assert data["pending"] is None
+        assert sent == []
+    assert controller.data["observed"][CLIMATE] == ["heat", 23, "20%"]
+
+
+@pytest.mark.parametrize("saved", [["heat", 23, "20%"], ["off", 20, "20%"]])
+@pytest.mark.parametrize("initial", ["unavailable", "off"])
+async def test_restart_persistent_real_change_still_gets_manual_pause(
+    restart_native, saved, initial
+):
+    restart, writes = restart_native
+    controller, _, report = await restart(saved, initial, False)
+    # A complete, stable but genuinely different setting must not be ignored
+    # indefinitely. It is not manual-off, so no indefinite hold is appropriate.
+    await report(5, "heat", 24, "20%")
+    await report(61, "heat", 24, "20%")
+    until = controller.data["paused"].get(CLIMATE)
+    assert until is not None
+    assert dt_util.parse_datetime(until) > dt_util.utcnow()
+    assert not controller.data.get("held", {}).get(CLIMATE)
+    assert controller.data["pending"] is None
+    assert writes == []
+
+
 async def test_missing_readback_pauses_after_deadline(hass, plant):
     entry, writes, _ = plant
     seed(entry)
