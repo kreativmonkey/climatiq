@@ -939,3 +939,197 @@ def test_learning_confirmation_and_retraction_are_room_scoped(page):
         {"entity_id": "sensor.room", "feedback": "too_warm", "confirmed": True},
     ]
     assert page.locator("#plus").is_disabled()
+
+
+def plant_activity(page, attributes=None, state="running", plant="abc"):
+    page.evaluate(
+        """({attributes,state,plant}) => {
+          hass.states['sensor.renamed_activity']={entity_id:'sensor.renamed_activity',state,
+            attributes:{climatiq_plant:plant,climatiq_metric:'plant_activity',...attributes}};
+          overview.hass={...hass,states:{...hass.states}};
+        }""",
+        {"attributes": attributes or {}, "state": state, "plant": plant},
+    )
+
+
+@pytest.mark.parametrize("language", ["de-DE", "en-US"])
+@pytest.mark.parametrize(
+    "source,de_source,en_source",
+    [
+        ("sensor", "gemessen", "measured"),
+        ("frequency", "aus Frequenz abgeleitet", "inferred from frequency"),
+        ("power", "aus Leistung abgeleitet", "inferred from power"),
+    ],
+)
+def test_plant_activity_sources_and_projected_number(
+    page, language, source, de_source, en_source
+):
+    overview = system_metrics(page, language)
+    plant_activity(
+        page,
+        {
+            "compressor_state": "running",
+            "compressor_source": source,
+            "defrost_state": "possible",
+            "defrost_source": "power",
+            "expected_defrost_next_hour": 0.29,
+            "observed_minutes": 45,
+            "duty_fraction": 0.4,
+            "estimated_starts": 3,
+            "estimated_short_cycles": 1,
+            "humidity_known": False,
+        },
+    )
+    de = language.startswith("de")
+    expect(overview.locator("#activity")).to_be_visible()
+    expect(overview.locator("#estimate")).not_to_be_visible()
+    expect(overview.locator("#compressor")).to_contain_text(
+        "Läuft" if de else "Running"
+    )
+    expect(overview.locator("#compressor")).to_contain_text(
+        de_source if de else en_source
+    )
+    expect(overview.locator("#defrostState")).to_contain_text(
+        "Möglich" if de else "Possible"
+    )
+    expect(overview.locator("#defrostProjection")).to_contain_text(
+        "0,29" if de else "0.29"
+    )
+    assert "%" not in overview.locator("#defrostProjection").inner_text()
+    expect(overview.locator("#activityCaveat")).to_contain_text(
+        "unveränderten Bedingungen" if de else "unchanged conditions"
+    )
+    expect(overview.locator("#activityHumidity")).to_contain_text(
+        "gesättigte Luft" if de else "saturated air"
+    )
+    expect(overview.locator("#activityStats")).to_contain_text("40 %")
+    assert ("Kurzzyklen: 1" if de else "short cycles: 1") in overview.locator(
+        "#activityStats"
+    ).inner_text()
+    page.set_viewport_size({"width": 320, "height": 800})
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert page.evaluate("calls") == []
+
+
+@pytest.mark.parametrize("language", ["de", "en"])
+@pytest.mark.parametrize(
+    "compressor,defrost",
+    [("running", "active"), ("idle", "inactive"), ("uncertain", "uncertain")],
+)
+def test_plant_activity_measured_states_and_unknown_counts(
+    page, language, compressor, defrost
+):
+    overview = system_metrics(page, language)
+    plant_activity(
+        page,
+        {
+            "compressor_state": compressor,
+            "compressor_source": "sensor",
+            "defrost_state": defrost,
+            "defrost_source": "sensor",
+            "expected_defrost_next_hour": None,
+            "observed_minutes": 2.5,
+            "duty_fraction": None,
+            "estimated_starts": None,
+            "estimated_short_cycles": None,
+            "humidity_known": True,
+        },
+    )
+    de = language == "de"
+    states = {
+        "running": ("Läuft", "Running"),
+        "idle": ("Ruht", "Idle"),
+        "uncertain": ("Unklar", "Uncertain"),
+        "active": ("Aktiv", "Active"),
+        "inactive": ("Inaktiv", "Inactive"),
+    }
+    expect(overview.locator("#compressor")).to_contain_text(
+        states[compressor][0 if de else 1]
+    )
+    expect(overview.locator("#defrostState")).to_contain_text(
+        states[defrost][0 if de else 1]
+    )
+    expect(overview.locator("#defrostProjection")).to_contain_text("—")
+    expect(overview.locator("#activityStats")).to_contain_text(
+        "Kurzzyklen: —" if de else "short cycles: —"
+    )
+    expect(overview.locator("#activityHumidity")).not_to_be_visible()
+
+
+@pytest.mark.parametrize("state", ["unknown", "unavailable"])
+def test_unavailable_plant_activity_suppresses_stale_data_and_rate_fallback(
+    page, state
+):
+    overview = system_metrics(page)
+    data = {
+        "compressor_state": "running",
+        "compressor_source": "sensor",
+        "defrost_state": "active",
+        "defrost_source": "sensor",
+        "expected_defrost_next_hour": 2.75,
+        "humidity_known": False,
+    }
+    plant_activity(page, data)
+    expect(overview.locator("#defrostProjection")).to_contain_text("2,75")
+    plant_activity(page, data, state=state)
+    expect(overview.locator("#compressor")).to_contain_text("Unklar")
+    expect(overview.locator("#defrostState")).to_contain_text("Unklar")
+    expect(overview.locator("#defrostProjection")).to_contain_text("—")
+    expect(overview.locator("#estimate")).not_to_be_visible()
+    expect(overview.locator("#activityStats")).not_to_be_visible()
+    expect(overview.locator("#activityHumidity")).not_to_be_visible()
+    assert "2,75" not in overview.locator("#activity").inner_text()
+
+
+def test_plant_activity_toggle_mapping_and_legacy_fallback(page):
+    overview = system_metrics(page)
+    expect(overview.locator("#estimate")).to_be_visible()
+    plant_activity(page, {"expected_defrost_next_hour": 0}, plant="other")
+    expect(overview.locator("#activity")).not_to_be_visible()
+    expect(overview.locator("#estimate")).to_be_visible()
+    plant_activity(page, {"expected_defrost_next_hour": 0, "humidity_known": True})
+    expect(overview.locator("#defrostProjection")).to_contain_text(": 0")
+    page.evaluate("overview.setConfig({entity:'sensor.room',show_defrost:false})")
+    expect(overview.locator("#activity")).not_to_be_visible()
+    expect(overview.locator("#estimate")).not_to_be_visible()
+    page.evaluate(
+        "overview.setConfig({entity:'sensor.room',show_defrost:true,show_metrics:false})"
+    )
+    expect(overview.locator("#activity")).to_be_visible()
+    page.evaluate(
+        "delete hass.states['sensor.renamed_activity']; overview.hass={...hass,states:{...hass.states}}"
+    )
+    expect(overview.locator("#activity")).not_to_be_visible()
+    expect(overview.locator("#estimate")).to_be_visible()
+
+
+def test_plant_activity_does_not_add_rooms_cards_or_room_content(page):
+    overview = system_metrics(page)
+    plant_activity(page, {"expected_defrost_next_hour": 1})
+    expect(overview.locator("#summary")).to_contain_text("1 von 1")
+    config = page.evaluate(
+        "customElements.get('ll-strategy-dashboard-climatiq').generate({},hass)"
+    )
+    assert len(config["views"]) == 1
+    assert len(config["views"][0]["cards"]) == 2
+    assert page.locator("climatiq-card #activity").count() == 0
+    assert page.evaluate("calls") == []
+
+
+@pytest.mark.parametrize("value", [-1, "0.5", None])
+def test_plant_activity_rejects_invalid_projection_values(page, value):
+    overview = system_metrics(page)
+    plant_activity(
+        page,
+        {
+            "expected_defrost_next_hour": value,
+            "estimated_starts": -1,
+            "estimated_short_cycles": None,
+            "duty_fraction": 2,
+            "compressor_state": "<b>running</b>",
+            "compressor_source": "bogus",
+        },
+    )
+    expect(overview.locator("#defrostProjection")).to_contain_text("—")
+    expect(overview.locator("#compressor")).to_have_text("Unklar · Quelle unbekannt")
+    expect(overview.locator("#activityStats")).to_contain_text("Starts: —")

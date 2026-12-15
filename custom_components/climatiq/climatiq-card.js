@@ -548,6 +548,11 @@
           strong {display:block;font-size:1.25rem;font-weight:500;line-height:1.5;color:var(--primary-text-color)}
           p {margin:14px 0 0;border-top:1px solid var(--divider-color);padding-top:12px}
           .metrics {margin-top:16px;border-top:1px solid var(--divider-color);padding-top:12px}
+          .activity {margin-top:14px;border-top:1px solid var(--divider-color);padding-top:12px}
+          .activity dl {display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin:0 0 8px}
+          .activity dt,.activity dd {margin:0;overflow-wrap:anywhere}
+          .activity dd {text-align:end;color:var(--primary-text-color)}
+          .activity .projection {font-weight:500;color:var(--primary-text-color);font-variant-numeric:tabular-nums}
           .power {display:flex;justify-content:space-between;align-items:baseline;gap:12px}
           .power strong {font-variant-numeric:tabular-nums}
           table {width:100%;border-collapse:collapse;table-layout:fixed;margin-top:8px;font-size:.875rem}
@@ -567,6 +572,17 @@
             <div><span id="rh"></span><strong id="humidity"></strong></div>
           </div>
           <p class="meta" id="estimate"></p>
+          <section class="activity meta" id="activity" aria-labelledby="activityTitle" hidden>
+            <h3 id="activityTitle"></h3>
+            <dl>
+              <dt id="compressorLabel"></dt><dd id="compressor"></dd>
+              <dt id="defrostLabel"></dt><dd id="defrostState"></dd>
+            </dl>
+            <div class="projection" id="defrostProjection"></div>
+            <small id="activityCaveat"></small>
+            <small id="activityStats"></small>
+            <small id="activityHumidity"></small>
+          </section>
           <section class="metrics meta" id="metrics" aria-labelledby="metricsTitle" hidden>
             <h3 id="metricsTitle"></h3>
             <div class="power" id="powerRow"><span id="powerLabel"></span><strong id="power"></strong></div>
@@ -588,7 +604,10 @@
 
     static getConfigElement() { return document.createElement("climatiq-system-card-editor"); }
     static getStubConfig(hass) { return ClimatIQCard.getStubConfig(hass); }
-    getCardSize() { return this.shadowRoot.getElementById("metrics").hidden ? 3 : 8; }
+    getCardSize() {
+      return (this.shadowRoot.getElementById("metrics").hidden ? 3 : 8) +
+        (this.shadowRoot.getElementById("activity").hidden ? 0 : 3);
+    }
     setConfig(config) {
       if (!entityId(config?.entity, "sensor")) throw new Error("ClimatIQ: entity must be sensor.xxx");
       this._entity = config.entity;
@@ -614,6 +633,7 @@
       const available = !!attrs?.climatiq_system && sensor.state !== "unavailable";
       element("readings").hidden = !available;
       element("estimate").hidden = true;
+      element("activity").hidden = true;
       element("metrics").hidden = true;
       if (!available) {
         write("summary", de ? "Anlagendaten nicht verfügbar" : "System data unavailable");
@@ -669,7 +689,47 @@
         ? number(attrs.outdoor_c * 9 / 5 + 32) + " °F" : number(attrs.outdoor_c) + " °C");
       write("humidity", finite(attrs.humidity_pct) ? number(attrs.humidity_pct) + " %" : "—");
       const heating = rooms.some(item => states[item.attributes.climate_entity]?.state === "heat");
-      if (this._config.show_defrost !== false && heating && finite(attrs.defrost_per_hour)) {
+      const activities = Object.values(states).filter(item => entityId(item.entity_id, "sensor") &&
+        item.attributes?.climatiq_plant === attrs.climatiq_system && item.attributes.climatiq_metric === "plant_activity");
+      if (this._config.show_defrost !== false && activities.length) {
+        const activity = activities.length === 1 ? activities[0] : null;
+        const valid = !!activity && !["unknown", "unavailable"].includes(activity.state);
+        const data = valid ? activity.attributes : {};
+        const labels = de ? {
+          title:"Anlagenaktivität", compressor:"Verdichter", defrost:"Abtauung",
+          running:"Läuft", idle:"Ruht", uncertain:"Unklar", active:"Aktiv", inactive:"Inaktiv", possible:"Möglich",
+          sensor:"gemessen", frequency:"aus Frequenz abgeleitet", power:"aus Leistung abgeleitet", unknown:"Quelle unbekannt",
+          projection:"Erwartete Abtauungen nächste Stunde", caveat:"Projektion bei unveränderten Bedingungen, keine Wahrscheinlichkeit oder genaue Zeitangabe.",
+          observation:"Beobachtet", duty:"Laufanteil", starts:"Abgeleitete Starts", cycles:"Abgeleitete vollständige Kurzzyklen",
+          humidity:"Außenfeuchte fehlt: gesättigte Luft angenommen.", unavailable:"Anlagendaten nicht verfügbar."
+        } : {
+          title:"Plant activity", compressor:"Compressor", defrost:"Defrost",
+          running:"Running", idle:"Idle", uncertain:"Uncertain", active:"Active", inactive:"Inactive", possible:"Possible",
+          sensor:"measured", frequency:"inferred from frequency", power:"inferred from power", unknown:"unknown source",
+          projection:"Expected defrost events next hour", caveat:"Projection with unchanged conditions, not a probability or an exact time.",
+          observation:"Observed", duty:"Duty", starts:"Inferred starts", cycles:"Inferred complete short cycles",
+          humidity:"Outdoor humidity missing: saturated air assumed.", unavailable:"Plant data unavailable."
+        };
+        const state = (key, allowed) => allowed.includes(data[key]) ? labels[data[key]] : labels.uncertain;
+        const source = (key, allowed) => allowed.includes(data[key]) ? labels[data[key]] : labels.unknown;
+        const nonnegative = value => finite(value) && value >= 0 ? number(value) : "—";
+        const count = value => Number.isInteger(value) && value >= 0 ? number(value) : "—";
+        element("activity").hidden = false;
+        write("activityTitle", labels.title);
+        write("compressorLabel", labels.compressor);
+        write("defrostLabel", labels.defrost);
+        write("compressor", `${state("compressor_state", ["running", "idle"])} · ${source("compressor_source", ["sensor", "frequency", "power"])}`);
+        write("defrostState", `${state("defrost_state", ["active", "inactive", "possible"])} · ${source("defrost_source", ["sensor", "power"])}`);
+        write("defrostProjection", `${labels.projection}: ${nonnegative(data.expected_defrost_next_hour)}`);
+        write("activityCaveat", valid ? labels.caveat : labels.unavailable);
+        const duty = finite(data.duty_fraction) && data.duty_fraction >= 0 && data.duty_fraction <= 1
+          ? number(data.duty_fraction * 100) + " %" : "—";
+        write("activityStats", `${labels.observation}: ${nonnegative(data.observed_minutes)} min · ${labels.duty}: ${duty} · ` +
+          `${labels.starts}: ${count(data.estimated_starts)} · ${labels.cycles}: ${count(data.estimated_short_cycles)}`);
+        element("activityStats").hidden = !valid;
+        write("activityHumidity", data.humidity_known === false ? labels.humidity : "");
+        element("activityHumidity").hidden = data.humidity_known !== false;
+      } else if (this._config.show_defrost !== false && !activities.length && heating && finite(attrs.defrost_per_hour) && attrs.defrost_per_hour >= 0) {
         const labels = TEXT[de ? "de" : "en"];
         element("estimate").hidden = false;
         write("estimate", `${labels.defrost}: ${number(attrs.defrost_per_hour)}. ` +
