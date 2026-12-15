@@ -38,6 +38,20 @@ class _SetpointMarginSelector(selector.NumberSelector):
         return data
 
 
+class _EconomicNumberSelector(selector.NumberSelector):
+    """Preserve raw optional tariff/load values for strict validation."""
+
+    def __call__(self, data: Any) -> Any:
+        return data
+
+
+class _EconomicBooleanSelector(selector.BooleanSelector):
+    """Preserve raw opt-in values so truthy numbers are not accepted as bools."""
+
+    def __call__(self, data: Any) -> Any:
+        return data
+
+
 _OBSERVATION_INPUTS = {
     "ventilation_flow": "volume_flow_rate",
     "supply_temperature": "temperature",
@@ -54,6 +68,13 @@ _LEARNING_INPUTS = {
     "pv_tomorrow_entity": "sensor",
     "surplus_entity": "sensor",
 }
+
+_ECONOMIC_INPUTS = (
+    "economic_control",
+    "base_load_kw",
+    "export_eur_kwh",
+    "fixed_eur_kwh",
+)
 
 
 def _observation_section():
@@ -449,6 +470,27 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             adaptive = user_input.get("adaptive_range", False)
             if type(adaptive) is not bool:
                 errors["adaptive_range"] = "invalid_adaptive_range"
+            economic_control = user_input.get("economic_control", False)
+            if type(economic_control) is not bool:
+                errors["economic_control"] = "invalid_economic_control"
+            economic_values = {}
+            for field in ("base_load_kw", "export_eur_kwh", "fixed_eur_kwh"):
+                value = user_input.get(field)
+                maximum = 100 if field == "base_load_kw" else 5
+                if value is not None and (
+                    type(value) not in (int, float)
+                    or not math.isfinite(value)
+                    or not 0 <= value <= maximum
+                ):
+                    errors[field] = "invalid_economic_value"
+                elif value is not None:
+                    economic_values[field] = float(value)
+            if (
+                "fixed_eur_kwh" in economic_values
+                and user_input.get("price_entity", previous.get("price_entity"))
+                is not None
+            ):
+                errors["fixed_eur_kwh"] = "fixed_tariff_conflict"
             if not errors:
                 data = dict(self._existing.data)
                 for field in _LEARNING_INPUTS:
@@ -456,6 +498,11 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     if user_input.get(field) is not None:
                         data[field] = user_input[field]
                 data.update(optional_max_age_s=int(age), adaptive_range=adaptive)
+                for field in _ECONOMIC_INPUTS:
+                    data.pop(field, None)
+                if economic_control:
+                    data["economic_control"] = True
+                data.update(economic_values)
                 return self.async_update_reload_and_abort(self._existing, data=data)
         fields = {
             vol.Optional(field): selector.EntitySelector(
@@ -477,6 +524,23 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         fields[vol.Optional("adaptive_range", default=False)] = (
             selector.BooleanSelector()
         )
+        fields[vol.Optional("economic_control", default=False)] = (
+            _EconomicBooleanSelector()
+        )
+        for field, maximum in (
+            ("base_load_kw", 100),
+            ("export_eur_kwh", 5),
+            ("fixed_eur_kwh", 5),
+        ):
+            fields[vol.Optional(field)] = _EconomicNumberSelector(
+                selector.NumberSelectorConfig(
+                    min=0,
+                    max=maximum,
+                    step="any",
+                    unit_of_measurement="kW" if field == "base_load_kw" else "€/kWh",
+                    mode=selector.NumberSelectorMode.BOX,
+                )
+            )
         return self.async_show_form(
             step_id="learning_options",
             data_schema=self.add_suggested_values_to_schema(
@@ -491,6 +555,16 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     },
                     "optional_max_age_s": previous.get("optional_max_age_s", 600),
                     "adaptive_range": previous.get("adaptive_range", False),
+                    **(
+                        {"economic_control": True}
+                        if previous.get("economic_control") is True
+                        else {}
+                    ),
+                    **{
+                        field: previous[field]
+                        for field in ("base_load_kw", "export_eur_kwh", "fixed_eur_kwh")
+                        if previous.get(field) is not None
+                    },
                 },
             ),
             errors=errors,

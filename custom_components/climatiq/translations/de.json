@@ -148,11 +148,19 @@
           "surplus_entity": "PV-Überschuss (optional)",
           "optional_max_age_s": "Maximales Alter optionaler Werte (Sekunden)",
           "adaptive_range": "Adaptive Komfortempfehlungen erlauben (standardmäßig aus)",
-          "pv_tomorrow_entity": "PV-Prognose morgen (optional)"
+          "pv_tomorrow_entity": "PV-Prognose morgen (optional)",
+          "economic_control": "Wirtschaftliche Heizentscheidungen erlauben (explizite Zustimmung)",
+          "base_load_kw": "Hausgrundlast ohne Heizung (kW, optional)",
+          "export_eur_kwh": "Einspeisevergütung (€/kWh, optional)",
+          "fixed_eur_kwh": "Fester Stromtarif (€/kWh, optional)"
         },
         "data_description": {
           "adaptive_range": "Nur Empfehlungen aus bestätigten stabilen Daten innerhalb der aktuellen Raumgrenzen. Keine Erhöhung bestehender Maxima und keine Änderung von Startfreigaben oder Handpausen.",
-          "optional_max_age_s": "Standard 600 Sekunden, zulässig 60–3600 Sekunden."
+          "optional_max_age_s": "Standard 600 Sekunden, zulässig 60–3600 Sekunden.",
+          "economic_control": "Aus bedeutet nur wirtschaftlich vergleichen. Ein bedeutet eine gesonderte ausdrückliche Zustimmung für einen früheren Heizschritt, während das Gerät bereits heizt und die Raumtemperatur innerhalb der Komfortgrenzen liegt.",
+          "base_load_kw": "Hauslast ohne die AC-Heizung von 0 bis 100 kW. Leer lassen, um PV-Überschussprognosen zu deaktivieren.",
+          "export_eur_kwh": "Vergütung für eingespeiste PV-Energie von 0 bis 5 €/kWh. Leer lassen, um Einspeiseprognosen zu deaktivieren.",
+          "fixed_eur_kwh": "Konstanter Tarif von 0 bis 5 €/kWh. Nur verwenden, wenn kein dynamischer Strompreis konfiguriert ist."
         }
       }
     },
@@ -191,7 +199,10 @@
       "control_enable_off": "Das gespeicherte Freigabesignal ist aus, unbekannt oder nicht verfügbar. Einschalten und erneut bestätigen. Die bisherigen Einstellungen bleiben erhalten.",
       "invalid_learning_entity": "Wähle eine vorhandene Entität des passenden Typs oder leere das Feld.",
       "invalid_optional_max_age": "Wähle eine ganze Zahl zwischen 60 und 3600 Sekunden.",
-      "invalid_adaptive_range": "Adaptive Empfehlungen ausdrücklich ein- oder ausschalten."
+      "invalid_adaptive_range": "Adaptive Empfehlungen ausdrücklich ein- oder ausschalten.",
+      "invalid_economic_control": "Wirtschaftliche Regelung ausdrücklich ein- oder ausschalten.",
+      "invalid_economic_value": "Gib einen endlichen Wert im zulässigen wirtschaftlichen Bereich ein.",
+      "fixed_tariff_conflict": "Ein fester Tarif ist nur ohne konfigurierten dynamischen Strompreis zulässig."
     },
     "abort": {
       "duplicate_climate": "Ein Innengerät wurde während der Einrichtung einem anderen ClimatIQ-Eintrag zugeordnet. Starte die Einrichtung erneut.",

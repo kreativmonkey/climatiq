@@ -20,6 +20,11 @@ INPUTS = {
     "surplus_entity": "sensor.surplus",
 }
 OPTIONS = {**INPUTS, "optional_max_age_s": 900, "adaptive_range": True}
+ECONOMIC_OPTIONS = {
+    "economic_control": True,
+    "base_load_kw": 4.5,
+    "export_eur_kwh": 0.08,
+}
 
 
 @pytest.fixture
@@ -109,6 +114,12 @@ async def test_defaults_selectors_and_no_implicit_opt_in(hass, learning_plant):
     adaptive = next(key for key in schema if key == "adaptive_range")
     assert age.default() == 600
     assert adaptive.default() is False
+    economic_control = next(key for key in schema if key == "economic_control")
+    assert economic_control.default() is False
+    assert schema["base_load_kw"].config["min"] == 0
+    assert schema["base_load_kw"].config["max"] == 100
+    assert schema["export_eur_kwh"].config["max"] == 5
+    assert schema["fixed_eur_kwh"].config["max"] == 5
     assert entry.data == before
     await save(hass, result, {})
     assert dict(entry.data) == {
@@ -117,6 +128,76 @@ async def test_defaults_selectors_and_no_implicit_opt_in(hass, learning_plant):
         "adaptive_range": False,
     }
     assert writes == []
+
+
+async def test_economic_options_save_and_clear_without_changing_permissions(
+    hass, learning_plant
+):
+    entry, result, writes = learning_plant
+    before = deepcopy(dict(entry.data))
+    await save(hass, await open_learning(hass, result), ECONOMIC_OPTIONS)
+    assert dict(entry.data) == {
+        **before,
+        "optional_max_age_s": 600,
+        "adaptive_range": False,
+        **ECONOMIC_OPTIONS,
+    }
+    assert entry.data["native_control"] is True
+    result = await open_learning(hass, await reopen(hass, entry))
+    assert {
+        key: suggested(result)[key]
+        for key in ("economic_control", "base_load_kw", "export_eur_kwh")
+    } == {"economic_control": True, "base_load_kw": 4.5, "export_eur_kwh": 0.08}
+    await save(hass, result, {})
+    assert not set(ECONOMIC_OPTIONS).intersection(entry.data)
+    assert entry.data["native_control"] is True
+    assert writes == []
+
+
+async def test_fixed_tariff_requires_no_dynamic_price(hass, learning_plant):
+    entry, result, _ = learning_plant
+    result = await open_learning(hass, result)
+    await save(hass, result, {"fixed_eur_kwh": 0.3})
+    assert entry.data["fixed_eur_kwh"] == 0.3
+    result = await open_learning(hass, await reopen(hass, entry))
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"price_entity": INPUTS["price_entity"], "fixed_eur_kwh": 0.3},
+    )
+    assert result["errors"] == {"fixed_eur_kwh": "fixed_tariff_conflict"}
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("economic_control", 1),
+        ("base_load_kw", -0.1),
+        ("base_load_kw", 100.1),
+        ("base_load_kw", True),
+        ("export_eur_kwh", 5.1),
+        ("export_eur_kwh", float("nan")),
+        ("fixed_eur_kwh", -0.1),
+    ],
+)
+async def test_bad_economic_options_never_change_entry(
+    hass, learning_plant, field, value
+):
+    entry, result, _ = learning_plant
+    before = deepcopy(dict(entry.data))
+    result = await open_learning(hass, result)
+    try:
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {field: value}
+        )
+    except InvalidData:
+        pass
+    else:
+        assert result["errors"] == {
+            field: "invalid_economic_control"
+            if field == "economic_control"
+            else "invalid_economic_value"
+        }
+    assert entry.data == before
 
 
 @pytest.mark.parametrize(
