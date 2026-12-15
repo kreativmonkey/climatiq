@@ -5,6 +5,7 @@ import json
 from unittest.mock import patch
 
 import pytest
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from scripts.prepare_history import prepare
@@ -206,3 +207,176 @@ async def test_grace_defers_failure_rollback_only_until_15_minutes(
     await refresh(hass, entry)
     assert writes[-1]["temperature"] == 23
     assert requests[-1]["units"][0]["rollback_c"] == 23
+
+
+HUMIDITY = "sensor.native_humidity"
+HUMIDITY_ATTRS = {"device_class": "humidity", "unit_of_measurement": "%"}
+
+
+def sibling_device(hass, entry, name):
+    return dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={("synthetic", name)},
+        name="Synthetic temperature/humidity device",
+    )
+
+
+def register_sibling_channels(hass, entry, *, same_device=True):
+    """Use physical HA registry links, rather than a future helper's internals."""
+    temperature_device = sibling_device(hass, entry, "ac23_temperature")
+    humidity_device = (
+        temperature_device
+        if same_device
+        else sibling_device(hass, entry, "ac23_unrelated_humidity")
+    )
+    registry = er.async_get(hass)
+    for entity, device, kind in (
+        (ROOM, temperature_device, "temperature"),
+        (HUMIDITY, humidity_device, "humidity"),
+    ):
+        if registry.async_get(entity) is not None:
+            registry.async_update_entity(entity, device_id=device.id)
+            continue
+        # HA reserves IDs of state-only entities too. These channels are set
+        # afresh below, after their physical registry entries have been created.
+        hass.states.async_remove(entity)
+        registered = registry.async_get_or_create(
+            "sensor",
+            "synthetic",
+            f"ac23_{kind}",
+            suggested_object_id=entity.split(".", 1)[1],
+            config_entry=entry,
+            device_id=device.id,
+            original_device_class=kind,
+        )
+        assert registered.entity_id == entity
+    assert registry.async_get(ROOM).device_id == temperature_device.id
+    assert registry.async_get(HUMIDITY).device_id == humidity_device.id
+    return temperature_device
+
+
+async def start_silent_sibling(hass, plant, *, same_device=True, humidity=True):
+    entry, _, _ = plant
+    register_sibling_channels(hass, entry, same_device=same_device)
+    if humidity:
+        hass.states.async_set(HUMIDITY, "40", HUMIDITY_ATTRS)
+    hass.states.async_set(ROOM, "19", {"unit_of_measurement": "°C"})
+    await refresh(hass, entry)
+    coordinator = entry.runtime_data
+    return hass.states.get(ROOM), tuple(coordinator.samples[CLIMATE])
+
+
+async def humidity_report(hass, plant, freezer, value, *, seconds=300):
+    freezer.tick(timedelta(seconds=seconds))
+    hass.states.async_set(HUMIDITY, str(value), HUMIDITY_ATTRS)
+    await refresh(hass, plant[0])
+
+
+def assert_no_sibling_temperature_or_command(hass, plant, original, samples):
+    entry, writes, requests = plant
+    current = hass.states.get(ROOM)
+    assert current is original
+    assert current.last_reported == original.last_reported
+    # Pruning is allowed. Re-timestamping, duplicating or adding samples is not.
+    remaining = list(entry.runtime_data.samples[CLIMATE])
+    assert all(sample in samples for sample in remaining)
+    assert len(remaining) <= len(samples)
+    assert all(at <= original.last_reported for at, _ in remaining)
+    assert requests[-1]["units"][0]["blocked"]
+    assert writes == []
+
+
+@pytest.mark.parametrize("plant", [{"humidity": HUMIDITY}], indirect=True)
+async def test_silent_channel_same_device_activity_holds_only_through_45_minutes(
+    hass, plant, freezer
+):
+    entry, _, _ = plant
+    original, samples = await start_silent_sibling(hass, plant)
+    for index in range(1, 10):
+        await humidity_report(hass, plant, freezer, 40 + index)
+        if index >= 4:  # 20 through 45 min, beyond the ordinary 15-min grace.
+            quality = entry.runtime_data.room_quality[CLIMATE]
+            assert quality["status"] == "holding"
+            assert quality["reason"] == "sibling_activity"
+            assert quality["hold_until_age_s"] == 2700
+            assert quality["weight"] == 0
+            assert entry.runtime_data.native.status(CLIMATE) == ("holding", None)
+            assert_no_sibling_temperature_or_command(hass, plant, original, samples)
+    assert (dt_util.utcnow() - original.last_reported).total_seconds() == 2700
+    # Fresh humidity cannot slide the deadline relative to the temperature report.
+    await humidity_report(hass, plant, freezer, 50, seconds=1)
+    assert entry.runtime_data.room_quality[CLIMATE]["status"] == "stale"
+    assert entry.runtime_data.native.status(CLIMATE) == ("blocked", None)
+    assert_no_sibling_temperature_or_command(hass, plant, original, samples)
+
+
+@pytest.mark.parametrize("plant", [{"humidity": HUMIDITY}], indirect=True)
+async def test_silent_channel_different_device_humidity_cannot_extend_grace(
+    hass, plant, freezer
+):
+    original, samples = await start_silent_sibling(hass, plant, same_device=False)
+    for index in range(1, 5):
+        await humidity_report(hass, plant, freezer, 40 + index)
+    entry = plant[0]
+    assert entry.runtime_data.room_quality[CLIMATE]["status"] == "stale"
+    assert entry.runtime_data.native.status(CLIMATE) == ("blocked", None)
+    assert_no_sibling_temperature_or_command(hass, plant, original, samples)
+
+
+@pytest.mark.parametrize("plant", [{"humidity": HUMIDITY}], indirect=True)
+async def test_silent_channel_one_humidity_report_or_repoll_is_not_two_reports(
+    hass, plant, freezer
+):
+    original, samples = await start_silent_sibling(hass, plant, humidity=False)
+    await humidity_report(hass, plant, freezer, 41, seconds=1200)
+    await refresh(hass, plant[0])
+    assert plant[0].runtime_data.room_quality[CLIMATE]["status"] == "stale"
+    assert_no_sibling_temperature_or_command(hass, plant, original, samples)
+
+
+@pytest.mark.parametrize("plant", [{"humidity": HUMIDITY}], indirect=True)
+@pytest.mark.parametrize(
+    "failure", ["unavailable", "unknown", "removed", "invalid_unit"]
+)
+async def test_silent_channel_explicit_humidity_failure_revokes_extended_hold(
+    hass, plant, freezer, failure
+):
+    original, samples = await start_silent_sibling(hass, plant)
+    for index in range(1, 5):
+        await humidity_report(hass, plant, freezer, 40 + index)
+    entry = plant[0]
+    assert entry.runtime_data.room_quality[CLIMATE]["status"] == "holding"
+    if failure == "removed":
+        hass.states.async_remove(HUMIDITY)
+    elif failure == "invalid_unit":
+        hass.states.async_set(
+            HUMIDITY, "45", {"device_class": "humidity", "unit_of_measurement": "°C"}
+        )
+    else:
+        hass.states.async_set(HUMIDITY, failure, HUMIDITY_ATTRS)
+    await refresh(hass, entry)
+    assert entry.runtime_data.room_quality[CLIMATE]["status"] == "stale"
+    assert entry.runtime_data.native.status(CLIMATE) == ("blocked", None)
+    assert_no_sibling_temperature_or_command(hass, plant, original, samples)
+
+
+@pytest.mark.parametrize("plant", [{"humidity": HUMIDITY}], indirect=True)
+@pytest.mark.parametrize(
+    "move_temperature", [False, True], ids=["humidity-moved", "device-replaced"]
+)
+async def test_silent_channel_device_change_invalidates_old_sibling_evidence(
+    hass, plant, freezer, move_temperature
+):
+    original, samples = await start_silent_sibling(hass, plant)
+    for index in range(1, 5):
+        await humidity_report(hass, plant, freezer, 40 + index)
+    entry = plant[0]
+    assert entry.runtime_data.room_quality[CLIMATE]["reason"] == "sibling_activity"
+    replacement = sibling_device(hass, entry, "ac23_replacement")
+    registry = er.async_get(hass)
+    registry.async_update_entity(HUMIDITY, device_id=replacement.id)
+    if move_temperature:
+        registry.async_update_entity(ROOM, device_id=replacement.id)
+    await refresh(hass, entry)
+    assert entry.runtime_data.room_quality[CLIMATE]["status"] == "stale"
+    assert_no_sibling_temperature_or_command(hass, plant, original, samples)
