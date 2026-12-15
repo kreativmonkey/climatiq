@@ -97,7 +97,9 @@ def _decide(unit, slots, export):
         ):
             return _result("hold", "implausible_forecast")
         previous_minutes, previous = minutes, value
-    due = next((minutes for minutes, value in forecasts if value <= low), None)
+    due = next(
+        (minutes for minutes, value in forecasts if value <= low and value < room), None
+    )
     inferred = False
     loss = unit["loss_k_h"]
     if due is None:

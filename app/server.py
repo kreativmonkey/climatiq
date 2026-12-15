@@ -12,10 +12,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 if __package__:
     from .defrost import DefrostConfig, defrost_rate_per_run_h
     from .control import control
+    from .economy import economy
     from .preview import preview
 else:
     from defrost import DefrostConfig, defrost_rate_per_run_h
     from control import control
+    from economy import economy
     from preview import preview
 
 MAX_BODY = 65536
@@ -158,6 +160,24 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/v1/assess":
                 states = result["comfort"]
                 event, mode, command = "assess", "assess", None
+            elif self.path == "/v1/economy":
+                choices = result["decisions"]
+                log_line(
+                    "economy",
+                    slots=len(data["slots"]),
+                    **Counter(c["action"] for c in choices),
+                )
+                for i, decision in enumerate(choices):
+                    if decision["action"] != "hold":
+                        log_line(
+                            "comparison",
+                            unit=i + 1,
+                            action=decision["action"],
+                            reason=decision["reason"],
+                            due_min=decision["due_minutes"],
+                            saving_eur=measurement(decision["saving_eur"]),
+                        )
+                return
             elif self.path == "/v1/control":
                 values = self.headers.get_all("X-ClimatIQ-Mode", [])
                 mode = (
@@ -195,6 +215,8 @@ class Handler(BaseHTTPRequestHandler):
                     "setpoint_c": measurement(unit.get("setpoint_c")),
                     "status": state,
                 }
+                if unit.get("economic_step") in ("advance", "return"):
+                    fields["economic_step"] = unit["economic_step"]
                 fields["hvac"] = unit["mode"]
                 fields["sample_age_s"] = (
                     measurement(round(latest[0], 1)) if latest else "unknown"
@@ -283,7 +305,7 @@ class Handler(BaseHTTPRequestHandler):
             )
 
     def do_POST(self):
-        if self.path not in ("/v1/assess", "/v1/preview", "/v1/control"):
+        if self.path not in ("/v1/assess", "/v1/preview", "/v1/control", "/v1/economy"):
             self.send_error(404)
             return
         lengths = self.headers.get_all("Content-Length", [])
@@ -320,6 +342,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/v1/assess": assess,
                 "/v1/preview": preview,
                 "/v1/control": control,
+                "/v1/economy": economy,
             }[self.path](data)
         except TimeoutError:
             self.send_error(408)

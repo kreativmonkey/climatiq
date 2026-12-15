@@ -94,6 +94,7 @@ def test_weather_weighted_at_boundary():
 def test_partial_pv_zero_uncovered_base_load_no_double_count():
     result = slots(plan(), CONFIG, NOW)
     assert [row["solar_kw"] for row in result] == [1, 3, 2, 0, 0, 0, 0, 0]
+    assert slots({**plan(), "current_surplus_kw": 0}, CONFIG, NOW)[0]["solar_kw"] == 0
     data = plan()
     data["pv_production"] = []
     assert [row["solar_kw"] for row in slots(data, CONFIG, NOW)] == [

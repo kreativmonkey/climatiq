@@ -1,10 +1,10 @@
-# ClimatIQ · 0.6.0
+# ClimatIQ · 0.7.0
 
 Follow heating proposals and device reports in the app log. Automatic heating starts require an explicit selection in the integration. Update the app before the integration. Existing clients can keep sending their original requests.
 
 The app provides comfort assessment, a separate heating preview, and an opt-in heating planner with command validation. It has no Home Assistant credentials, entity IDs or service access. Only the HA integration relays validated commands. No HA token is required.
 
-If a room sensor fails, the integration can ask the app to validate a one-step reduction of a previously confirmed increase above the room band. The integration checks ownership and readback again before sending a command. Weather, price and PV forecasts remain advisory.
+If a room sensor fails, the integration can ask the app to validate a one-step reduction of a previously confirmed increase above the room band. The integration checks ownership and readback again before sending a command. Economic heating requires separate permission in the integration.
 
 ## Installation
 
@@ -57,3 +57,9 @@ Comfort values are `below`, `within`, `above`, or `unknown`. The defrost estimat
 When `GET /v1/health` advertises `setpoint_margin: true`, the caller may include `setpoint_margin_c` per control unit. Omission or zero stops upward steps at the upper comfort limit and downward steps at the lower limit. A positive value (0.5 to 3 K in 0.5 K increments) extends those directional limits symmetrically. The caller must first observe stable device settings for 15 minutes. A step beyond the original limit also requires a continuous deviation spanning at least 300 seconds, measured back from the latest reading, with no gaps over 300 seconds. The ten-minute trend and freshness checks still apply. The endpoint is stateless and never executes commands. The HA integration owns timing, manual pauses and confirmation.
 
 When health advertises `heat_start: true`, the caller may set `allow_heat_start: true` on an eligible off unit. For a sustained cold deviation of at least five minutes, the planner can return a command with an additional `hvac_mode` field equal to `heat`. The start target is the first device step at or above the midpoint of the comfort band, within that band. The device margin never extends the start range.
+
+## Economic planning
+
+`POST /v1/economy` compares equivalent heating now and at first predicted demand. The adapter sends up to eight 15-minute slots, export compensation and anonymous room readings, forecast temperatures, electrical load and cooling rates. No entity IDs leave HA. Decisions include estimated costs in EUR, signed electrical energy difference in kWh and a reason. The model uses a bounded temperature-lift approximation and a retention factor derived from room cooling. A 1 kW normalized calculation can never authorize an advance.
+
+`POST /v1/control` accepts an optional `economic_step` of `advance` or `return` after adapter checks. It independently verifies the half-degree step, operating mode, samples and limits. It handles regular commands and safety rollback first. Only the HA adapter can relay a step and verify its ownership and readback. The app log distinguishes comparisons, proposals and readbacks.

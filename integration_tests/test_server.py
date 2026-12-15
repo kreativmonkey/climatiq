@@ -869,3 +869,29 @@ with Server(('127.0.0.1', 0), Handler) as server:
         for reader in readers:
             reader.join(timeout=2)
     assert process.returncode == 0
+
+
+def test_http_economy(endpoint, capsys):
+    data = {
+        "slots": [
+            {"price": 0.05 if i == 0 else 0.6, "outdoor_c": 4, "solar_kw": 0}
+            for i in range(5)
+        ],
+        "export_eur_kwh": None,
+        "units": [
+            {
+                "room_c": 21.1,
+                "min_c": 21,
+                "max_c": 22,
+                "forecast_30_c": 21,
+                "forecast_60_c": 20.9,
+                "power_kw": 1.2,
+                "loss_k_h": 0.4,
+            }
+        ],
+    }
+    status, result = request(endpoint, json.dumps(data), path="/v1/economy")
+    assert status == 200 and result["decisions"][0]["action"] == "advance"
+    assert "saving_eur=" in capsys.readouterr().err
+    data["units"][0]["climate"] = "climate.private"
+    assert request(endpoint, json.dumps(data), path="/v1/economy")[0] == 400

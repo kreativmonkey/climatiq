@@ -10,7 +10,7 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 - **You're in control.** Setpoint and fan changes pause heating control for 30 minutes. Switching a unit off manually prevents automatic restarts until you return control.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.11.1 · App 0.6.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.12.0 · App 0.7.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 [Feature overview](#feature-overview) · [Get started](#get-started) · [Try heating control](#try-heating-control)
 
@@ -65,7 +65,7 @@ strategy:
 
 ## Feature overview
 
-**What decides the next heating command?** ClimatIQ checks the room temperature against your comfort range and looks for a sustained deviation with no recovery trend. It prioritizes the largest eligible deviation across indoor units. You can use it with a fixed electricity tariff and without solar panels.
+**What decides the next heating command?** ClimatIQ checks the room temperature against your comfort range and looks for a sustained deviation with no recovery trend. It prioritizes the largest eligible deviation across indoor units. With economic heating enabled, it can also bring a heating step forward before a predicted comfort shortfall. You can use it with a fixed electricity tariff and without solar panels.
 
 | Input or feature | What ClimatIQ does today | Affects automatic heating? |
 | --- | --- | --- |
@@ -73,31 +73,43 @@ strategy:
 | Room comfort limits and device setpoint | Adjusts the indoor unit by one supported step, usually 0.5 °C. | Yes |
 | Device mode and start permission | Can start an approved unit after sustained cold. Other units can stay off. | Yes, opt-in |
 | Manual changes and device confirmation | Pauses control after user changes or a failed command confirmation. | Yes |
-| Current outdoor temperature | Helps estimate defrost and predict room temperature. | No |
+| Current outdoor temperature | Helps estimate defrost and predict room temperature. | Via optional economic heating |
 | Outdoor humidity | Refines the defrost estimate. | No |
-| Room humidity | Can improve the optional room temperature model. | No |
-| Ventilation airflow, supply and extract temperatures | Uses fresh readings in the optional model and reports missing inputs. | No |
-| Electrical power | Helps estimate compressor activity and predict room temperature. | No |
+| Room humidity | Can improve the optional room temperature model. | Via optional economic heating |
+| Ventilation airflow, supply and extract temperatures | Uses fresh readings in the optional model and reports missing inputs. | Via optional economic heating |
+| Electrical power | Helps estimate compressor activity and predict room temperature. | Via optional economic heating |
 | Electricity consumption and heating degree days | Compares daily use and consumption per heating degree day. | No |
 | Compressor activity and defrost | Shows measured signals or estimates per outdoor unit. | No |
 | Comfort feedback | Suggests a preferred temperature by time of day. | No |
-| Room temperature forecasts | Evaluates 30- and 60-minute predictions against actual readings. | No |
+| Room temperature forecasts | Evaluates 30- and 60-minute predictions against actual readings. | Via optional economic heating |
 | Sensor quality | Tracks typical reporting intervals and separates unchanged readings from late, missing and suspicious ones. | A suspected frozen room reading can block heating adjustments. |
 | External sensor failure | Can undo a confirmed increase above the room band in single steps. | Only with native control and continued ownership |
 | Learned device range | Suggests separate limits for raising and lowering the target from stable observations on at least three days. | Opt-in, can only narrow an authorized range |
-| Weather, tariffs and PV | Shows current conditions, forecast lows, low-price periods and peak solar production per installation. | No |
+| Weather, tariffs and PV | Shows current conditions, forecast lows, low-price periods and peak solar production per installation. | Via optional economic heating |
 
 ### Energy outlook
 
 Choose **Reconfigure → Edit learning options only**. Each input is optional. Select a weather entity with an hourly forecast, a tariff in EUR/kWh, daily PV forecasts with time-stamped production (Solcast detailed forecasts) or a measured surplus sensor. The **Energy outlook** sensor reports coverage and missing sources. Times in its attributes use UTC.
 
-The lowest price is a comparison point. A solar production peak alone tells us little about spare electricity once household loads are covered. This version keeps the outlook separate from device commands.
+### Heat now or wait?
+
+**Comparison is automatic when the energy sources and a heating planner are configured.** In the learning options, **Allow economic heating decisions** separately authorizes early heating in native mode. It is off by default. Shadow mode never sends commands. Existing room limits, manual pauses and start permissions still apply.
+
+1. Choose hourly weather and a dynamic tariff or a fixed EUR/kWh price. Missing tariff intervals end the comparison. A configured dynamic tariff never silently falls back to a fixed price.
+2. For PV, enter the expected household load excluding heating in kW and the feed-in payment in EUR/kWh. ClimatIQ subtracts that load from forecast production and values self-consumed electricity at the export income forgone. A measured surplus caps the current estimate and can fill the current slot if no solar forecast covers it. Without credible surplus it uses grid prices.
+3. Select the outdoor unit's power meter. A measured electrical load is attributable to a room only when that unit alone is in heating mode. With multiple active heads or no fresh meter, the app may show a normalized 1 kW comparison. It cannot authorize preheating from that estimate.
+
+The app compares a 15-minute heating interval now with equivalent heat at a predicted shortfall 30 or 60 minutes ahead. It adjusts for cooling observed during off periods and a bounded outdoor-temperature efficiency estimate. When cooling history is sparse it increases the required cost advantage. The calculation is a scenario estimate. A half-degree change does not guarantee a particular amount of heat, electricity or savings.
+
+An eligible room must be in the lower half of its comfort range with a validated forecast reaching the lower limit. The current target and the proposed **+0.5 °C** must both be in range. Automatic preheating cannot start an idle unit, use additional setpoint margin or postpone a normal comfort correction. It is limited to once per hour per installation. After 15 minutes ClimatIQ requests the original target when the increase was confirmed, the device is unchanged, fresh readings permit it and no higher-priority correction intervenes. A manual change, loss of the device or a reload ends ownership. The last target can then remain in effect.
+
+Check `economic_decision` on each room sensor. `advance` means early heating is economically favorable, `wait` means the predicted need can wait for normal control, and `hold` means no early action is justified. The separate `relay` field indicates whether a step was actually requested. Check `last_readback` for device confirmation. `saving_eur` and `extra_kwh` compare the two scenarios. Never sum them across repeated planning cycles as realized savings.
 
 ### Planned features
 
 | Feature | Intended use |
 | --- | --- |
-| Heating schedules | Compare heating now and later using expected losses, efficiency, weather, local generation and prices. |
+| Heating schedules | Optimize longer sequences of heating and recovery across multiple active indoor units. |
 | Adaptive comfort and schedules | Learn time-of-day preferences and plan recovery after night setbacks or holidays within user limits. |
 | Equipment control | Coordinate fan speeds, automatic shutoff and indoor unit selection. |
 
@@ -120,7 +132,7 @@ Daily values use Home Assistant Recorder's five-minute statistics and local midn
 
 ## What ClimatIQ learns in observation mode
 
-Open a room and expand **Comfort learning and forecast**. Suggestions stay inside the limits you set. Neither the comfort suggestions nor the temperature forecasts adjust the air conditioner.
+Open a room and expand **Comfort learning and forecast**. Suggestions stay inside the limits you set. Comfort suggestions remain advisory. Validated room forecasts can influence the optional economic heating decision.
 
 - **Time of day.** Explicit comfort reports count once per local day in each three-hour period. The last confirmed temperature report for that room and period wins. After at least three days with the same comfort band in the past 60 days, a 75% majority can shift the suggested target up or down by up to 0.5 °C from the midpoint. Noise and draft reports have no temperature vote. Remove a mistaken report in the dialog. The Home Assistant action `climatiq.reset_comfort` permanently clears the selected room's feedback.
 - **Temperature forecast.** Each room learns from five-minute observations. The integration checks predictions 30 and 60 minutes later. It compares the error of holding the current reading with a basic model and a model that can also use outdoor temperature, system power, room humidity and ventilation. It displays a learned forecast only after validation on at least 12 separate windows. View `thermal_quality` on the comfort sensor for mean absolute errors in °C and the selected model. Home Assistant saves the training observations and validation errors every 30 minutes and on orderly shutdown or reload. Changes to sensor assignments or equipment can invalidate the saved model. Confirmed comfort reports are saved separately. See [local history import](docs/history.md).

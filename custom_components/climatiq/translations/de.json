@@ -140,7 +140,7 @@
       },
       "learning_options": {
         "title": "Optionale Lernquellen und Empfehlungen",
-        "description": "Alle Quellen sind optional. Leere Felder entfernen die Zuordnung. Fehlende oder veraltete Werte dürfen keine Empfehlung begründen. Adaptive Empfehlungen sind freiwillig und dürfen nur aus bestätigten stabilen Daten entstehen. Das bestehende Komfortmaximum jedes Raums bleibt die Obergrenze; es wird keine Steuerung freigegeben.",
+        "description": "Alle Quellen sind optional. Leere Felder entfernen die Zuordnung. Die Wirtschaftlichkeitsprüfung kann im nativen Betrieb nach gesonderter Freigabe einen Heizschritt vorziehen. Die Komfortgrenzen bleiben erhalten.",
         "data": {
           "weather_entity": "Wetter (optional)",
           "price_entity": "Strompreis (optional)",

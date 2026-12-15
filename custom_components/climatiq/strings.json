@@ -140,7 +140,7 @@
       },
       "learning_options": {
         "title": "Optional learning inputs and recommendations",
-        "description": "All sources are optional. Clear a field to remove its assignment. Missing or stale readings must not support recommendations. Adaptive recommendations are opt-in and must use verified stable data only. Each room’s existing comfort maximum remains the ceiling; no control permission is granted.",
+        "description": "All sources are optional. Empty fields remove the mapping. In native mode you can separately allow an early heating step within your comfort limits.",
         "data": {
           "weather_entity": "Weather (optional)",
           "price_entity": "Electricity price (optional)",

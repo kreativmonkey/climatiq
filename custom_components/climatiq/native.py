@@ -19,6 +19,7 @@ from homeassistant.util import dt as dt_util
 
 from . import DOMAIN
 from .api import BackendError, control
+from .economic import economic_step_valid
 
 _LOGGER = logging.getLogger(__name__)
 INTERVAL = timedelta(minutes=15)
@@ -508,6 +509,10 @@ class NativeControl:
         self.suspect = set()
         self.restoring = {}
         # A new controller instance has no continuous proof of ownership.
+        self.economics = []
+        self.economic_status = {}
+        self.advance = None
+        self.advance_pending = None
         self.boosts = {}
         self.failed_since = {}
         self.revision = 0
@@ -627,6 +632,21 @@ class NativeControl:
             self.persistence_ok = self.online = False
             raise HomeAssistantError("Invalid pending readback state")
         expired = expected and now >= _timestamp(pending["expires"])
+        # Only a matching readback during this live session conveys authority
+        # to undo an in-band step. Any other change ends that authority.
+        if self.advance and self.advance[0] == entity and settings != self.advance[1]:
+            self.advance = None
+        if self.advance_pending and self.advance_pending[0] == entity:
+            if (
+                expected
+                and not expired
+                and settings == pending["settings"]
+                and settings == self.advance_pending[1]
+            ):
+                self.advance = self.advance_pending
+                self.advance_pending = None
+            elif expired or not expected or settings is None or settings != old:
+                self.advance_pending = None
         if settings is None and not expired:
             self.boosts.pop(entity, None)
             return False
@@ -837,7 +857,54 @@ class NativeControl:
             return None
         return current - step
 
+    def _economic_offer(self, units, now):
+        """Bound one verified advance to one plant and one interval."""
+        if self.entry.data.get("economic_control") is not True:
+            return
+        if self.advance:
+            entity, settings, until = self.advance
+            self.economic_status[entity] = "preheating"
+            index = self.devices.index(entity)
+            if now < until or _settings(self.hass.states.get(entity)) != settings:
+                return
+            action = "return"
+        else:
+            if len(self.economics) != len(units):
+                return
+            candidates = [
+                i for i, d in enumerate(self.economics) if d["action"] == "advance"
+            ]
+            if len(candidates) != 1:
+                return
+            index = candidates[0]
+            entity = self.devices[index]
+            self.economic_status[entity] = "guarded"
+            last = self.data.get("economic_next")
+            if last is not None and (
+                _timestamp(last) is None or now < _timestamp(last)
+            ):
+                return
+            if any(
+                other["mode"] != "off" for i, other in enumerate(units) if i != index
+            ):
+                return
+            if any(
+                other.get("allow_heat_start")
+                and other["samples"]
+                and other["samples"][-1][1] < other["min_c"]
+                for other in units
+            ):
+                return
+            action = "advance"
+        unit = units[index]
+        if "rollback_c" in unit or not economic_step_valid(unit, action):
+            return
+        unit.pop("setpoint_margin_c", None)
+        unit["economic_step"] = action
+        self.economic_status[entity] = "offered_" + action
+
     async def cycle(self, profiles, outdoor, snapshot):
+        self.economic_status = {}
         if not self.running or not self._compatible() or snapshot != self.snapshot():
             self.online = False
             return
@@ -915,6 +982,8 @@ class NativeControl:
                     }
                     for field in ("setpoint_margin_c", "allow_heat_start"):
                         units[index].pop(field, None)
+            if not rollbacks and not waiting and not continuation:
+                self._economic_offer(units, now)
             try:
                 command = await control(
                     self.hass,
@@ -939,6 +1008,22 @@ class NativeControl:
                 return
             index = command["index"]
             rollback = index in rollbacks
+            action = units[index].get("economic_step")
+            economic = bool(action and not _safe_step(units[index], command))
+            if economic and (
+                "hvac_mode" in command
+                or command["from_c"] != profiles[index]["setpoint_c"]
+                or command["to_c"] - command["from_c"]
+                != (0.5 if action == "advance" else -0.5)
+                or not economic_step_valid(units[index], action)
+                or (
+                    action == "return"
+                    and (not self.advance or self.advance[0] != self.devices[index])
+                )
+            ):
+                self.online = False
+                _LOGGER.warning("Rejected invalid economic heating step")
+                return
             if (
                 rollback
                 and (
@@ -948,7 +1033,9 @@ class NativeControl:
                     or self._rollback(index, profiles[index], dt_util.utcnow())
                     != rollbacks[index]
                 )
-            ) or (not rollback and not _safe_step(units[index], command)):
+            ) or (
+                not rollback and not economic and not _safe_step(units[index], command)
+            ):
                 self.online = False
                 _LOGGER.warning(
                     "Rejected a heating command outside the configured profile"
@@ -975,6 +1062,8 @@ class NativeControl:
                 "expires": (issued + READBACK).isoformat(),
             }
             self.data["next_at"] = (issued + INTERVAL).isoformat()
+            if economic and action == "advance":
+                self.data["economic_next"] = (issued + timedelta(hours=1)).isoformat()
             await self._save()
             if (
                 not self.running
@@ -993,6 +1082,10 @@ class NativeControl:
                 self.data["pending"] = None
                 await self._save()
                 return
+            if economic:
+                self.economic_status[entity] = "requested_" + action
+                if action == "advance":
+                    self.advance_pending = (entity, settings.copy(), issued + INTERVAL)
             try:
                 await self.hass.services.async_call(
                     "climate",

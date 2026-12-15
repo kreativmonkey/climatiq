@@ -25,12 +25,19 @@ def compact_row(stamp, temperature, inputs):
     # Preserve a gap for the range estimator without discarding thermal data.
     mode = inputs.get("mode")
     report = inputs.get("room_reported_at", stamp)
+    # An idle device may be ineligible for a start, yet its measured off
+    # period is useful for cooling. "off" always breaks a heating window.
+    action = inputs.get("hvac_action")
     if (
-        any(
-            inputs.get(k)
-            for k in ("paused", "defrost", "excluded", "startup", "readback_failed")
+        any(inputs.get(k) for k in ("paused", "defrost", "startup", "readback_failed"))
+        or (mode == "off" and action not in (None, "off", "idle"))
+        or (
+            mode != "off"
+            and (
+                inputs.get("excluded")
+                or inputs.get("hvac_action", "heating") != "heating"
+            )
         )
-        or inputs.get("hvac_action", "heating") != "heating"
         or not _finite(report, stamp - 300, stamp)
     ):
         mode = None

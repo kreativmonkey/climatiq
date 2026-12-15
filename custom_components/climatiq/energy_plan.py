@@ -238,7 +238,12 @@ class EnergyPlanner:
                     if at is None and end:
                         at = end - timedelta(minutes=30)
                     value = _number(row.get("pv_estimate"))
-                    if at and value is not None and value >= 0 and now <= at < horizon:
+                    if (
+                        at
+                        and value is not None
+                        and value >= 0
+                        and now - timedelta(minutes=30) < at < horizon
+                    ):
                         if at in production_by_time and production_by_time[at] != value:
                             reasons.append("conflicting_pv_forecasts")
                             production_by_time[at] = None

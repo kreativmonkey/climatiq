@@ -85,8 +85,8 @@ def slots(plan, config, now):
     Missing/invalid optional signals degrade independently. A configured price
     entity prevents fixed-price fallback, including when its feed is obsolete.
     PV requires explicit nonnegative base load and finite export remuneration.
-    Current surplus substitutes only for a completely absent first-slot PV
-    forecast, requires remuneration, and is never added to forecast surplus.
+    Current surplus limits the first-slot forecast or fills a missing one.
+    It requires remuneration and is never added to forecast surplus.
     Invalid caller clock raises ValueError; malformed source data are ignored.
     """
     if not isinstance(now, datetime) or now.utcoffset() != timedelta(0):
@@ -166,8 +166,9 @@ def slots(plan, config, now):
             break
         temperature, weather_seconds = _integral(weather, start, end)
         solar, pv_seconds = _integral(production, start, end)
-        if index == 0 and pv_seconds == timedelta(0) and surplus is not None:
-            solar = max(0.0, surplus)
+        if index == 0 and surplus is not None:
+            measured = max(0.0, surplus)
+            solar = min(solar, measured) if pv_seconds else measured
         result.append(
             {
                 "price": fixed if fixed is not None else price,

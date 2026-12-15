@@ -22,6 +22,7 @@ from homeassistant.util import dt as dt_util
 
 from .api import BackendError, assess, check_backend, preview
 from .inference import PlantEstimator
+from .economic import compare
 from .learning import Learning
 from .quality import QualityTracker
 from .planning import Planning
@@ -401,7 +402,9 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     == UnitOfTemperature.CELSIUS
                     else None
                 ),
-                "hvac_action": climate.attributes.get("hvac_action", "heating")
+                "hvac_action": climate.attributes.get(
+                    "hvac_action", "off" if climate.state == "off" else "heating"
+                )
                 if climate
                 else None,
                 "excluded": isinstance(self.native, NativeControl)
@@ -537,6 +540,49 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 result["effective_setpoint_margin_c"] = profile.get(
                     "setpoint_margin_c", 0
                 )
+        self.ventilation = {}
+        try:
+            forecasts = await self._async_thermal(config, dt_util.utcnow())
+            for result, forecast in zip(results, forecasts, strict=True):
+                result.update(forecast)
+        except Exception:  # Also isolate snapshot/executor failures from control.
+            _LOGGER.exception("Temperature forecast update failed")
+            for result in results:
+                result.update(unavailable_forecast("error"))
+        for result, unit in zip(results, config["units"], strict=True):
+            key = unit["climate"]
+            if key in self.room_quality:
+                result["room_sensor_quality"] = self.room_quality[key]
+            result.update(self.learning.diagnostics(key, payload["outdoor_c"]))
+        await self.planning.update(dt_util.utcnow())
+        economics = []
+        if self.planning.configured and (self.native or self.shadow):
+            current = dt_util.utcnow()
+            watts = _thermal_reading(
+                self.hass, config.get("power_sensor"), current, "power", 300
+            )
+            economics = await compare(
+                self.hass,
+                config,
+                self.planning.plan,
+                results,
+                profiles,
+                self.learning,
+                current,
+                watts,
+            )
+            for i, result in enumerate(results):
+                result["economic_decision"] = {
+                    **(
+                        economics[i]
+                        if economics
+                        else {"action": "hold", "reason": "comparison_unavailable"}
+                    ),
+                    "control_enabled": config.get("economic_control") is True
+                    and bool(self.native),
+                }
+        if isinstance(self.native, NativeControl):
+            self.native.economics = economics
         if self.shadow:
             decisions = await shadow_assessment(
                 self.hass, config, profiles, payload["outdoor_c"], snapshot
@@ -571,26 +617,21 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             for room, unit, profile in zip(
                 results, config["units"], profiles, strict=True
             ):
+                if "economic_decision" in room:
+                    room["economic_decision"]["relay"] = (
+                        self.native.economic_status.get(unit["climate"], "idle")
+                    )
                 room["control_step_c"] = profile["step_c"]
                 room["automation_state"], room["pause_until"] = self.native.status(
                     unit["climate"]
                 )
-        self.ventilation = {}
-        try:
-            forecasts = await self._async_thermal(config, dt_util.utcnow())
-            for result, forecast in zip(results, forecasts, strict=True):
-                result.update(forecast)
-        except Exception:  # Also isolate snapshot/executor failures from control.
-            _LOGGER.exception("Temperature forecast update failed")
-            for result in results:
-                result.update(unavailable_forecast("error"))
-        for result, unit in zip(results, config["units"], strict=True):
-            key = unit["climate"]
-            if key in self.room_quality:
-                result["room_sensor_quality"] = self.room_quality[key]
-            result.update(self.learning.diagnostics(key, payload["outdoor_c"]))
+        if self.planning.configured:
+            self.planning.summary["room_decisions"] = [
+                {"unit": i + 1, **room["economic_decision"]}
+                for i, room in enumerate(results)
+                if "economic_decision" in room
+            ][:16]
         await self.learning.save()
-        await self.planning.update(dt_util.utcnow())
         if self.estimator is not None:
             try:
                 self.activity = self._observe_plant(

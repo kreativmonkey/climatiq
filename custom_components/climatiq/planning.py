@@ -1,4 +1,4 @@
-"""Small advisory summaries, isolated from the command channel."""
+"""Cache the energy sources and expose compact per-system diagnostics."""
 
 from datetime import datetime
 import asyncio
@@ -56,8 +56,9 @@ class Planning:
         self.planner = EnergyPlanner(hass)
         self.entry = entry
         self.summary = {}
+        self.plan = None
         self.last = None
-        self.configured = any(
+        self.configured = entry.data.get("fixed_eur_kwh") is not None or any(
             entry.data.get(k)
             for k in (
                 "weather_entity",
@@ -76,10 +77,20 @@ class Planning:
         ):
             return
         self.last = now
+        self.plan = None
         try:
             async with asyncio.timeout(5):
-                self.summary = summarize(
-                    await self.planner.async_plan(self.entry.data, now)
+                plan = await self.planner.async_plan(self.entry.data, now)
+                self.summary = summarize(plan)
+                self.plan = plan
+                fixed = self.entry.data.get("fixed_eur_kwh")
+                if fixed is not None and not self.entry.data.get("price_entity"):
+                    self.summary.update(
+                        price_eur_kwh=fixed, status="ready", fixed_tariff=True
+                    )
+                self.summary["advisory_only"] = not (
+                    self.entry.data.get("economic_control") is True
+                    and self.entry.data.get("native_control") is True
                 )
         except Exception:
             self.summary = {"status": "unavailable", "advisory_only": True}
