@@ -1,4 +1,4 @@
-# ClimatIQ für Home Assistant · Integration 0.4.0 · App 0.3.0
+# ClimatIQ für Home Assistant · Integration 0.5.0 · App 0.3.0
 
 Die Einrichtung aktiviert zunächst nur die Komfortbewertung. Optional gibt es eine schaltfreie Heizvorschau und eine separat freizugebende Heizregelung. Die App berechnet und validiert Heizschritte. Ausschließlich die HA-Integration sendet Stellbefehle. Ein HA-Token wird nicht benötigt. Mit der Raumkarte kannst du außerdem eine Empfindung melden, den Gerätesollwert ändern oder eine Handpause beenden.
 
@@ -39,6 +39,16 @@ Für eine einzelne Anlagenkarte stattdessen `type: custom:climatiq-system-card` 
 **Heizvorschau.** Die optionale Vorschau berechnet pro Abruf einen einzelnen Schritt des Raumreglers. Als Ziel dient die Mitte des Komfortbereichs. Sie nutzt aktuelle Messungen, Gerätegrenzen und das gemeldete Raster. Bei Kühlung oder unklarem Betriebsmodus eines Innengeräts wird die Heizvorschau der ganzen Anlage gesperrt. Die Vorschau schaltet nichts, hat keinen dauerhaften Lernstand und kann vom laufenden Regler mit Zeitplan, bestätigten Stellschritten und individuellen Grenzen abweichen.
 
 Die Abtauschätzung bezieht sich auf ein gemeinsames Außengerät. Sie kann auf mehreren Karten erscheinen und darf nicht addiert werden. Ohne Temperatur keine Schätzung, ohne Feuchtemessung konservative Annahme. Der Ansatz berücksichtigt keine tatsächliche Verdichterlaufzeit. `show_defrost: false` blendet den Hinweis aus.
+
+## Verbrauch und Heizgradtage pro Anlage
+
+Unter **Neu konfigurieren** lassen sich je Anlage ein Stromzähler (Wh, kWh oder MWh, Zustandsklasse `total` oder `total_increasing`) und ein Leistungssensor (W, kW oder MW) auswählen. Beide sind optional. Bei Multi-Split den gemeinsamen Zähler genau einmal angeben. Ein Hauszähler würde auch andere Verbraucher mitzählen. Die Leistung erscheint sofort in Watt. Die Anlagenkarte und die Sensoren am HA-Gerät zeigen für heute und gestern je nach Datenlage Verbrauch (kWh), Heizgradtage (Kd) und Verbrauch je Heizgradtag (kWh/Kd). Alle Berechnungen laufen in der Integration ohne Einfluss auf die Regelung.
+
+Die Basistemperatur ist frei einstellbar von 5 bis 35 °C, Vorgabe 20 °C. Sie verändert keinen Raumsollwert. Für jedes Fünf-Minuten-Intervall zählt der positive Anteil von Basis minus mittlerer Außentemperatur geteilt durch 288. Bei 22 °C Basis und durchgehend 12 °C außen ergeben sich in 24 Stunden 10 Kd. Bei 11 kWh Stromverbrauch sind das 1,1 kWh/Kd.
+
+Die Integration liest alle fünf Minuten die Kurzzeitstatistiken des Recorders. Sie bildet die Differenz der Zählersummen ab lokaler Mitternacht und berücksichtigt die tatsächliche Tageslänge bei Zeitumstellungen. Für den Quotienten müssen beide Reihen denselben Zeitraum abdecken. Bei der Außentemperatur werden innere Lücken bis zu zwölf Intervallen linear interpoliert. Fehlende Randwerte, längere Wetterlücken oder 0 Kd lassen den Quotienten unbekannt. Ein fehlender Recorder beeinträchtigt die Raumregelung und die aktuelle Leistungsmessung nicht.
+
+Für Vergleiche über mehrere vollständige Heiztage die Summe der kWh durch die Summe der Kd teilen. Gebäude, Zähler, Basis und Komfort sollten vergleichbar bleiben. Besonders morgens und an milden Tagen kann der Quotient stark schwanken. Vorheizen, Sonne, Wind, Abtauung und andere Betriebsarten beeinflussen ihn. Für eine Leistungszahl (COP) fehlt die abgegebene Wärmemenge.
 
 ## Beobachten und vergleichen
 

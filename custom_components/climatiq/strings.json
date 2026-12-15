@@ -13,7 +13,15 @@
           "outdoor_humidity": "Outdoor humidity sensor (optional)",
           "controller_status": "Legacy AppDaemon status sensor (optional)",
           "enable_preview": "Show backend heating preview (calculation only)",
-          "shadow_control": "Shadow control (no device writes)"
+          "shadow_control": "Shadow control (no device writes)",
+          "energy_sensor": "System electricity consumption counter (optional)",
+          "power_sensor": "System electrical power sensor (optional)",
+          "reference_c": "Heating degree reference temperature (°C)"
+        },
+        "data_description": {
+          "energy_sensor": "Cumulative counter with the energy device class and total or total_increasing state class in Wh, kWh or MWh. Leave empty or clear the selection to skip energy-dependent metrics. Do not select ClimatIQ-derived sensors.",
+          "power_sensor": "Power device-class sensor in W, kW or MW. Leave empty to skip power-dependent metrics. The selection can be cleared.",
+          "reference_c": "Heating degree reference: 5–35 °C, default 20 °C. Supports 22 °C and fractional values. Does not change device or room setpoints."
         }
       },
       "room": {
@@ -40,7 +48,15 @@
           "enable_preview": "Show backend heating preview (calculation only)",
           "climate": "Additional indoor units (optional)",
           "native_control": "Enable native heating control (opt-in, actual device control)",
-          "shadow_control": "Shadow control (no device writes)"
+          "shadow_control": "Shadow control (no device writes)",
+          "energy_sensor": "System electricity consumption counter (optional)",
+          "power_sensor": "System electrical power sensor (optional)",
+          "reference_c": "Heating degree reference temperature (°C)"
+        },
+        "data_description": {
+          "energy_sensor": "Cumulative counter with the energy device class and total or total_increasing state class in Wh, kWh or MWh. Leave empty or clear the selection to skip energy-dependent metrics. Do not select ClimatIQ-derived sensors.",
+          "power_sensor": "Power device-class sensor in W, kW or MW. Leave empty to skip power-dependent metrics. The selection can be cleared.",
+          "reference_c": "Heating degree reference: 5–35 °C, default 20 °C. Supports 22 °C and fractional values. Does not change device or room setpoints."
         }
       },
       "native_confirm": {
@@ -69,7 +85,11 @@
       "native_confirmation_required": "Explicitly confirm that all other controllers for these devices are disabled.",
       "shadow_controller_conflict": "Shadow control requires native control to be off and no AppDaemon status sensor to be selected. Choose only one control mode.",
       "invalid_step_override": "Select Auto or 1 °C.",
-      "invalid_control_grid": "The device needs valid temperature limits and a reported step of 0.5 or 1 °C. The effective grid must be aligned at the device minimum and allow at least one full step. With a 1 °C override, the minimum must be a whole Celsius degree."
+      "invalid_control_grid": "The device needs valid temperature limits and a reported step of 0.5 or 1 °C. The effective grid must be aligned at the device minimum and allow at least one full step. With a 1 °C override, the minimum must be a whole Celsius degree.",
+      "invalid_energy_sensor": "Select an energy device-class counter. When available, it must use Wh, kWh or MWh and the total or total_increasing state class.",
+      "invalid_power_sensor": "Select a power device-class sensor. When available, its unit must be W, kW or MW.",
+      "derived_metric_input": "ClimatIQ-derived sensors cannot be used as inputs. Select an original measurement sensor or leave the field empty.",
+      "invalid_reference_c": "Enter a finite reference temperature between 5 and 35 °C, for example 20 or 22."
     },
     "abort": {
       "duplicate_climate": "An indoor unit was assigned to another ClimatIQ entry during setup. Start setup again.",
@@ -88,6 +108,27 @@
           "within": "Within comfort band",
           "above": "Above comfort band"
         }
+      },
+      "power": {
+        "name": "Electrical power"
+      },
+      "energy_today": {
+        "name": "Electricity today"
+      },
+      "energy_yesterday": {
+        "name": "Electricity yesterday"
+      },
+      "degree_days_today": {
+        "name": "Heating degree days today"
+      },
+      "degree_days_yesterday": {
+        "name": "Heating degree days yesterday"
+      },
+      "intensity_today": {
+        "name": "Electricity per heating degree day today"
+      },
+      "intensity_yesterday": {
+        "name": "Electricity per heating degree day yesterday"
       }
     }
   },

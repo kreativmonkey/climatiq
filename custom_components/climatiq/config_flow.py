@@ -79,6 +79,38 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return device.area_id
         return None
 
+    def _metric_sensor_error(self, entity_id: str | None, kind: str) -> str | None:
+        """Accept optional source meters, never our own derived sensor outputs."""
+        if entity_id is None:
+            return None
+        error = f"invalid_{kind}_sensor"
+        if not isinstance(entity_id, str) or not entity_id.startswith("sensor."):
+            return error
+        entry = er.async_get(self.hass).async_get(entity_id)
+        state = self.hass.states.get(entity_id)
+        attrs = state.attributes if state is not None else {}
+        if (
+            (entry is not None and entry.platform == DOMAIN)
+            or "climatiq_system" in attrs
+            or "climatiq_metric" in attrs
+        ):
+            return "derived_metric_input"
+        device_class = attrs.get("device_class")
+        if device_class is None and entry is not None:
+            device_class = entry.device_class or entry.original_device_class
+        if device_class != kind:
+            return error
+        if state is not None and state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            units = ("Wh", "kWh", "MWh") if kind == "energy" else ("W", "kW", "MW")
+            if attrs.get("unit_of_measurement") not in units:
+                return error
+            if kind == "energy" and attrs.get("state_class") not in (
+                "total",
+                "total_increasing",
+            ):
+                return error
+        return None
+
     def _suggest_temperature(self, climate: str) -> str | None:
         if (area := self._area(climate)) is None:
             return None
@@ -135,6 +167,21 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     errors[field] = "invalid_sensor"
             if not self._is_controller_status(user_input.get("controller_status")):
                 errors["controller_status"] = "invalid_controller_status"
+            for kind in ("energy", "power"):
+                field = f"{kind}_sensor"
+                if error := self._metric_sensor_error(user_input.get(field), kind):
+                    errors[field] = error
+            try:
+                raw_reference = user_input.get(
+                    "reference_c", previous.get("reference_c", 20.0)
+                )
+                if isinstance(raw_reference, bool):
+                    raise ValueError
+                reference_c = float(raw_reference)
+                if not math.isfinite(reference_c) or not 5 <= reference_c <= 35:
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                errors["reference_c"] = "invalid_reference_c"
             native_control = bool(existing and user_input.get("native_control", False))
             shadow_control = user_input.get("shadow_control", False)
             if shadow_control and (
@@ -165,6 +212,9 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         "controller_status": user_input.get("controller_status"),
                         "enable_preview": user_input.get("enable_preview", False),
                         "shadow_control": shadow_control,
+                        "energy_sensor": user_input.get("energy_sensor"),
+                        "power_sensor": user_input.get("power_sensor"),
+                        "reference_c": reference_c,
                     }
                     if existing:
                         self._data["native_control"] = native_control
@@ -192,6 +242,29 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         fields[vol.Optional("outdoor_temperature")] = _sensor_selector("temperature")
         fields[vol.Optional("outdoor_humidity")] = _sensor_selector("humidity")
+        for kind in ("energy", "power"):
+            fields[vol.Optional(f"{kind}_sensor")] = selector.EntitySelector(
+                selector.EntitySelectorConfig(
+                    domain="sensor",
+                    device_class=kind,
+                    exclude_entities=[
+                        entity.entity_id
+                        for entity in er.async_get(self.hass).entities.values()
+                        if entity.platform == DOMAIN
+                    ],
+                )
+            )
+        fields[
+            vol.Optional("reference_c", default=previous.get("reference_c", 20.0))
+        ] = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=5,
+                max=35,
+                step="any",
+                unit_of_measurement="°C",
+                mode=selector.NumberSelectorMode.BOX,
+            )
+        )
         fields[vol.Optional("controller_status")] = selector.EntitySelector(
             selector.EntitySelectorConfig(domain="sensor")
         )

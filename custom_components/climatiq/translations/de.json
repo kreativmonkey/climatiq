@@ -13,7 +13,15 @@
           "outdoor_humidity": "Außenfeuchtesensor (optional)",
           "controller_status": "Statussensor einer bestehenden AppDaemon-Steuerung (optional)",
           "enable_preview": "Backend-Heizvorschau anzeigen (nur Berechnung)",
-          "shadow_control": "Schattenbetrieb (keine Gerätebefehle)"
+          "shadow_control": "Schattenbetrieb (keine Gerätebefehle)",
+          "energy_sensor": "Stromverbrauchszähler der Anlage (optional)",
+          "power_sensor": "Elektrische Leistung der Anlage (optional)",
+          "reference_c": "Heizgrad-Bezugstemperatur (°C)"
+        },
+        "data_description": {
+          "energy_sensor": "Kumulativer Energiezähler mit Geräteklasse Energie und Zustandsklasse total oder total_increasing in Wh, kWh oder MWh. Leer lassen oder die Auswahl löschen, um energieabhängige Kennzahlen auszulassen. Keine von ClimatIQ berechneten Sensoren verwenden.",
+          "power_sensor": "Leistungssensor mit Geräteklasse Leistung in W, kW oder MW. Ohne Auswahl werden leistungsabhängige Kennzahlen ausgelassen. Die Auswahl kann gelöscht werden.",
+          "reference_c": "Bezugstemperatur für Heizgrade: 5 bis 35 °C, standardmäßig 20 °C. Auch 22 °C und Dezimalwerte sind möglich. Ändert keine Geräte- oder Raum-Sollwerte."
         }
       },
       "room": {
@@ -40,7 +48,15 @@
           "enable_preview": "Backend-Heizvorschau anzeigen (nur Berechnung)",
           "climate": "Zusätzliche Innengeräte (optional)",
           "native_control": "Native Heizregelung aktivieren (Opt-in, echte Gerätesteuerung)",
-          "shadow_control": "Schattenbetrieb (keine Gerätebefehle)"
+          "shadow_control": "Schattenbetrieb (keine Gerätebefehle)",
+          "energy_sensor": "Stromverbrauchszähler der Anlage (optional)",
+          "power_sensor": "Elektrische Leistung der Anlage (optional)",
+          "reference_c": "Heizgrad-Bezugstemperatur (°C)"
+        },
+        "data_description": {
+          "energy_sensor": "Kumulativer Energiezähler mit Geräteklasse Energie und Zustandsklasse total oder total_increasing in Wh, kWh oder MWh. Leer lassen oder die Auswahl löschen, um energieabhängige Kennzahlen auszulassen. Keine von ClimatIQ berechneten Sensoren verwenden.",
+          "power_sensor": "Leistungssensor mit Geräteklasse Leistung in W, kW oder MW. Ohne Auswahl werden leistungsabhängige Kennzahlen ausgelassen. Die Auswahl kann gelöscht werden.",
+          "reference_c": "Bezugstemperatur für Heizgrade: 5 bis 35 °C, standardmäßig 20 °C. Auch 22 °C und Dezimalwerte sind möglich. Ändert keine Geräte- oder Raum-Sollwerte."
         }
       },
       "native_confirm": {
@@ -69,7 +85,11 @@
       "native_confirmation_required": "Bestätige ausdrücklich, dass alle anderen Regler für diese Geräte deaktiviert sind.",
       "shadow_controller_conflict": "Schattenbetrieb ist nur ohne native Regelung und ohne AppDaemon-Statussensor möglich. Wähle genau einen Betriebsmodus.",
       "invalid_step_override": "Wähle Auto oder 1 °C.",
-      "invalid_control_grid": "Das Gerät muss gültige Temperaturgrenzen und eine gemeldete Schrittweite von 0,5 oder 1 °C haben. Das wirksame Raster muss am Geräteminimum beginnen, dort ausgerichtet sein und mindestens einen vollständigen Schritt zulassen. Für 1 °C muss das Minimum ein ganzer Celsiusgrad sein."
+      "invalid_control_grid": "Das Gerät muss gültige Temperaturgrenzen und eine gemeldete Schrittweite von 0,5 oder 1 °C haben. Das wirksame Raster muss am Geräteminimum beginnen, dort ausgerichtet sein und mindestens einen vollständigen Schritt zulassen. Für 1 °C muss das Minimum ein ganzer Celsiusgrad sein.",
+      "invalid_energy_sensor": "Wähle einen Energiezähler der Geräteklasse Energie. Bei verfügbarem Messwert sind Wh, kWh oder MWh und die Zustandsklasse total oder total_increasing erforderlich.",
+      "invalid_power_sensor": "Wähle einen Sensor der Geräteklasse Leistung. Bei verfügbarem Messwert muss die Einheit W, kW oder MW sein.",
+      "derived_metric_input": "Von ClimatIQ berechnete Sensoren dürfen nicht als Eingangsgrößen verwendet werden. Wähle einen ursprünglichen Messsensor oder lasse das Feld leer.",
+      "invalid_reference_c": "Gib eine endliche Bezugstemperatur zwischen 5 und 35 °C ein, zum Beispiel 20 oder 22."
     },
     "abort": {
       "duplicate_climate": "Ein Innengerät wurde während der Einrichtung einem anderen ClimatIQ-Eintrag zugeordnet. Starte die Einrichtung erneut.",
@@ -88,6 +108,27 @@
           "within": "Im Komfortbereich",
           "above": "Zu warm"
         }
+      },
+      "power": {
+        "name": "Elektrische Leistung"
+      },
+      "energy_today": {
+        "name": "Stromverbrauch heute"
+      },
+      "energy_yesterday": {
+        "name": "Stromverbrauch gestern"
+      },
+      "degree_days_today": {
+        "name": "Heizgradtage heute"
+      },
+      "degree_days_yesterday": {
+        "name": "Heizgradtage gestern"
+      },
+      "intensity_today": {
+        "name": "Verbrauch je Heizgradtag heute"
+      },
+      "intensity_yesterday": {
+        "name": "Verbrauch je Heizgradtag gestern"
       }
     }
   },

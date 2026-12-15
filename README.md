@@ -10,7 +10,7 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 - **You're in control.** Manual changes pause native heating control for 30 minutes. Resume earlier from the room card.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.4.0 · App 0.3.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.5.0 · App 0.3.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 ## Get started
 
@@ -44,6 +44,23 @@ For a new dashboard, paste this [template](custom_components/climatiq/dashboard.
 strategy:
   type: custom:climatiq
 ```
+
+## How much electricity does heating take?
+
+Select the optional sensors during setup or **Reconfigure** an existing system. The system card shows current power and compares today so far with yesterday. Home Assistant also exposes each reading as a sensor on the system device. For a multi-split, use one meter for the whole system. Its readings cannot tell you how much each room used.
+
+| Input | What you get |
+| --- | --- |
+| Electrical power sensor (W, kW or MW) | Current electrical draw in W |
+| Dedicated electricity meter (Wh, kWh or MWh) | Electricity used today and yesterday in kWh |
+| Outdoor temperature | Heating degree days for each day in Kd |
+| Meter and outdoor temperature | Electricity per heating degree day in kWh/Kd |
+
+**What does kWh/Kd mean?** A heating degree day measures how cold it was and for how long. With a base of 22 °C and an outdoor temperature of 12 °C for 24 hours, the difference of 10 degrees gives 10 Kd. If the system used 11 kWh, that works out to **11 ÷ 10 = 1.1 kWh/Kd**. Only temperatures below the base contribute. The base defaults to 20 °C and is independent of your room setpoints.
+
+A lower value means less electricity per degree day. Compare periods with the same building, meter, base and similar comfort. For a week, divide total kWh by total Kd across the same complete days. Mild days and early mornings can give unstable ratios. Sun, wind, defrosting, preheating and stored heat can shift the result. The meter includes standby and any cooling. Measuring COP would also require the heat delivered.
+
+Daily values use Home Assistant Recorder's five-minute statistics and local midnight. Choose an energy sensor with state class `total` or `total_increasing`. The outdoor sensor needs mean statistics. A dash means the required data is missing or the ratio is undefined because there are no heating degree days. These readings work in shadow mode and do not change control decisions.
 
 ## Compare the planner with your current controller
 

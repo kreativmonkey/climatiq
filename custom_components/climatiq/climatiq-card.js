@@ -425,6 +425,16 @@
           .readings {display:flex;flex-wrap:wrap;gap:12px 32px;margin-top:16px}
           strong {display:block;font-size:1.25rem;font-weight:500;line-height:1.5;color:var(--primary-text-color)}
           p {margin:14px 0 0;border-top:1px solid var(--divider-color);padding-top:12px}
+          .metrics {margin-top:16px;border-top:1px solid var(--divider-color);padding-top:12px}
+          .power {display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+          .power strong {font-variant-numeric:tabular-nums}
+          table {width:100%;border-collapse:collapse;table-layout:fixed;margin-top:8px;font-size:.875rem}
+          th, td {padding:8px 4px;vertical-align:top;overflow-wrap:anywhere;text-align:end}
+          th:first-child {text-align:start;font-weight:400;width:30%}
+          thead th {font-weight:600;color:var(--primary-text-color)}
+          tbody tr + tr {border-top:1px solid var(--divider-color)}
+          td {color:var(--primary-text-color);font-variant-numeric:tabular-nums}
+          small {display:block;font-size:.75rem;font-weight:400;color:var(--secondary-text-color);line-height:1.4}
           [hidden] {display:none!important}
         </style>
         <ha-card>
@@ -435,11 +445,27 @@
             <div><span id="rh"></span><strong id="humidity"></strong></div>
           </div>
           <p class="meta" id="estimate"></p>
+          <section class="metrics meta" id="metrics" aria-labelledby="metricsTitle" hidden>
+            <h3 id="metricsTitle"></h3>
+            <div class="power" id="powerRow"><span id="powerLabel"></span><strong id="power"></strong></div>
+            <table id="daily" aria-labelledby="metricsTitle">
+              <thead><tr><th scope="col" id="metricLabel"></th>
+                <th scope="col"><span id="today"></span><small id="partial"></small></th>
+                <th scope="col"><span id="yesterday"></span><small id="complete"></small></th>
+              </tr></thead>
+              <tbody>
+                <tr id="energyRow"><th scope="row" id="energyLabel"></th><td id="energy_today"></td><td id="energy_yesterday"></td></tr>
+                <tr id="degreeRow"><th scope="row" id="degreeLabel"></th><td id="degree_days_today"></td><td id="degree_days_yesterday"></td></tr>
+                <tr id="intensityRow"><th scope="row" id="intensityLabel"></th><td id="intensity_today"></td><td id="intensity_yesterday"></td></tr>
+              </tbody>
+            </table>
+            <small id="reference" hidden></small>
+          </section>
         </ha-card>`;
     }
 
     static getStubConfig(hass) { return ClimatIQCard.getStubConfig(hass); }
-    getCardSize() { return 3; }
+    getCardSize() { return this.shadowRoot.getElementById("metrics").hidden ? 3 : 8; }
     setConfig(config) {
       if (!entityId(config?.entity, "sensor")) throw new Error("ClimatIQ: entity must be sensor.xxx");
       this._entity = config.entity;
@@ -463,6 +489,7 @@
       const available = !!attrs?.climatiq_system && sensor.state !== "unavailable";
       element("readings").hidden = !available;
       element("estimate").hidden = true;
+      element("metrics").hidden = true;
       if (!available) {
         write("summary", de ? "Anlagendaten nicht verfügbar" : "System data unavailable");
         return;
@@ -473,7 +500,44 @@
       const unknown = rooms.filter(item => ["unavailable", "unknown"].includes(item.state)).length;
       const summary = de ? `${within} von ${rooms.length} im Komfortbereich` : `${within} of ${rooms.length} in comfort band`;
       write("summary", summary + (unknown ? ` · ${unknown} ${de ? "unbekannt" : "unknown"}` : ""));
-      const number = value => new Intl.NumberFormat(de ? "de" : "en", {maximumFractionDigits:2}).format(value);
+      const number = (value, digits = 2) => new Intl.NumberFormat(locale?.language || language || "en", {maximumFractionDigits:digits}).format(value);
+      const metricUnits = {power:"W", energy_today:"kWh", energy_yesterday:"kWh",
+        degree_days_today:"Kd", degree_days_yesterday:"Kd", intensity_today:"kWh/Kd", intensity_yesterday:"kWh/Kd"};
+      const metrics = Object.values(states).filter(item => entityId(item.entity_id, "sensor") &&
+        item.attributes?.climatiq_plant === attrs.climatiq_system &&
+        Object.hasOwn(metricUnits, item.attributes.climatiq_metric));
+      element("metrics").hidden = metrics.length === 0;
+      if (metrics.length) {
+        const labels = de ? {
+          metricsTitle:"Strom & Wetter", powerLabel:"Leistung jetzt", metricLabel:"Kennzahl", today:"Heute", yesterday:"Gestern",
+          partial:"bisher", complete:"ganzer Tag", energyLabel:"Verbrauch", intensityLabel:"Je Heizgradtag",
+          degreeLabel:"Heizgradtage", reference:"Basistemperatur", missing:"Nicht verfügbar"
+        } : {
+          metricsTitle:"Electricity & weather", powerLabel:"Power now", metricLabel:"Metric", today:"Today", yesterday:"Yesterday",
+          partial:"so far", complete:"full day", energyLabel:"Energy", intensityLabel:"Per degree day",
+          degreeLabel:"Heating degree days", reference:"Base temperature", missing:"Unavailable"
+        };
+        for (const id of ["metricsTitle", "powerLabel", "metricLabel", "today", "yesterday", "partial", "complete", "energyLabel", "intensityLabel", "degreeLabel"]) write(id, labels[id]);
+        element("powerRow").hidden = !metrics.some(item => item.attributes.climatiq_metric === "power");
+        element("daily").hidden = !metrics.some(item => item.attributes.climatiq_metric !== "power");
+        for (const [row, prefix] of [["degreeRow","degree_days_"], ["energyRow","energy_"], ["intensityRow","intensity_"]]) {
+          element(row).hidden = !metrics.some(item => item.attributes.climatiq_metric.startsWith(prefix));
+        }
+        element("reference").hidden = element("degreeRow").hidden && element("intensityRow").hidden;
+        const base = metrics.find(item => /^(degree_days|intensity)_/.test(item.attributes.climatiq_metric) &&
+          finite(item.attributes.reference_c))?.attributes.reference_c;
+        write("reference", labels.reference + " " + (finite(base) ? number(base) + " °C" : "—"));
+        for (const [kind, unit] of Object.entries(metricUnits)) {
+          const matches = metrics.filter(item => item.attributes.climatiq_metric === kind);
+          const metric = matches.length === 1 ? matches[0] : null;
+          const raw = metric?.state;
+          const valid = typeof raw === "string" && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw.trim()) &&
+            Number.isFinite(Number(raw)) && metric.attributes.unit_of_measurement === unit;
+          const cell = element(kind);
+          cell.textContent = valid ? `${number(Number(raw), 3)} ${unit}` : "—";
+          cell.title = valid ? "" : labels.missing;
+        }
+      }
       const fahrenheit = config?.unit_system?.temperature === "°F";
       write("outside", de ? "Außentemperatur" : "Outdoor temperature");
       write("rh", de ? "Außenfeuchte" : "Outdoor humidity");

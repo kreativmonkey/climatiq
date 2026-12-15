@@ -12,6 +12,8 @@ INTEGRATION = (
     "__init__.py",
     "actions.py",
     "native.py",
+    "metrics.py",
+    "performance.py",
     "services.yaml",
     "api.py",
     "config_flow.py",

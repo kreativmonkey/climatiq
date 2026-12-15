@@ -405,3 +405,132 @@ def test_shadow_fahrenheit_mobile_and_transition(page):
     assert not page.locator("#plus").is_disabled()
     page.locator("#plus").click()
     assert page.evaluate("calls.at(-1)[0]") == "climate"
+
+
+def system_metrics(page, language="de-DE", metrics=None):
+    page.evaluate(
+        """({language,metrics}) => {
+          hass.locale={language};
+          for(const [kind,state] of Object.entries(metrics || {})) {
+            const units={power:'W',energy_today:'kWh',energy_yesterday:'kWh',
+              degree_days_today:'Kd',degree_days_yesterday:'Kd',
+              intensity_today:'kWh/Kd',intensity_yesterday:'kWh/Kd'};
+            const id='sensor.renamed_'+kind;
+            hass.states[id]={entity_id:id,state,attributes:{climatiq_plant:'abc',
+              climatiq_metric:kind,unit_of_measurement:units[kind],reference_c:18.5}};
+          }
+          const overview=document.createElement('climatiq-system-card');
+          overview.setConfig({entity:'sensor.room'});
+          overview.hass=hass;
+          card.before(overview);
+          window.overview=overview;
+        }""",
+        {"language": language, "metrics": metrics},
+    )
+    return page.locator("climatiq-system-card")
+
+
+@pytest.mark.parametrize("language", ["de-DE", "en-US"])
+def test_system_metrics_comparison(page, language):
+    overview = system_metrics(
+        page,
+        language,
+        {
+            "power": "1234.5",
+            "energy_today": "6.25",
+            "energy_yesterday": "10.75",
+            "degree_days_today": "3.5",
+            "degree_days_yesterday": "5.5",
+            "intensity_today": "1.79",
+            "intensity_yesterday": "1.955",
+        },
+    )
+    de = language.startswith("de")
+    assert overview.locator("#metrics").is_visible()
+    assert overview.locator("#today").inner_text() == ("Heute" if de else "Today")
+    assert overview.locator("#yesterday").inner_text() == (
+        "Gestern" if de else "Yesterday"
+    )
+    assert ("bisher" if de else "so far") in overview.locator("#partial").inner_text()
+    assert overview.locator("#complete").inner_text() == (
+        "ganzer Tag" if de else "full day"
+    )
+    assert overview.locator("#power").inner_text() == (
+        "1.234,5 W" if de else "1,234.5 W"
+    )
+    assert overview.locator("#energy_today").inner_text() == (
+        "6,25 kWh" if de else "6.25 kWh"
+    )
+    assert ("1,955 kWh/Kd" if de else "1.955 kWh/Kd") in overview.locator(
+        "#intensity_yesterday"
+    ).inner_text()
+    assert ("18,5 °C" if de else "18.5 °C") in overview.locator(
+        "#reference"
+    ).inner_text()
+    assert overview.locator("#degreeRow").is_visible()
+    assert ("1 von 1" if de else "1 of 1") in overview.locator("#summary").inner_text()
+    page.set_viewport_size({"width": 320, "height": 800})
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert page.evaluate("calls") == []
+
+
+def test_metrics_do_not_add_rooms_or_cards(page):
+    overview = system_metrics(page, metrics={"power": "100", "energy_today": "2"})
+    result = page.evaluate("""async () => {
+        const strategy=customElements.get('ll-strategy-dashboard-climatiq');
+        return await strategy.generate({},hass);
+    }""")
+    assert len(result["views"]) == 1
+    assert len(result["views"][0]["cards"]) == 2
+    assert "1 von 1" in overview.locator("#summary").inner_text()
+    assert not overview.locator("#degreeRow").is_visible()
+    page.evaluate("""() => {
+        hass.states['sensor.renamed_power'].attributes.climatiq_plant='other';
+        overview.hass={...hass,states:{...hass.states}};
+    }""")
+    assert not overview.locator("#powerRow").is_visible()
+    assert overview.locator("#energy_today").inner_text() == "2 kWh"
+
+
+def test_no_meters_preserves_system_overview(page):
+    overview = system_metrics(page)
+    assert not overview.locator("#metrics").is_visible()
+    assert overview.locator("#readings").is_visible()
+    assert "1 von 1" in overview.locator("#summary").inner_text()
+    assert "0,29" in overview.locator("#estimate").inner_text()
+
+
+@pytest.mark.parametrize(
+    "state", ["unknown", "unavailable", "", " ", "NaN", "Infinity", "0x10", "<b>1</b>"]
+)
+def test_missing_metric_is_not_zero(page, state):
+    overview = system_metrics(page, metrics={"energy_today": state})
+    assert overview.locator("#energy_today").inner_text() == "—"
+    assert overview.locator("#energy_today").get_attribute("title") == "Nicht verfügbar"
+    assert overview.locator("#energy_yesterday").inner_text() == "—"
+    assert not overview.locator("#intensityRow").is_visible()
+    assert not overview.locator("#reference").is_visible()
+
+
+def test_metric_updates_zero_reference_and_invalid_units(page):
+    overview = system_metrics(page, metrics={"power": "0", "intensity_today": "0"})
+    assert overview.locator("#power").inner_text() == "0 W"
+    assert "0 kWh/Kd" in overview.locator("#intensity_today").inner_text()
+    page.evaluate("""() => {
+        const state=hass.states['sensor.renamed_intensity_today'];
+        hass.states[state.entity_id]={...state,state:'2.25',attributes:{...state.attributes,reference_c:20}};
+        overview.hass={...hass,states:{...hass.states}};
+    }""")
+    assert "2,25 kWh/Kd" in overview.locator("#intensity_today").inner_text()
+    assert "20 °C" in overview.locator("#reference").inner_text()
+    page.evaluate("""() => {
+        hass.states['sensor.renamed_power'].attributes.unit_of_measurement='kW';
+        overview.hass={...hass,states:{...hass.states}};
+    }""")
+    assert overview.locator("#power").inner_text() == "—"
+    page.evaluate("""() => {
+        delete hass.states['sensor.renamed_power'];
+        delete hass.states['sensor.renamed_intensity_today'];
+        overview.hass={...hass,states:{...hass.states}};
+    }""")
+    assert not overview.locator("#metrics").is_visible()

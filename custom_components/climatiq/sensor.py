@@ -14,6 +14,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import DOMAIN
 from .actions import automation
+from .performance import plant_metrics
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -21,12 +22,15 @@ async def async_setup_entry(hass, entry, async_add_entities):
         ComfortSensor(entry.runtime_data, index, unit)
         for index, unit in enumerate(entry.data["units"])
     ]
+    sensors.extend(await plant_metrics(hass, entry))
     current = {sensor.unique_id for sensor in sensors}
     registry = er.async_get(hass)
     for existing in er.async_entries_for_config_entry(registry, entry.entry_id):
         if (
             existing.platform == DOMAIN
-            and existing.unique_id.startswith(f"{entry.entry_id}_comfort_")
+            and existing.unique_id.startswith(
+                (f"{entry.entry_id}_comfort_", f"{entry.entry_id}_metric_")
+            )
             and existing.unique_id not in current
         ):
             registry.async_remove(existing.entity_id)

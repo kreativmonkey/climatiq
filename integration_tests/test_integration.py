@@ -1094,3 +1094,218 @@ async def test_retired_entry_stays_intact_and_allows_new_system(
         key, {**SETUP, "shadow_control": True}
     )
     assert result["step_id"] == "room"
+
+
+@pytest.mark.parametrize("reconfigure", [False, True])
+@pytest.mark.parametrize("reference", [20.0, 22.0, 22.25])
+async def test_optional_plant_metrics(
+    hass, enable_custom_integrations, aioclient_mock, reconfigure, reference
+):
+    native_states(hass)
+    hass.states.async_set(
+        "sensor.energy",
+        "123",
+        {
+            "device_class": "energy",
+            "state_class": "total_increasing",
+            "unit_of_measurement": "kWh",
+        },
+    )
+    hass.states.async_set(
+        "sensor.power", "1.5", {"device_class": "power", "unit_of_measurement": "kW"}
+    )
+    aioclient_mock.get(URL + "/v1/health", json={"service": "climatiq", "api": 1})
+    if reconfigure:
+        entry, result = await plant(
+            hass,
+            aioclient_mock,
+            [unit("climate.one", slot=3)],
+            shadow_control=True,
+            reference_c=22.0,
+        )
+        flow = result["flow_id"]
+        assert suggested(result)["shadow_control"] is True
+        assert suggested(result)["reference_c"] == 22.0
+    else:
+        entry = None
+        flow = await start(hass)
+    request = {
+        **SETUP,
+        "climate": [] if reconfigure else ["climate.one"],
+        "shadow_control": True,
+        "energy_sensor": "sensor.energy",
+        "power_sensor": "sensor.power",
+        "reference_c": reference,
+    }
+    result = await hass.config_entries.flow.async_configure(flow, request)
+    assert result["step_id"] == "room"
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(flow, LIMITS)
+        await hass.async_block_till_done()
+    entry = entry or result["result"]
+    assert entry.data["energy_sensor"] == "sensor.energy"
+    assert entry.data["power_sensor"] == "sensor.power"
+    assert entry.data["reference_c"] == reference
+    assert type(entry.data["reference_c"]) is float
+    assert entry.data["shadow_control"] is True
+
+
+async def test_clear_metrics_and_legacy_defaults(
+    hass, enable_custom_integrations, aioclient_mock
+):
+    native_states(hass)
+    entry, result = await plant(
+        hass,
+        aioclient_mock,
+        [unit("climate.one", slot=8)],
+        energy_sensor="sensor.removed_energy",
+        power_sensor="sensor.removed_power",
+        reference_c=22.0,
+    )
+    flow = result["flow_id"]
+    assert suggested(result)["energy_sensor"] == "sensor.removed_energy"
+    assert suggested(result)["power_sensor"] == "sensor.removed_power"
+    await hass.config_entries.flow.async_configure(flow, {"url": URL, "name": "Clear"})
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(flow, LIMITS)
+        await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data["energy_sensor"] is None
+    assert entry.data["power_sensor"] is None
+    assert entry.data["reference_c"] == 22.0
+    assert entry.data["units"][0]["slot"] == 8
+    flow = await start(hass)
+    result = await hass.config_entries.flow.async_configure(flow)
+    marker = next(key for key in result["data_schema"].schema if key == "reference_c")
+    assert marker.default() == 20.0
+    assert result["data_schema"].schema[marker].config["step"] == "any"
+
+
+@pytest.mark.parametrize(
+    ("kind", "unit_name"),
+    [
+        ("energy", "Wh"),
+        ("energy", "kWh"),
+        ("energy", "MWh"),
+        ("power", "W"),
+        ("power", "kW"),
+        ("power", "MW"),
+    ],
+)
+async def test_metric_units_and_unavailable_sources(hass, kind, unit_name):
+    from custom_components.climatiq.config_flow import ClimatIQConfigFlow
+
+    flow = ClimatIQConfigFlow()
+    flow.hass = hass
+    attrs = {
+        "device_class": kind,
+        "unit_of_measurement": unit_name,
+        "state_class": "total",
+    }
+    hass.states.async_set("sensor.meter", "100", attrs)
+    assert flow._metric_sensor_error("sensor.meter", kind) is None
+    hass.states.async_set("sensor.meter", "unavailable", {"device_class": kind})
+    assert flow._metric_sensor_error("sensor.meter", kind) is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "attrs"),
+    [
+        (
+            "energy",
+            {
+                "device_class": "power",
+                "unit_of_measurement": "kWh",
+                "state_class": "total",
+            },
+        ),
+        (
+            "energy",
+            {
+                "device_class": "energy",
+                "unit_of_measurement": "W",
+                "state_class": "total",
+            },
+        ),
+        (
+            "energy",
+            {
+                "device_class": "energy",
+                "unit_of_measurement": "kWh",
+                "state_class": "measurement",
+            },
+        ),
+        ("power", {"device_class": "power", "unit_of_measurement": "VA"}),
+        ("power", {"device_class": "energy", "unit_of_measurement": "W"}),
+    ],
+)
+async def test_invalid_metric_inputs_are_form_errors(
+    hass, enable_custom_integrations, aioclient_mock, kind, attrs
+):
+    native_states(hass)
+    hass.states.async_set("sensor.meter", "100", attrs)
+    flow = await start(hass)
+    result = await hass.config_entries.flow.async_configure(
+        flow, {**SETUP, f"{kind}_sensor": "sensor.meter"}
+    )
+    assert result["errors"] == {f"{kind}_sensor": f"invalid_{kind}_sensor"}
+
+
+@pytest.mark.parametrize("kind", ["energy", "power"])
+async def test_derived_metric_inputs_rejected_after_rename(
+    hass, enable_custom_integrations, aioclient_mock, kind
+):
+    registry = entity_registry.async_get(hass)
+    entity = registry.async_get_or_create(
+        "sensor",
+        "climatiq",
+        f"derived_{kind}",
+        suggested_object_id=f"derived_{kind}",
+        original_device_class=kind,
+    )
+    registry.async_update_entity(entity.entity_id, new_entity_id="sensor.renamed_meter")
+    # Registry ownership rejects our output even without a current state.
+    from custom_components.climatiq.config_flow import ClimatIQConfigFlow
+
+    flow = ClimatIQConfigFlow()
+    flow.hass = hass
+    assert (
+        flow._metric_sensor_error("sensor.renamed_meter", kind)
+        == "derived_metric_input"
+    )
+    hass.states.async_set(
+        "sensor.unregistered_derived",
+        "1",
+        {
+            "device_class": kind,
+            "unit_of_measurement": "kWh",
+            "state_class": "total",
+            "climatiq_system": "plant",
+        },
+    )
+    assert (
+        flow._metric_sensor_error("sensor.unregistered_derived", kind)
+        == "derived_metric_input"
+    )
+
+
+@pytest.mark.parametrize(
+    "reference", [float("nan"), float("inf"), -float("inf"), 4.9, 35.1]
+)
+async def test_reference_c_rejected_without_writes(
+    hass, enable_custom_integrations, aioclient_mock, reference
+):
+    from custom_components.climatiq.config_flow import ClimatIQConfigFlow
+
+    native_states(hass)
+    entry, result = await plant(hass, aioclient_mock, [unit("climate.one")])
+    flow = ClimatIQConfigFlow()
+    flow.hass = hass
+    flow.handler = "climatiq"
+    flow._existing = entry
+    # Direct call exercises finite validation even when the frontend rejects a range.
+    result = await flow.async_step_user(
+        {"url": URL, "name": "Invalid", "reference_c": reference}
+    )
+    assert result["errors"] == {"reference_c": "invalid_reference_c"}
+    assert "reference_c" not in entry.data
