@@ -74,6 +74,7 @@ async def check_backend(hass, url):
     data = await _request(hass, url, "health")
     if data.get("service") != "climatiq" or data.get("api") != 1:
         raise BackendError
+    return data.get("setpoint_margin") is True
 
 
 async def control(hass, url, payload):

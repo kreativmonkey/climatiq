@@ -50,6 +50,9 @@ async def shadow_plant(hass, enable_custom_integrations, request):
     unit = {"climate": CLIMATE, "temperature": ROOM, "min_c": 20, "max_c": 24}
     if "step_override_c" in options:
         unit["step_override_c"] = options["step_override_c"]
+    if "margin" in options:
+        unit.update(min_c=21.5, max_c=22.5, setpoint_margin_c=options["margin"])
+        hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23})
     entry = MockConfigEntry(
         domain="climatiq",
         title="Shadow test",
@@ -70,6 +73,12 @@ async def shadow_plant(hass, enable_custom_integrations, request):
     entry.add_to_hass(hass)
 
     async def backend(hass, url, path, payload=None):
+        if path == "health":
+            return {
+                "service": "climatiq",
+                "api": 1,
+                "setpoint_margin": options.get("supported", True),
+            }
         if path == "assess":
             return {"comfort": ["below", "within"], "defrost_per_hour": None}
         assert path == "control"
@@ -279,3 +288,66 @@ async def test_inflight_data_race_discards_stale_proposal(hass, shadow_plant, ch
     assert attrs["shadow_setpoint_c"] is None
     assert hass.states.get(changed) is changed_state
     assert writes == []
+
+
+@pytest.mark.parametrize(
+    "shadow_plant, expected",
+    [
+        ({"margin": 1}, 23.5),
+        ({"margin": 1.5, "step_override_c": 1}, 24),
+        ({"margin": 0.5}, None),
+        ({"margin": 2, "supported": False}, None),
+    ],
+    indirect=["shadow_plant"],
+)
+async def test_ac22_observed_setpoint_needs_stability_and_backend_support(
+    hass, shadow_plant, freezer, expected
+):
+    entry, writes, requests, _ = shadow_plant
+    for minutes in range(0, 17, 2):
+        if minutes:
+            freezer.tick(timedelta(minutes=2))
+        hass.states.async_set(ROOM, "21.2", {"unit_of_measurement": "°C"})
+        await refresh(hass, entry)
+        attrs = output(hass, entry)
+        assert (attrs["min_c"], attrs["max_c"]) == (21.5, 22.5)
+        assert "setpoint_margin_c" not in requests[-1]["units"][1]
+        if minutes < 15:
+            assert attrs["shadow_setpoint_c"] is None
+            assert "setpoint_margin_c" not in requests[-1]["units"][0]
+    assert attrs["shadow_setpoint_c"] == expected
+    if expected:
+        assert attrs["setpoint_margin_status"] == "ready"
+        assert (
+            requests[-1]["units"][0]["setpoint_margin_c"]
+            == attrs["configured_setpoint_margin_c"]
+        )
+    else:
+        assert attrs["setpoint_margin_status"] in (
+            "unsupported_backend",
+            "limit_reached",
+        )
+    # Change and reversal between polls invalidate the entire stable period.
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 24})
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23})
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    assert "setpoint_margin_c" not in requests[-1]["units"][0]
+    assert output(hass, entry)["shadow_setpoint_c"] is None
+    assert not writes
+
+
+@pytest.mark.parametrize("shadow_plant", [{"margin": 2}], indirect=True)
+async def test_ac22_reset_after_lost_temperature(hass, shadow_plant, freezer):
+    entry, _, requests, _ = shadow_plant
+    for _ in range(5):
+        freezer.tick(timedelta(minutes=4))
+        hass.states.async_set(ROOM, "21.2", {"unit_of_measurement": "°C"})
+        await refresh(hass, entry)
+    assert output(hass, entry)["shadow_setpoint_c"] == 23.5
+    hass.states.async_set(ROOM, "unavailable")
+    hass.states.async_set(ROOM, "21.2", {"unit_of_measurement": "°C"})
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    assert output(hass, entry)["setpoint_margin_status"] == "stabilizing"
+    assert "setpoint_margin_c" not in requests[-1]["units"][0]

@@ -109,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
         ):
             self.send_error(400)
         else:
-            self.reply(200, {"service": "climatiq", "api": 1})
+            self.reply(200, {"service": "climatiq", "api": 1, "setpoint_margin": True})
 
     def do_POST(self):
         if self.path not in ("/v1/assess", "/v1/preview", "/v1/control"):

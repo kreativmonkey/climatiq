@@ -174,6 +174,7 @@ async def exercise_control(hass, entry, backend, sensor_id):
             "min_c": 20,
             "max_c": 23,
             "step_override_c": "auto",
+            "setpoint_margin_c": 1,
         },
     )
     assert end["reason"] == "reconfigure_successful"
@@ -188,6 +189,27 @@ async def exercise_control(hass, entry, backend, sensor_id):
     assert attrs["shadow_state"] == "proposed" and attrs["shadow_setpoint_c"] == 22.5
     assert not writes
     print("OK: shadow planner proposed 22.5 without writing")
+    report(23)
+    await hass.async_block_till_done()
+    await coordinator.async_refresh()
+    assert coordinator.guard.supported is True
+    assert hass.states.get(sensor_id).attributes["shadow_setpoint_c"] is None
+    # Simulate the passage of a stable interval on a fake device.
+    guard = coordinator.guard
+    settings, start, last = guard.windows["climate.test"]
+    guard.windows["climate.test"] = settings, start - timedelta(minutes=16), last
+    samples.appendleft((samples[-1][0] - timedelta(minutes=6), 19.0))
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    attrs = hass.states.get(sensor_id).attributes
+    assert attrs["setpoint_margin_status"] == "ready", attrs
+    assert attrs["shadow_setpoint_c"] == 23.5 and attrs["max_c"] == 23
+    assert not writes
+    print(
+        "OK: AC-22 extended shadow step over HTTP without changing room limits or writing"
+    )
+    report(22)
+    await hass.async_block_till_done()
     result = await flow.async_init(
         "climatiq",
         context={
@@ -201,7 +223,13 @@ async def exercise_control(hass, entry, backend, sensor_id):
     )
     assert result["step_id"] == "room", result
     result = await flow.async_configure(
-        key, {"temperature": "sensor.room", "min_c": 20, "max_c": 23}
+        key,
+        {
+            "temperature": "sensor.room",
+            "min_c": 20,
+            "max_c": 23,
+            "setpoint_margin_c": 0,
+        },
     )
     assert result["step_id"] == "native_confirm", result
     result = await flow.async_configure(

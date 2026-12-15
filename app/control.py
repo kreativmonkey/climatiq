@@ -49,7 +49,10 @@ def _persistent_deviation(unit, direction):
         (i for i in reversed(range(len(ages) - 1)) if ages[i] - ages[-1] >= 300),
         None,
     )
-    if start is None or ages[start] > 600:
+    # Measure evidence between reports. A 293 s reporting cadence needs
+    # three readings spanning 586 s regardless of the polling phase.
+    # _direction separately checks freshness and the recent trend.
+    if start is None or ages[start] - ages[-1] > 600:
         return False
     if any(
         before - after > 300 for before, after in zip(ages[start:], ages[start + 1 :])

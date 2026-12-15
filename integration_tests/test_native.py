@@ -27,7 +27,7 @@ ATTRS = {
 
 
 @pytest.fixture
-async def plant(hass, enable_custom_integrations):
+async def plant(hass, enable_custom_integrations, request):
     writes = []
     requests = []
 
@@ -37,6 +37,9 @@ async def plant(hass, enable_custom_integrations):
     hass.services.async_register("climate", "set_temperature", set_temperature)
     hass.states.async_set(CLIMATE, "heat", ATTRS)
     hass.states.async_set(ROOM, "19", {"unit_of_measurement": "°C"})
+    extra = getattr(request, "param", {})
+    if extra:
+        hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23})
     entry = MockConfigEntry(
         domain="climatiq",
         title="Native test",
@@ -47,13 +50,21 @@ async def plant(hass, enable_custom_integrations):
             "outdoor_humidity": None,
             "native_control": True,
             "units": [
-                {"climate": CLIMATE, "temperature": ROOM, "min_c": 20, "max_c": 24}
+                {
+                    "climate": CLIMATE,
+                    "temperature": ROOM,
+                    "min_c": 20,
+                    "max_c": 24,
+                    **extra,
+                }
             ],
         },
     )
     entry.add_to_hass(hass)
 
     async def backend(hass, url, path, payload=None):
+        if path == "health":
+            return {"service": "climatiq", "api": 1, "setpoint_margin": True}
         if path == "assess":
             return {"comfort": ["below"], "defrost_per_hour": None}
         assert path == "control"
@@ -381,3 +392,71 @@ async def test_unexpected_rounding_is_visible_without_changing_resolution(hass, 
     assert attrs["last_readback"] == result
     assert attrs["control_step_c"] == 0.5
     assert len(writes) == 1
+
+
+@pytest.mark.parametrize(
+    "plant", [{"min_c": 21.5, "max_c": 22.5, "setpoint_margin_c": 2}], indirect=True
+)
+async def test_ac22_only_one_native_step_before_confirmed_response(
+    hass, plant, freezer
+):
+    entry, writes, requests = plant
+    for _ in range(10):
+        freezer.tick(timedelta(minutes=2))
+        hass.states.async_set(ROOM, "21.2", {"unit_of_measurement": "°C"})
+        await refresh(hass, entry)
+        if writes:
+            break
+    assert writes == [{"entity_id": CLIMATE, "temperature": 23.5}]
+    assert requests[-1]["units"][0]["setpoint_margin_c"] == 2
+    await refresh(hass, entry)
+    assert requests[-1]["units"][0]["blocked"]
+    assert "setpoint_margin_c" not in requests[-1]["units"][0]
+    # A rounded readback is a failed response. No retry with a bigger step.
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 24})
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    assert entry.runtime_data.native.status(CLIMATE)[0] == "paused"
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_ac22_relay_double_checks_extra_step(direction):
+    from custom_components.climatiq.native import _safe_step
+
+    current = 23 if direction == 1 else 21
+    measured = 21 if direction == 1 else 23
+    samples = [[800, measured], [507, measured], [214, measured]]
+    unit = {
+        "min_c": 21.5,
+        "max_c": 22.5,
+        "setpoint_c": current,
+        "mode": "heat",
+        "device_min_c": 16,
+        "device_max_c": 30,
+        "step_c": 0.5,
+        "setpoint_margin_c": 1,
+        "samples": samples,
+        "blocked": False,
+    }
+    command = {"from_c": current, "to_c": current + direction * 0.5}
+    assert _safe_step(unit, command)
+    for changes in (
+        {"setpoint_margin_c": 0},
+        {"setpoint_margin_c": True},
+        {"setpoint_margin_c": 3.5},
+        {"setpoint_margin_c": 0.5},
+        {"blocked": True},
+        {"mode": "off"},
+        {"samples": samples[1:]},
+        {"samples": [[820, measured], *samples[1:]]},
+        {"samples": [samples[0], [507, 22], samples[-1]]},
+        {
+            "samples": [
+                [500, measured - 0.3 * direction],
+                [350, measured],
+                [200, measured],
+            ]
+        },
+    ):
+        assert not _safe_step({**unit, **changes}, command)

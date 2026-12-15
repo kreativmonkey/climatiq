@@ -1,4 +1,4 @@
-# ClimatIQ für Home Assistant · Integration 0.7.0 · App 0.3.1
+# ClimatIQ für Home Assistant · Integration 0.8.0 · App 0.4.0
 
 Die Einrichtung aktiviert zunächst nur die Komfortbewertung. Optional gibt es eine schaltfreie Heizvorschau und eine separat freizugebende Heizregelung. Die App berechnet und validiert Heizschritte. Ausschließlich die HA-Integration sendet Stellbefehle. Ein HA-Token wird nicht benötigt. Mit der Raumkarte kannst du außerdem eine Empfindung melden, den Gerätesollwert ändern oder eine Handpause beenden.
 
@@ -69,6 +69,14 @@ Im Abschnitt **Lüftung und Verdichter** sind alle Eingänge optional. Für die 
 Bei bestätigten Temperaturmeldungen zählt pro Raum, lokalem Kalendertag und festem Dreistundenfenster die letzte Stimme. Für dasselbe Komfortband werden bis zu 60 Tage berücksichtigt. Nach mindestens drei Tagen kann eine Mehrheit von mindestens 75 % eine Verschiebung um bis zu 0,5 K gegenüber der Bandmitte vorschlagen. Der Vorschlag bleibt innerhalb der Grenzen. Lüfteränderungen, Lärm und Zugluft zählen nicht als Temperaturwunsch. Unter **Komfortlernen und Prognose** lässt sich die letzte Meldung entfernen. Die Aktion `climatiq.reset_comfort` löscht den Verlauf des gewählten Raums dauerhaft. Bei automatisierten Aufrufen von `climatiq.feedback` die Bestätigung ausgeschaltet lassen.
 
 Gemessene Starts, Laufzeit und Kurztakte benötigen ein echtes binäres Verdichtersignal. Die gemessene Abtaudauer benötigt ein eigenes binäres Signal. Eine Frequenzmessung in Hz kann unabhängig davon angezeigt werden. Unterbrechungen zählen nicht als Laufzeit. Ein Kurztakt benötigt einen beobachteten Start und Stopp unterhalb der konfigurierten Dauer. Bei 14 Minuten Betrieb und einer Grenze von 10 Minuten zählen 4 Minuten zur Laufzeit oberhalb der Kurztaktgrenze. Das allein belegt keine gleichmäßige Verdichterleistung.
+
+## Raumkomfort und Gerätesollwert
+
+Zuerst die App auf mindestens 0.4.0 aktualisieren. Unter **Neu konfigurieren** pro Innengerät einen externen Raumfühler wählen. Der **zusätzliche Gerätesollwertbereich** erlaubt 0 bis 3 K in Schritten von 0,5 K. Bei 0 bleiben die bisherigen Grenzen erhalten. Bei einem Komfortband von 21,5 bis 22,5 °C und 1 K zusätzlichem Bereich könnte das Gerät bei zu kaltem Raum von 23 auf 23,5 °C gehen. Bei zu warmem Raum könnte es bis auf 20,5 °C sinken. Das Raumziel ändert sich dabei nicht. Die Einstellung gilt für den Schattenbetrieb und bleibt bei einer späteren Freigabe der nativen Regelung erhalten.
+
+Für einen zusätzlichen Schritt muss das Gerät mindestens 15 Minuten mit unverändertem Modus, Sollwert und Lüfter beobachtet worden sein. Die Temperatur muss mindestens fünf Minuten auf derselben Seite außerhalb des Komfortbands liegen. Messlücken über fünf Minuten, eine Erholung des Raums, eine Pause oder eine ausstehende Bestätigung verhindern die Erweiterung. Pro Entscheidung ist höchstens eine Rasterstufe an einem Innengerät erlaubt. Die Gerätegrenzen und 16–30 °C bleiben verbindlich.
+
+Im Komfortsensor stehen der konfigurierte und der für die aktuelle Entscheidung freigegebene Bereich in `configured_setpoint_margin_c` und `effective_setpoint_margin_c`. `setpoint_margin_status` unterscheidet unter anderem `stabilizing` (Gerät noch beobachten), `waiting_for_evidence` (Raumverlauf reicht nicht für einen Schritt), `limit_reached` (nächste Stufe nicht zulässig), `unsupported_backend` (App aktualisieren und Integration neu laden) und `ready` (zusätzlicher Bereich verfügbar). Nur `shadow_state: proposed` bedeutet, dass der Planer dieses Gerät für den nächsten Schritt ausgewählt hat.
 
 ## Beobachten und vergleichen
 

@@ -20,9 +20,9 @@ from homeassistant.util.unit_conversion import (
 )
 from homeassistant.util import dt as dt_util
 
-from .api import BackendError, assess, preview
+from .api import BackendError, assess, check_backend, preview
 from .inference import PlantEstimator
-from .native import NativeControl, input_snapshot, shadow_assessment
+from .native import NativeControl, SetpointGuard, input_snapshot, shadow_assessment
 from .thermal import ThermalModel, unavailable_forecast
 
 _LOGGER = logging.getLogger(__name__)
@@ -111,6 +111,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         self.samples = {
             unit["climate"]: deque(maxlen=32) for unit in entry.data["units"]
         }
+        self.guard = SetpointGuard(hass, entry) if self.shadow or self.native else None
         self.thermal_models = {
             unit["climate"]: ThermalModel() for unit in entry.data["units"]
         }
@@ -369,6 +370,31 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             }
             for room, state in zip(rooms, states, strict=True)
         ]
+        if self.guard and self.guard.sources:
+            if self.guard.supported is None:
+                try:
+                    self.guard.supported = await check_backend(self.hass, config["url"])
+                except BackendError:
+                    self.guard.windows.clear()
+            compatible = (
+                all(p["mode"] != "other" for p in profiles)
+                and self.hass.config.units.temperature_unit == UnitOfTemperature.CELSIUS
+            )
+            for unit, profile, result in zip(
+                config["units"], profiles, results, strict=True
+            ):
+                if not unit.get("setpoint_margin_c"):
+                    continue
+                active = (
+                    self.shadow or self.native.status(unit["climate"])[0] == "active"
+                )
+                result["setpoint_margin_status"] = self.guard.apply(
+                    unit, profile, now, compatible and active
+                )
+                result["configured_setpoint_margin_c"] = unit["setpoint_margin_c"]
+                result["effective_setpoint_margin_c"] = profile.get(
+                    "setpoint_margin_c", 0
+                )
         if self.shadow:
             decisions = await shadow_assessment(
                 self.hass, config, profiles, payload["outdoor_c"], snapshot
@@ -380,7 +406,17 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 decisions = await preview(
                     self.hass,
                     config["url"],
-                    {"outdoor_c": payload["outdoor_c"], "units": profiles},
+                    {
+                        "outdoor_c": payload["outdoor_c"],
+                        "units": [
+                            {
+                                k: v
+                                for k, v in profile.items()
+                                if k != "setpoint_margin_c"
+                            }
+                            for profile in profiles
+                        ],
+                    },
                 )
             except BackendError:
                 decisions = [{"setpoint_c": None, "reason": "unavailable"}] * len(rooms)

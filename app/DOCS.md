@@ -1,6 +1,6 @@
-# ClimatIQ · 0.3.1
+# ClimatIQ · 0.4.0
 
-The room regulator now reduces a previous heating correction one step at a time while the measured room is still below target. This affects the stateful regulator and leaves the observation-only decision API compatible with 0.3.0.
+The heating planner now supports an optional device setpoint range for rooms with external sensors. Update the app before the integration. Existing clients can keep sending their original requests.
 
 The app provides comfort assessment, a separate heating preview, and an opt-in heating planner with command validation. It has no Home Assistant credentials, entity IDs or service access. Only the HA integration relays validated temperature commands. No HA token is required.
 
@@ -44,4 +44,6 @@ Comfort values are `below`, `within`, `above`, or `unknown`. The defrost estimat
 {"outdoor_c":4,"units":[{"mode":"heat","min_c":21,"max_c":23,"setpoint_c":22,"device_min_c":16,"device_max_c":30,"step_c":0.5,"samples":[[300,20.5],[0,20.4]]}]}
 ```
 
-`POST /v1/control` is the heating planning and validation endpoint used by the HA relay. It takes `request_id` (32 hexadecimal characters), `outdoor_c`, and `units` in the preview format with an additional required boolean `blocked` per unit. It returns the same request ID and either `command: null` or `command: {index, from_c, to_c}`. A command changes one already-heating unit by one reported step within both device limits and 16–30 °C. Planning requires reports at least 60 seconds apart within the last ten minutes. The newest must be at most five minutes old. The deviation must persist without a recovering trend. Among eligible units the largest deviation takes priority. Upward steps stop at the upper comfort limit and downward steps at the lower limit. The endpoint is stateless and never executes commands. The HA integration owns persistence, timing, manual pauses and confirmation.
+`POST /v1/control` takes `request_id` (32 hexadecimal characters), `outdoor_c`, and `units` in the preview format with an additional required boolean `blocked` per unit. It returns the same request ID and either `command: null` or `command: {index, from_c, to_c}`. A command changes one already-heating unit by one reported step within both device limits and 16–30 °C. Planning requires reports at least 60 seconds apart within the last ten minutes. The newest must be at most five minutes old. The deviation must persist without a recovering trend. Among eligible units the largest deviation takes priority.
+
+When `GET /v1/health` advertises `setpoint_margin: true`, the caller may include `setpoint_margin_c` per control unit. Omission or zero stops upward steps at the upper comfort limit and downward steps at the lower limit. A positive value (0.5 to 3 K in 0.5 K increments) extends those directional limits symmetrically. The caller must first observe stable device settings for 15 minutes. A step beyond the original limit also requires a continuous deviation spanning at least 300 seconds, measured back from the latest reading, with no gaps over 300 seconds. The ten-minute trend and freshness checks still apply. The endpoint is stateless and never executes commands. The HA integration owns timing, manual pauses and confirmation.

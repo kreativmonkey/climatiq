@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from datetime import timedelta
 import logging
 import math
+from statistics import linear_regression
 from uuid import uuid4
 
 from homeassistant.components.climate import ClimateEntityFeature
@@ -59,6 +60,41 @@ def _eligible(profile, device):
     )
 
 
+def _extended_evidence(profile, direction):
+    """Recheck a continuous, non-recovering deviation at the HA boundary."""
+    samples = profile["samples"]
+    if len(samples) < 2 or not 0 <= samples[-1][0] <= 300:
+        return False
+    latest, value = samples[-1]
+    if direction * (value - samples[-2][1]) > 0:
+        return False
+    bound = profile["min_c"] if direction > 0 else profile["max_c"]
+    previous = None
+    covered = False
+    times, values = [], []
+    for age, temp in reversed(samples):
+        if age - latest > 600:
+            break
+        if previous is not None and age <= previous:
+            return False
+        if not covered:
+            if previous is not None and age - previous > 300:
+                return False
+            if direction * (temp - bound) >= 0:
+                return False
+            covered = age - latest >= 300
+        if age <= 600:
+            times.append(-age)
+            values.append(temp)
+        previous = age
+    return (
+        covered
+        and len(times) >= 2
+        and times[0] - times[-1] >= 60
+        and direction * linear_regression(times, values).slope <= 0
+    )
+
+
 def _safe_step(profile, command):
     before, after = command["from_c"], command["to_c"]
     low, high, step = (
@@ -70,29 +106,35 @@ def _safe_step(profile, command):
     if (
         profile["blocked"]
         or before != profile["setpoint_c"]
-        or not low <= before <= high
-        or not low <= after <= high
+        or profile["mode"] != "heat"
+        or step not in (0.5, 1)
+        or not max(16, low) <= before <= min(30, high)
+        or not max(16, low) <= after <= min(30, high)
         or abs(after - before) != step
         or (after - low) % step
         or len(samples) < 2
     ):
         return False
+    direction = 1 if after > before else -1
+    cap = profile["max_c"] if direction > 0 else profile["min_c"]
+    excess = direction * (after - cap)
+    if excess > 0:
+        margin = profile.get("setpoint_margin_c", 0)
+        return (
+            type(margin) in (float, int)
+            and 0 < margin <= 3
+            and margin % 0.5 == 0
+            and excess <= margin
+            and _extended_evidence(profile, direction)
+        )
     latest_age, latest = samples[-1]
     for age, value in reversed(samples):
         if age > 600:
             return False
         if after > before:
-            if (
-                after > profile["max_c"]
-                or value >= profile["min_c"]
-                or latest > samples[-2][1]
-            ):
+            if value >= profile["min_c"] or latest > samples[-2][1]:
                 return False
-        elif (
-            after < profile["min_c"]
-            or value <= profile["max_c"]
-            or latest < samples[-2][1]
-        ):
+        elif value <= profile["max_c"] or latest < samples[-2][1]:
             return False
         if age - latest_age >= 60:
             return True
@@ -116,6 +158,89 @@ def fresh_temperature(hass, unit):
         and sensor.attributes.get("unit_of_measurement") == "°C"
         and 0 <= (dt_util.utcnow() - sensor.last_reported).total_seconds() <= 300
     )
+
+
+class SetpointGuard:
+    """Track stable observed settings locally. No history survives a reload."""
+
+    def __init__(self, hass, entry):
+        self.hass = hass
+        self.windows = {}
+        self.supported = None
+        self.sources = {}
+        for unit in entry.data["units"]:
+            if not unit.get("setpoint_margin_c"):
+                continue
+            for key in ("climate", "temperature"):
+                if unit.get(key):
+                    self.sources.setdefault(unit[key], set()).add(unit["climate"])
+        if self.sources:
+            entry.async_on_unload(
+                async_track_state_change_event(hass, list(self.sources), self._changed)
+            )
+
+    @callback
+    def _changed(self, event):
+        entity = event.data["entity_id"]
+        old, new = event.data["old_state"], event.data["new_state"]
+        # Also catch a change and reversal between coordinator polls.
+        if entity.startswith("climate."):
+            if _settings(old) == _settings(new):
+                return
+        elif new and new.attributes.get("unit_of_measurement") == "°C":
+            try:
+                if math.isfinite(float(new.state)):
+                    return
+            except (TypeError, ValueError):
+                pass
+        for climate in self.sources[entity]:
+            self.windows.pop(climate, None)
+
+    def apply(self, unit, profile, now, allowed):
+        """Only extend the wire profile when this particular step is justified."""
+        entity = unit["climate"]
+        margin = unit.get("setpoint_margin_c", 0)
+        if type(margin) not in (int, float) or not 0 < margin <= 3 or margin % 0.5:
+            self.windows.pop(entity, None)
+            return "disabled"
+        if self.supported is not True:
+            return "unsupported_backend"
+        device = self.hass.states.get(entity)
+        if not (
+            allowed
+            and fresh_temperature(self.hass, unit)
+            and _eligible(profile, device)
+        ):
+            self.windows.pop(entity, None)
+            return "blocked"
+        settings = _settings(device)
+        window = self.windows.get(entity)
+        if (
+            window is None
+            or settings != window[0]
+            or not timedelta(0) <= now - window[2] <= timedelta(seconds=300)
+        ):
+            self.windows[entity] = (settings, now, now)
+            return "stabilizing"
+        self.windows[entity] = (settings, window[1], now)
+        if now - window[1] < INTERVAL:
+            return "stabilizing"
+        room = profile["samples"][-1][1]
+        if profile["min_c"] <= room <= profile["max_c"]:
+            return "within_band"
+        direction = 1 if room < profile["min_c"] else -1
+        cap = profile["max_c"] if direction > 0 else profile["min_c"]
+        candidate = profile["setpoint_c"] + direction * profile["step_c"]
+        if direction * (candidate - cap) <= 0:
+            return "normal_step"
+        if direction * (candidate - cap) > margin or not max(
+            16, profile["device_min_c"]
+        ) <= candidate <= min(30, profile["device_max_c"]):
+            return "limit_reached"
+        if not _extended_evidence(profile, direction):
+            return "waiting_for_evidence"
+        profile["setpoint_margin_c"] = margin
+        return "ready"
 
 
 async def shadow_assessment(hass, config, profiles, outdoor, snapshot):

@@ -10,7 +10,7 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 - **You're in control.** Manual changes pause native heating control for 30 minutes. Resume earlier from the room card.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.7.0 · App 0.3.1** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.8.0 · App 0.4.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 ## Get started
 
@@ -97,6 +97,14 @@ Yes. The **system card** covers one outdoor unit, including all its indoor units
 With at least 45 minutes of usable activity in the last hour, the system projects the next hour under unchanged conditions. For example, 0.4 events per running hour at 50% duty gives **0.2 expected events**. This number gives neither an exact start time nor a calibrated probability. The estimate uses current weather and recent runtime. It does not call a weather forecast service or change heating commands.
 
 The activity sensor exposes the data sources, observation time, duty fraction and estimated starts and short cycles. Reloading the integration resets calibration and counts. Check the meter covers only this AC system. Compare estimates with actual device telemetry where available before using them to draw conclusions about efficiency.
+
+## When the unit and the room disagree
+
+An indoor unit near the ceiling can read warmer than a room sensor. A room below 21.5 °C may still need heat when the unit is set to 23 °C. With a comfort band of 21.5–22.5 °C, **Additional device setpoint range** of 1 K allows a single 0.5 K step to 23.5 °C. The upper room comfort limit stays at 22.5 °C. The same range applies below the lower limit when the room is too warm.
+
+Update the app first. Under **Reconfigure**, choose a separate room sensor and set the optional range per indoor unit in 0.5 K increments from 0 to 3 K. Zero keeps the original limits. Start with **Shadow control** and review the room history before enabling any device commands. This setting also applies if you later switch to native control.
+
+ClimatIQ requires 15 minutes of stable device settings and at least five minutes of readings outside the same comfort limit with no recovery trend. It checks the device grid, hardware limits and the 16–30 °C envelope on every step. An older app keeps the original behavior. The room sensor exposes the configured range, the range used for that decision and the reason as `configured_setpoint_margin_c`, `effective_setpoint_margin_c` and `setpoint_margin_status`.
 
 ## Compare the planner with your current controller
 
