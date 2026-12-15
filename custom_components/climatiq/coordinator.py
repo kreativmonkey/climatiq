@@ -87,6 +87,8 @@ VENTILATION_INPUTS = {
     "extract_temperature": ("extract_c", "temperature"),
 }
 OPTIONAL_MAX_AGE = 600
+ROOM_HOLD_S = 30 * 60
+ROOM_HOLD_WITH_ACTIVITY_S = 45 * 60
 
 
 def _thermal_reading(hass, entity_id, now, kind, max_age_s=OPTIONAL_MAX_AGE):
@@ -374,8 +376,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             return
         self.last_good_room[key] = (report, baseline, veto)
         age = (now - source.last_reported).total_seconds()
-        extended = active and not veto and age > 900
-        limit = 2700 if extended else 900
+        extended = active and not veto and age > ROOM_HOLD_S
+        limit = ROOM_HOLD_WITH_ACTIVITY_S if extended else ROOM_HOLD_S
         if age > limit:
             self.last_good_room.pop(key, None)
             return

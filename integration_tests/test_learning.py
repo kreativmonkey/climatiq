@@ -161,12 +161,13 @@ async def test_silent_channel_holds_without_inventing_reports(hass, plant, freez
     await refresh(hass, entry)
     coordinator = entry.runtime_data
     samples = list(coordinator.samples[CLIMATE])
-    for seconds in (301, 479, 120):
+    for seconds in (301, 479, 120, 1, 299, 599, 1):
         freezer.tick(timedelta(seconds=seconds))
         await refresh(hass, entry)
         quality = coordinator.room_quality[CLIMATE]
         assert quality["status"] == "holding" and quality["weight"] == 0
         assert coordinator.native.status(CLIMATE) == ("holding", None)
+        assert quality["hold_until_age_s"] == 1800
         assert list(coordinator.samples[CLIMATE]) == samples
         assert requests[-1]["units"][0]["blocked"]
         assert not writes
@@ -183,7 +184,7 @@ async def test_silent_channel_holds_without_inventing_reports(hass, plant, freez
 @pytest.mark.parametrize(
     "plant", [{"min_c": 21.5, "max_c": 22.5, "setpoint_margin_c": 2}], indirect=True
 )
-async def test_grace_defers_failure_rollback_only_until_15_minutes(
+async def test_grace_defers_failure_rollback_only_until_30_minutes(
     hass, plant, freezer
 ):
     entry, writes, requests = plant
@@ -196,7 +197,7 @@ async def test_grace_defers_failure_rollback_only_until_15_minutes(
     assert writes[-1]["temperature"] == 23.5
     hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23.5})
     await hass.async_block_till_done()
-    for _ in range(5):
+    for _ in range(10):
         freezer.tick(timedelta(minutes=3))
         await refresh(hass, entry)
     assert len(writes) == 1 and entry.runtime_data.native.status(CLIMATE) == (
@@ -294,7 +295,7 @@ async def test_silent_channel_same_device_activity_holds_only_through_45_minutes
     original, samples = await start_silent_sibling(hass, plant)
     for index in range(1, 10):
         await humidity_report(hass, plant, freezer, 40 + index)
-        if index >= 4:  # 20 through 45 min, beyond the ordinary 15-min grace.
+        if index >= 7:  # 35 through 45 min, beyond the ordinary 30-min grace.
             quality = entry.runtime_data.room_quality[CLIMATE]
             assert quality["status"] == "holding"
             assert quality["reason"] == "sibling_activity"
@@ -315,7 +316,7 @@ async def test_silent_channel_different_device_humidity_cannot_extend_grace(
     hass, plant, freezer
 ):
     original, samples = await start_silent_sibling(hass, plant, same_device=False)
-    for index in range(1, 5):
+    for index in range(1, 8):
         await humidity_report(hass, plant, freezer, 40 + index)
     entry = plant[0]
     assert entry.runtime_data.room_quality[CLIMATE]["status"] == "stale"
@@ -328,7 +329,7 @@ async def test_silent_channel_one_humidity_report_or_repoll_is_not_two_reports(
     hass, plant, freezer
 ):
     original, samples = await start_silent_sibling(hass, plant, humidity=False)
-    await humidity_report(hass, plant, freezer, 41, seconds=1200)
+    await humidity_report(hass, plant, freezer, 41, seconds=1801)
     await refresh(hass, plant[0])
     assert plant[0].runtime_data.room_quality[CLIMATE]["status"] == "stale"
     assert_no_sibling_temperature_or_command(hass, plant, original, samples)
@@ -342,7 +343,7 @@ async def test_silent_channel_explicit_humidity_failure_revokes_extended_hold(
     hass, plant, freezer, failure
 ):
     original, samples = await start_silent_sibling(hass, plant)
-    for index in range(1, 5):
+    for index in range(1, 8):
         await humidity_report(hass, plant, freezer, 40 + index)
     entry = plant[0]
     assert entry.runtime_data.room_quality[CLIMATE]["status"] == "holding"
@@ -368,7 +369,7 @@ async def test_silent_channel_device_change_invalidates_old_sibling_evidence(
     hass, plant, freezer, move_temperature
 ):
     original, samples = await start_silent_sibling(hass, plant)
-    for index in range(1, 5):
+    for index in range(1, 8):
         await humidity_report(hass, plant, freezer, 40 + index)
     entry = plant[0]
     assert entry.runtime_data.room_quality[CLIMATE]["reason"] == "sibling_activity"
@@ -397,7 +398,7 @@ async def test_heating_response_veto_lasts_until_new_temperature(
         "custom_components.climatiq.coordinator._shared_device", return_value="shared"
     ):
         await refresh(hass, entry)
-        for tick in range(1, 6):
+        for tick in range(1, 9):
             freezer.tick(timedelta(seconds=240))
             hass.states.async_set(
                 "sensor.room_humidity", str(50 + tick), {"unit_of_measurement": "%"}
