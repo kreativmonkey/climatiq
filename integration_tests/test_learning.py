@@ -155,27 +155,39 @@ async def test_learning_breaks_windows_on_conflicts(hass, plant):
     assert learner.diagnostics(CLIMATE, None)["thermal_storage"] == "unavailable"
 
 
-async def test_silent_channel_holds_without_inventing_reports(hass, plant, freezer):
+async def test_silent_channel_last_known_without_inventing_reports(
+    hass, plant, freezer
+):
     entry, writes, requests = plant
-    hass.states.async_set(ROOM, "19", {"unit_of_measurement": "°C"})
+    hass.states.async_set(ROOM, "22", {"unit_of_measurement": "°C"})
     await refresh(hass, entry)
+    original = hass.states.get(ROOM)
     coordinator = entry.runtime_data
     samples = list(coordinator.samples[CLIMATE])
     for seconds in (301, 479, 120, 1, 299, 599, 1):
         freezer.tick(timedelta(seconds=seconds))
         await refresh(hass, entry)
         quality = coordinator.room_quality[CLIMATE]
-        assert quality["status"] == "holding" and quality["weight"] == 0
-        assert coordinator.native.status(CLIMATE) == ("holding", None)
-        assert quality["hold_until_age_s"] == 1800
+        assert quality["status"] == "last_known" and quality["weight"] == 0
+        assert coordinator.native.status(CLIMATE) == ("active", None)
+        sensor = next(
+            sensor
+            for sensor in hass.data["climatiq"]
+            if sensor.coordinator.config_entry is entry
+        )
+        attrs = hass.states.get(sensor.entity_id).attributes
+        assert attrs["automation_state"] == "active"
+        assert attrs["room_sensor_quality"]["status"] == "last_known"
+        assert attrs["room_sensor_quality"]["weight"] == 0
+        assert hass.states.get(ROOM) is original
         assert list(coordinator.samples[CLIMATE]) == samples
-        assert requests[-1]["units"][0]["blocked"]
+        assert requests[-1]["units"][0]["last_known"] is True
         assert not writes
     freezer.tick(timedelta(seconds=1))
     await refresh(hass, entry)
     assert coordinator.room_quality[CLIMATE]["status"] == "stale"
     assert coordinator.native.status(CLIMATE) == ("blocked", None)
-    hass.states.async_set(ROOM, "19", {"unit_of_measurement": "°C"})
+    hass.states.async_set(ROOM, "22", {"unit_of_measurement": "°C"})
     await refresh(hass, entry)
     assert coordinator.native.status(CLIMATE) == ("active", None)
     assert not writes
@@ -201,7 +213,7 @@ async def test_grace_defers_failure_rollback_only_until_30_minutes(
         freezer.tick(timedelta(minutes=3))
         await refresh(hass, entry)
     assert len(writes) == 1 and entry.runtime_data.native.status(CLIMATE) == (
-        "holding",
+        "active",
         None,
     )
     freezer.tick(timedelta(seconds=1))
@@ -261,7 +273,7 @@ async def start_silent_sibling(hass, plant, *, same_device=True, humidity=True):
     register_sibling_channels(hass, entry, same_device=same_device)
     if humidity:
         hass.states.async_set(HUMIDITY, "40", HUMIDITY_ATTRS)
-    hass.states.async_set(ROOM, "19", {"unit_of_measurement": "°C"})
+    hass.states.async_set(ROOM, "22", {"unit_of_measurement": "°C"})
     await refresh(hass, entry)
     coordinator = entry.runtime_data
     return hass.states.get(ROOM), tuple(coordinator.samples[CLIMATE])
@@ -390,9 +402,9 @@ async def test_heating_response_veto_lasts_until_new_temperature(
 ):
     entry, writes, _ = plant
     temperature = {"unit_of_measurement": "°C"}
-    hass.states.async_set(ROOM, "19", temperature)
+    hass.states.async_set(ROOM, "22", temperature)
     hass.states.async_set(
-        CLIMATE, "heat", {**ATTRS, "temperature": 23, "current_temperature": 20}
+        CLIMATE, "heat", {**ATTRS, "temperature": 23, "current_temperature": 22}
     )
     with patch(
         "custom_components.climatiq.coordinator._shared_device", return_value="shared"
@@ -409,14 +421,108 @@ async def test_heating_response_veto_lasts_until_new_temperature(
                 {
                     **ATTRS,
                     "temperature": 23,
-                    "current_temperature": 20 + (rise if tick == 2 else 0),
+                    "current_temperature": 22 + (rise if tick == 2 else 0),
                 },
             )
             await refresh(hass, entry)
+            if 300 < tick * 240 <= 1800:
+                quality = entry.runtime_data.room_quality[CLIMATE]
+                assert quality["status"] == ("holding" if rise else "last_known")
+                assert quality["weight"] == 0
         q = entry.runtime_data.room_quality[CLIMATE]
         assert q["status"] == ("stale" if rise else "holding")
         assert not writes
-        hass.states.async_set(ROOM, "19.1", temperature)
+        hass.states.async_set(ROOM, "22.1", temperature)
         await refresh(hass, entry)
         assert entry.runtime_data.native.status(CLIMATE) == ("active", None)
         assert not writes
+
+
+@pytest.mark.parametrize("age", [301, 1740, 1800])
+@pytest.mark.parametrize("room,target", [(19, 22.5), (25, 21.5)])
+async def test_last_known_single_real_report_allows_only_one_step(
+    hass, plant, freezer, age, room, target
+):
+    entry, writes, requests = plant
+    hass.states.async_set(ROOM, str(room), {"unit_of_measurement": "°C"})
+    await refresh(hass, entry)
+    original = hass.states.get(ROOM)
+    samples = tuple(entry.runtime_data.samples[CLIMATE])
+    assert not writes
+    freezer.tick(timedelta(seconds=age))
+    await refresh(hass, entry)
+    assert writes == [{"entity_id": CLIMATE, "temperature": target}]
+    assert requests[-1]["units"][0]["last_known"] is True
+    assert entry.runtime_data.native.status(CLIMATE) == ("active", None)
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": target})
+    await hass.async_block_till_done()
+    # Expire the cooldown, but never refresh the room's physical report.
+    for seconds in (0, min(1, 1800 - age), max(0, 1800 - age - 1)):
+        freezer.tick(timedelta(seconds=seconds))
+        await refresh(hass, entry)
+        assert len(writes) == 1
+    assert hass.states.get(ROOM) is original
+    assert tuple(entry.runtime_data.samples[CLIMATE]) == samples
+    assert CLIMATE not in entry.runtime_data.native.data["paused"]
+
+
+async def test_fresh_step_consumes_last_known_report_budget(hass, plant, freezer):
+    entry, writes, _ = plant
+    for _ in range(3):
+        freezer.tick(timedelta(seconds=120))
+        hass.states.async_set(ROOM, "19", {"unit_of_measurement": "°C"})
+        await refresh(hass, entry)
+        if writes:
+            break
+    assert writes == [{"entity_id": CLIMATE, "temperature": 22.5}]
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 22.5})
+    await hass.async_block_till_done()
+    for seconds in (301, 600, 899):
+        freezer.tick(timedelta(seconds=seconds))
+        await refresh(hass, entry)
+        assert len(writes) == 1
+        assert entry.runtime_data.room_quality[CLIMATE]["status"] == "last_known"
+
+
+async def test_last_known_never_overwrites_manual_target(hass, plant, freezer):
+    entry, writes, _ = plant
+    await refresh(hass, entry)
+    freezer.tick(timedelta(seconds=301))
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23})
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    assert entry.runtime_data.native.status(CLIMATE)[0] == "paused"
+    freezer.tick(timedelta(seconds=900))
+    await refresh(hass, entry)
+    assert writes == []
+    assert hass.states.get(CLIMATE).attributes["temperature"] == 23
+
+
+async def test_last_known_cannot_start_an_off_device(hass, plant, freezer):
+    entry, writes, requests = plant
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "automatic_heat": [CLIMATE]}
+    )
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, "hvac_modes": ["heat", "off"]})
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    freezer.tick(timedelta(seconds=301))
+    await refresh(hass, entry)
+    assert not requests[-1]["units"][0].get("last_known", False)
+    assert writes == []
+
+
+async def test_last_known_rejects_economy_even_with_favorable_validated_plan(
+    hass, plant, freezer
+):
+    # Reuse the real favorable-plan/thermal-validation path and its hardware
+    # spies, rather than a second setup or a fabricated economic command.
+    from integration_tests.test_economic import test_live_economy_path
+
+    await test_live_economy_path(hass, plant, freezer, "stale_room")
+    entry, writes, requests = plant
+    assert entry.runtime_data.room_quality[CLIMATE]["status"] == "last_known"
+    assert entry.runtime_data.native.status(CLIMATE) == ("active", None)
+    assert requests[-1]["units"][0]["last_known"] is True
+    assert "economic_step" not in requests[-1]["units"][0]
+    assert writes == []
