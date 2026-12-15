@@ -526,6 +526,42 @@ def control_request(endpoint, units=None, headers=None):
     )
 
 
+@pytest.mark.parametrize(
+    "changes,expected",
+    [
+        ({}, "proposed"),
+        ({"blocked": True}, "blocked"),
+        ({"samples": [[1800, 22]]}, "hold"),
+    ],
+)
+def test_last_known_logs_real_age_without_fresh_confirmation(
+    endpoint, capsys, changes, expected
+):
+    item = {
+        **preview_unit(),
+        "blocked": False,
+        "last_known": True,
+        "samples": [[1500, 18], [900.25, 19]],
+        **changes,
+    }
+    capsys.readouterr()
+    status, result = control_request(endpoint, [item])
+    assert status == 200
+    assert (result["command"] is not None) == (expected == "proposed")
+    err = capsys.readouterr().err
+    assert f"status={expected}" in err
+    assert "last_known=true" in err
+    age = "1800" if expected == "hold" else "900.25"
+    assert f"sample_age_s={age}" in err
+    assert "confirmed" not in err and "insufficient_data" not in err
+
+
+def test_last_known_not_logged_for_ordinary_request(endpoint, capsys):
+    capsys.readouterr()
+    assert control_request(endpoint)[0] == 200
+    assert "last_known=" not in capsys.readouterr().err
+
+
 def test_assess_summary_only_and_health_no_spam(endpoint, capsys):
     capsys.readouterr()
     for _ in range(3):

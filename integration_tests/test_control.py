@@ -19,6 +19,121 @@ from app import preview, server
 REQUEST_ID = "0123456789abcdef0123456789abcdef"
 
 
+def carried_unit(**changes):
+    return unit(last_known=True, **{"samples": [[900, 19]], **changes})
+
+
+@pytest.mark.parametrize("age", [300.001, 301, 900, 1800])
+@pytest.mark.parametrize("room,target", [(19, 22.5), (25, 21.5)])
+def test_last_known_single_real_report(call, age, room, target):
+    item = carried_unit(samples=[[age, room]])
+    original = copy.deepcopy(item)
+    assert call(payload([item]))["command"] == {
+        "index": 0,
+        "from_c": 22,
+        "to_c": target,
+    }
+    assert item == original
+
+
+@pytest.mark.parametrize("room", [20, 22, 24])
+def test_last_known_within_band_holds(call, room):
+    assert call(payload([carried_unit(samples=[[900, room]])]))["command"] is None
+
+
+def test_last_known_does_not_infer_trend_or_require_synthetic_samples(call):
+    assert (
+        call(payload([carried_unit(samples=[[1500, 18], [900, 19]])]))["command"][
+            "to_c"
+        ]
+        == 22.5
+    )
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("step", [0.5, 1])
+def test_last_known_attested_margin(call, direction, step):
+    current = 24 if direction > 0 else 20
+    item = carried_unit(
+        samples=[[1800, 19 if direction > 0 else 25]],
+        setpoint_c=current,
+        step_c=step,
+        setpoint_margin_c=step,
+    )
+    assert call(payload([item]))["command"]["to_c"] == current + direction * step
+    item["setpoint_margin_c"] = 0
+    assert call(payload([item]))["command"] is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"blocked": True},
+        {"setpoint_c": 22.25},
+        {"step_c": 0.25},
+        {"device_max_c": 22},
+        {"setpoint_c": 30, "max_c": 28, "setpoint_margin_c": 3},
+        {"setpoint_c": None},
+        {"device_min_c": None},
+        {"min_c": 15},
+        {"samples": [[900, 25]], "setpoint_c": 16, "setpoint_margin_c": 3},
+    ],
+)
+def test_last_known_keeps_safety_checks(call, changes):
+    assert call(payload([carried_unit(**changes)]))["command"] is None
+
+
+def test_last_known_priority_and_no_flag_legacy(call):
+    old = carried_unit(samples=[[900, 10]])
+    fresh = unit()
+    assert call(payload([old, fresh]))["command"]["index"] == 1
+    assert call(payload([old, rollback_unit()]))["command"]["index"] == 1
+    assert call(payload([old, unit(blocked=True)]))["command"]["index"] == 0
+    del old["last_known"]
+    assert call(payload([old]))["command"] is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"last_known": False},
+        {"last_known": None},
+        {"last_known": 1},
+        {"last_known": "true"},
+        {"mode": "off"},
+        {"mode": "other"},
+        {"samples": []},
+        {"samples": [[300, 19]]},
+        {"samples": [[0, 19]]},
+        {"samples": [[1800.001, 19]]},
+        {"samples": [[900, 19], [900, 18]]},
+        {"samples": [[900, None]]},
+        {"samples": [[900, True]]},
+        {"samples": [[900, float("inf")]]},
+        {"economic_step": "advance"},
+        {"economic_step": "return"},
+        {"economic_step": None},
+        {"allow_heat_start": False},
+        {"allow_heat_start": True},
+        {"rollback_c": 0},
+        {"rollback_c": None},
+    ],
+)
+def test_invalid_last_known_rejects_entire_request(endpoint, changes):
+    item = carried_unit()
+    item.update(changes)
+    # Even an otherwise actionable fresh peer must not bypass validation.
+    data = payload([unit(), item])
+    with pytest.raises(ValueError):
+        planner.control(data)
+    assert http(endpoint, json.dumps(data))[0] == 400
+
+
+def test_last_known_unsorted_real_history_uses_youngest(call):
+    item = carried_unit(samples=[[901, 25], [1800, 22], [900, 19]])
+    assert call(payload([item]))["command"]["to_c"] == 22.5
+
+
 def unit(**changes):
     return {
         "min_c": 20,
