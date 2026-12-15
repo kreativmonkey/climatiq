@@ -1535,3 +1535,171 @@ def test_energy_flow_unavailable_comfort_sensor_stops_motion(page):
         "data-action", "unknown"
     )
     assert page.evaluate("calls") == []
+
+
+def flow_layout_scene(page, *, rooms=1):
+    """Set an actual 360px card width independently of the browser viewport."""
+    page.set_viewport_size({"width": 400, "height": 1100})
+    flow = energy_flow_card(page)
+    page.evaluate(
+        """count => {
+      flow.style.width='360px';
+      const sensor=hass.states['sensor.room'];
+      const climate=hass.states['climate.living'];
+      for(let index=1;index<count;index++){
+        const id='sensor.layout_room_'+index;
+        const climateId='climate.layout_room_'+index;
+        hass.states[id]={...sensor,entity_id:id,attributes:{...sensor.attributes,
+          climate_entity:climateId,room_c:21+index/10}};
+        hass.states[climateId]={...climate,attributes:{...climate.attributes,
+          friendly_name:'Room '+(index+1)}};
+      }
+      hass.states['sensor.layout_energy']={entity_id:'sensor.layout_energy',state:'4.25',
+        attributes:{climatiq_plant:'abc',climatiq_metric:'energy_today',unit_of_measurement:'kWh'}};
+      flow.hass={...hass,states:{...hass.states}};
+    }""",
+        rooms,
+    )
+    assert flow.bounding_box()["width"] == pytest.approx(360)
+    return flow
+
+
+@pytest.mark.parametrize(
+    ("language", "unit", "expected"),
+    [
+        ("de-DE", "°C", "6,5 °C"),
+        ("en-GB", "°C", "6.5 °C"),
+        ("en-US", "°F", "43.7 °F"),
+        ("de-DE", "°F", "43,7 °F"),
+    ],
+)
+def test_flow_layout_outdoor_temperature_inside_device_button(
+    page, language, unit, expected
+):
+    flow = flow_layout_scene(page)
+    page.evaluate(
+        """({language,unit}) => {
+      hass.locale={language};
+      hass.config={...hass.config,unit_system:{temperature:unit}};
+      const room=hass.states['sensor.room'];
+      hass.states['sensor.room']={...room,attributes:{...room.attributes,outdoor_c:6.5}};
+      flow.hass={...hass,states:{...hass.states}};
+    }""",
+        {"language": language, "unit": unit},
+    )
+    expect(flow.locator("button#outdoor")).to_contain_text(expected)
+    assert page.evaluate("calls") == []
+
+
+@pytest.mark.parametrize("language", ["de-DE", "en-GB"])
+def test_flow_layout_uncertain_compressor_does_not_label_device_unknown(page, language):
+    flow = flow_layout_scene(page)
+    page.evaluate(
+        """language => {
+      hass.locale={language};
+      hass.states['sensor.layout_monitor']={entity_id:'sensor.layout_monitor',state:'observing',
+        attributes:{climatiq_plant:'abc',climatiq_metric:'plant_activity',
+          compressor_state:'uncertain',defrost_state:'unknown'}};
+      flow.hass={...hass,states:{...hass.states}};
+    }""",
+        language,
+    )
+    expect(flow.locator("button#outdoor")).not_to_contain_text(
+        re.compile(r"Unbekannt|Unknown", re.I)
+    )
+    assert page.evaluate("calls") == []
+
+
+def test_flow_layout_missing_outdoor_is_dash_and_real_zero_is_zero(page):
+    flow = flow_layout_scene(page)
+    outdoor = flow.locator("button#outdoor")
+    expect(outdoor).to_contain_text("—")
+    expect(outdoor).not_to_contain_text(re.compile(r"\b0\s*°"))
+    page.evaluate("""() => {
+      const room=hass.states['sensor.room'];
+      hass.states['sensor.room']={...room,attributes:{...room.attributes,outdoor_c:0}};
+      flow.hass={...hass,states:{...hass.states}};
+    }""")
+    expect(outdoor).to_contain_text("0 °C")
+    assert page.evaluate("calls") == []
+
+
+def test_flow_layout_metrics_live_inside_diagram_and_obey_show_metrics(page):
+    flow = flow_layout_scene(page)
+    diagram = flow.locator("#diagram")
+    expect(diagram.locator("#power")).to_be_visible()
+    expect(diagram.locator("#power")).to_contain_text("700 W")
+    expect(diagram.locator("#energy")).to_be_visible()
+    expect(diagram.locator("#energy")).to_contain_text("4,25 kWh")
+    page.evaluate("flow.setConfig({entity:'sensor.room',show_metrics:false})")
+    expect(diagram.locator("#power")).not_to_be_visible()
+    expect(diagram.locator("#energy")).not_to_be_visible()
+    page.evaluate("flow.setConfig({entity:'sensor.room',show_metrics:true})")
+    expect(diagram.locator("#power")).to_be_visible()
+    expect(diagram.locator("#energy")).to_be_visible()
+    assert page.evaluate("calls") == []
+
+
+def test_flow_layout_five_rooms_have_adjacent_columns_without_overlaps(page):
+    flow = flow_layout_scene(page, rooms=5)
+    rooms = flow.locator("button.indoor")
+    assert rooms.count() == 5
+    boxes = [button.bounding_box() for button in rooms.all()]
+    assert any(
+        abs(left["y"] - right["y"]) < 2 and abs(left["x"] - right["x"]) > 10
+        for index, left in enumerate(boxes)
+        for right in boxes[index + 1 :]
+    ), "At 360px, five rooms must use at least two columns rather than one stack"
+    # Include the outdoor button: no clickable equipment node may overlap another.
+    boxes.append(flow.locator("button#outdoor").bounding_box())
+    card = flow.bounding_box()
+    for index, left in enumerate(boxes):
+        assert left is not None
+        assert left["x"] >= card["x"] - 1
+        assert left["x"] + left["width"] <= card["x"] + card["width"] + 1
+        for right in boxes[index + 1 :]:
+            overlap_x = min(
+                left["x"] + left["width"], right["x"] + right["width"]
+            ) - max(left["x"], right["x"])
+            overlap_y = min(
+                left["y"] + left["height"], right["y"] + right["height"]
+            ) - max(left["y"], right["y"])
+            assert overlap_x <= 1 or overlap_y <= 1, (left, right)
+    assert flow.evaluate("node=>node.scrollWidth<=node.clientWidth")
+    assert page.evaluate("calls") == []
+
+
+def test_flow_layout_exposes_minimum_grid_rows(page):
+    flow_layout_scene(page, rooms=5)
+    options = page.evaluate("flow.getGridOptions()")
+    assert isinstance(options.get("min_rows"), (int, float)), options
+    assert options["min_rows"] > 0
+    assert page.evaluate("calls") == []
+
+
+def test_flow_layout_extra_height_spreads_indoor_nodes(page):
+    flow = flow_layout_scene(page, rooms=5)
+
+    def vertical_spread(height):
+        flow.evaluate("(node,height)=>node.style.height=height+'px'", height)
+        # Allow ResizeObserver and both browser layout/paint frames to complete.
+        page.evaluate(
+            "() => new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))"
+        )
+        assert flow.bounding_box()["height"] == pytest.approx(height)
+        centers = sorted(
+            {
+                round(box["y"] + box["height"] / 2, 1)
+                for box in (
+                    button.bounding_box()
+                    for button in flow.locator("button.indoor").all()
+                )
+            }
+        )
+        assert len(centers) >= 2
+        return centers[-1] - centers[0]
+
+    compact = vertical_spread(520)
+    expanded = vertical_spread(660)
+    assert expanded > compact + 20, (compact, expanded)
+    assert page.evaluate("calls") == []

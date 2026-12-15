@@ -48,7 +48,9 @@ Refresh Home Assistant, edit a dashboard and choose **Add card**. Search for **C
 | System | Shared outdoor conditions, optional defrost estimate and optional electricity readings. Each multi-split system appears once in the picker. |
 | Flow | [Live equipment diagram](docs/ac/flow-card.png) with room temperatures, unit states, total power and today's energy. |
 
-Select **ClimatIQ · Flow** in the visual editor. Tap the outdoor unit for system details or any indoor unit for its room dialog. Orange dots move toward rooms reporting heating. Blue dots reverse direction during reported cooling. A mode alone does not establish a heat flow. The markers show direction only. Motion respects reduced-motion preferences and can be turned off in the editor.
+Select **ClimatIQ · Flow** in the visual editor. The centre shows the outdoor temperature between current system power and today's energy use. On a Sections dashboard, adjust the card height in **Layout** to give the connections more space. Large systems can scroll horizontally.
+
+Tap the outdoor unit for system details or any indoor unit for its room dialog. Orange dots move toward rooms reporting heating. Blue dots reverse direction during reported cooling. A mode alone does not establish a heat flow. The markers show direction only. Motion respects reduced-motion preferences and can be turned off in the editor.
 
 After you raise or lower the setpoint, you can confirm “Too cold” or “Too warm” as a separate feedback action. No reason is recorded automatically. Shadow mode keeps feedback available and disables device controls.
 
