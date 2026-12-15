@@ -22,6 +22,24 @@
           "energy_sensor": "Kumulativer Energiezähler mit Geräteklasse Energie und Zustandsklasse total oder total_increasing in Wh, kWh oder MWh. Leer lassen oder die Auswahl löschen, um energieabhängige Kennzahlen auszulassen. Keine von ClimatIQ berechneten Sensoren verwenden.",
           "power_sensor": "Leistungssensor mit Geräteklasse Leistung in W, kW oder MW. Ohne Auswahl werden leistungsabhängige Kennzahlen ausgelassen. Die Auswahl kann gelöscht werden.",
           "reference_c": "Bezugstemperatur für Heizgrade: 5 bis 35 °C, standardmäßig 20 °C. Auch 22 °C und Dezimalwerte sind möglich. Ändert keine Geräte- oder Raum-Sollwerte."
+        },
+        "sections": {
+          "observations": {
+            "name": "Lüftung und Verdichter (optional)",
+            "data": {
+              "ventilation_flow": "Lüftungsvolumenstrom",
+              "supply_temperature": "Zulufttemperatur",
+              "extract_temperature": "Ablufttemperatur",
+              "compressor_running": "Verdichter läuft",
+              "compressor_frequency": "Verdichterfrequenz in Hz",
+              "defrost_active": "Abtauung aktiv",
+              "short_cycle_minutes": "Kurztakt unter (Minuten)"
+            },
+            "data_description": {
+              "compressor_running": "Echtes Betriebssignal des Außengeräts. Bei fehlendem Signal leer lassen.",
+              "short_cycle_minutes": "Nur zur Auswertung. Standardwert 10 Minuten."
+            }
+          }
         }
       },
       "room": {
@@ -33,7 +51,8 @@
           "max_c": "Obere Komforttemperatur (°C)",
           "climate": "Innengerät (auch nach Umbenennung)",
           "remove": "Dieses Innengerät aus der Anlage entfernen",
-          "step_override_c": "Sollwert-Schrittweite des Geräts"
+          "step_override_c": "Sollwert-Schrittweite des Geräts",
+          "humidity": "Relative Raumfeuchte (optional)"
         }
       },
       "reconfigure": {
@@ -57,6 +76,24 @@
           "energy_sensor": "Kumulativer Energiezähler mit Geräteklasse Energie und Zustandsklasse total oder total_increasing in Wh, kWh oder MWh. Leer lassen oder die Auswahl löschen, um energieabhängige Kennzahlen auszulassen. Keine von ClimatIQ berechneten Sensoren verwenden.",
           "power_sensor": "Leistungssensor mit Geräteklasse Leistung in W, kW oder MW. Ohne Auswahl werden leistungsabhängige Kennzahlen ausgelassen. Die Auswahl kann gelöscht werden.",
           "reference_c": "Bezugstemperatur für Heizgrade: 5 bis 35 °C, standardmäßig 20 °C. Auch 22 °C und Dezimalwerte sind möglich. Ändert keine Geräte- oder Raum-Sollwerte."
+        },
+        "sections": {
+          "observations": {
+            "name": "Lüftung und Verdichter (optional)",
+            "data": {
+              "ventilation_flow": "Lüftungsvolumenstrom",
+              "supply_temperature": "Zulufttemperatur",
+              "extract_temperature": "Ablufttemperatur",
+              "compressor_running": "Verdichter läuft",
+              "compressor_frequency": "Verdichterfrequenz in Hz",
+              "defrost_active": "Abtauung aktiv",
+              "short_cycle_minutes": "Kurztakt unter (Minuten)"
+            },
+            "data_description": {
+              "compressor_running": "Echtes Betriebssignal des Außengeräts. Bei fehlendem Signal leer lassen.",
+              "short_cycle_minutes": "Nur zur Auswertung. Standardwert 10 Minuten."
+            }
+          }
         }
       },
       "native_confirm": {
@@ -89,7 +126,10 @@
       "invalid_energy_sensor": "Wähle einen Energiezähler der Geräteklasse Energie. Bei verfügbarem Messwert sind Wh, kWh oder MWh und die Zustandsklasse total oder total_increasing erforderlich.",
       "invalid_power_sensor": "Wähle einen Sensor der Geräteklasse Leistung. Bei verfügbarem Messwert muss die Einheit W, kW oder MW sein.",
       "derived_metric_input": "Von ClimatIQ berechnete Sensoren dürfen nicht als Eingangsgrößen verwendet werden. Wähle einen ursprünglichen Messsensor oder lasse das Feld leer.",
-      "invalid_reference_c": "Gib eine endliche Bezugstemperatur zwischen 5 und 35 °C ein, zum Beispiel 20 oder 22."
+      "invalid_reference_c": "Gib eine endliche Bezugstemperatur zwischen 5 und 35 °C ein, zum Beispiel 20 oder 22.",
+      "duplicate_observation": "Bitte unterschiedliche Sensoren für die optionalen Messwerte auswählen.",
+      "invalid_observation": "Bitte die Sensortypen für Lüftung und Verdichter prüfen.",
+      "invalid_cycle_duration": "Kurztaktgrenze in ganzen Minuten von 1 bis 60 angeben."
     },
     "abort": {
       "duplicate_climate": "Ein Innengerät wurde während der Einrichtung einem anderen ClimatIQ-Eintrag zugeordnet. Starte die Einrichtung erneut.",

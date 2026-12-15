@@ -22,6 +22,24 @@
           "energy_sensor": "Cumulative counter with the energy device class and total or total_increasing state class in Wh, kWh or MWh. Leave empty or clear the selection to skip energy-dependent metrics. Do not select ClimatIQ-derived sensors.",
           "power_sensor": "Power device-class sensor in W, kW or MW. Leave empty to skip power-dependent metrics. The selection can be cleared.",
           "reference_c": "Heating degree reference: 5–35 °C, default 20 °C. Supports 22 °C and fractional values. Does not change device or room setpoints."
+        },
+        "sections": {
+          "observations": {
+            "name": "Ventilation and compressor (optional)",
+            "data": {
+              "ventilation_flow": "Ventilation airflow",
+              "supply_temperature": "Supply air temperature",
+              "extract_temperature": "Extract air temperature",
+              "compressor_running": "Compressor running",
+              "compressor_frequency": "Compressor frequency in Hz",
+              "defrost_active": "Defrost active",
+              "short_cycle_minutes": "Short cycles below (minutes)"
+            },
+            "data_description": {
+              "compressor_running": "Use the outdoor unit’s running signal. Leave empty if unavailable.",
+              "short_cycle_minutes": "Used for reporting only. Defaults to 10 minutes."
+            }
+          }
         }
       },
       "room": {
@@ -33,7 +51,8 @@
           "max_c": "Maximum comfortable temperature (°C)",
           "climate": "Indoor unit (including renamed entities)",
           "remove": "Remove this indoor unit from the installation",
-          "step_override_c": "Device setpoint step"
+          "step_override_c": "Device setpoint step",
+          "humidity": "Indoor relative humidity (optional)"
         }
       },
       "reconfigure": {
@@ -57,6 +76,24 @@
           "energy_sensor": "Cumulative counter with the energy device class and total or total_increasing state class in Wh, kWh or MWh. Leave empty or clear the selection to skip energy-dependent metrics. Do not select ClimatIQ-derived sensors.",
           "power_sensor": "Power device-class sensor in W, kW or MW. Leave empty to skip power-dependent metrics. The selection can be cleared.",
           "reference_c": "Heating degree reference: 5–35 °C, default 20 °C. Supports 22 °C and fractional values. Does not change device or room setpoints."
+        },
+        "sections": {
+          "observations": {
+            "name": "Ventilation and compressor (optional)",
+            "data": {
+              "ventilation_flow": "Ventilation airflow",
+              "supply_temperature": "Supply air temperature",
+              "extract_temperature": "Extract air temperature",
+              "compressor_running": "Compressor running",
+              "compressor_frequency": "Compressor frequency in Hz",
+              "defrost_active": "Defrost active",
+              "short_cycle_minutes": "Short cycles below (minutes)"
+            },
+            "data_description": {
+              "compressor_running": "Use the outdoor unit’s running signal. Leave empty if unavailable.",
+              "short_cycle_minutes": "Used for reporting only. Defaults to 10 minutes."
+            }
+          }
         }
       },
       "native_confirm": {
@@ -89,7 +126,10 @@
       "invalid_energy_sensor": "Select an energy device-class counter. When available, it must use Wh, kWh or MWh and the total or total_increasing state class.",
       "invalid_power_sensor": "Select a power device-class sensor. When available, its unit must be W, kW or MW.",
       "derived_metric_input": "ClimatIQ-derived sensors cannot be used as inputs. Select an original measurement sensor or leave the field empty.",
-      "invalid_reference_c": "Enter a finite reference temperature between 5 and 35 °C, for example 20 or 22."
+      "invalid_reference_c": "Enter a finite reference temperature between 5 and 35 °C, for example 20 or 22.",
+      "duplicate_observation": "Choose distinct sensors for the optional readings.",
+      "invalid_observation": "Check the sensor types for ventilation and compressor readings.",
+      "invalid_cycle_duration": "Set the short cycle threshold to a whole number from 1 to 60 minutes."
     },
     "abort": {
       "duplicate_climate": "An indoor unit was assigned to another ClimatIQ entry during setup. Start setup again.",

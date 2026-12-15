@@ -1309,3 +1309,78 @@ async def test_reference_c_rejected_without_writes(
     )
     assert result["errors"] == {"reference_c": "invalid_reference_c"}
     assert "reference_c" not in entry.data
+
+
+async def test_extended_observations_and_room_humidity(
+    hass, enable_custom_integrations, aioclient_mock
+):
+    native_states(hass)
+    sources = {
+        "ventilation_flow": "sensor.flow",
+        "supply_temperature": "sensor.supply",
+        "extract_temperature": "sensor.extract",
+        "compressor_running": "binary_sensor.running",
+        "compressor_frequency": "sensor.frequency",
+        "defrost_active": "binary_sensor.defrost",
+        "short_cycle_minutes": 8,
+    }
+    for source, kind, uom in [
+        ("flow", "volume_flow_rate", "m³/h"),
+        ("frequency", "frequency", "Hz"),
+        ("supply", "temperature", "°C"),
+        ("extract", "temperature", "°C"),
+        ("indoor_rh", "humidity", "%"),
+    ]:
+        hass.states.async_set(
+            f"sensor.{source}", "23", {"device_class": kind, "unit_of_measurement": uom}
+        )
+    hass.states.async_set("binary_sensor.running", "off")
+    hass.states.async_set("binary_sensor.defrost", "off")
+    aioclient_mock.get(URL + "/v1/health", json={"service": "climatiq", "api": 1})
+    key = await start(hass)
+    for field, value, error in [
+        ("compressor_running", "binary_sensor.defrost", "duplicate_observation"),
+        ("compressor_running", "binary_sensor.missing", "invalid_observation"),
+        ("ventilation_flow", "sensor.indoor_rh", "invalid_observation"),
+        ("short_cycle_minutes", 3.5, "invalid_cycle_duration"),
+    ]:
+        result = await hass.config_entries.flow.async_configure(
+            key, {**SETUP, "observations": {**sources, field: value}}
+        )
+        assert result["errors"] == {"base": error}
+    result = await hass.config_entries.flow.async_configure(
+        key, {**SETUP, "observations": sources}
+    )
+    assert result["step_id"] == "room"
+    result = await hass.config_entries.flow.async_configure(
+        key, {**LIMITS, "humidity": "sensor.supply"}
+    )
+    assert result["errors"]["humidity"] == "invalid_sensor"
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            key, {**LIMITS, "humidity": "sensor.indoor_rh"}
+        )
+        await hass.async_block_till_done()
+    entry = result["result"]
+    assert entry.data["units"][0]["humidity"] == "sensor.indoor_rh"
+    assert all(entry.data[k] == v for k, v in sources.items())
+    flow = await hass.config_entries.flow.async_init(
+        "climatiq",
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "entry_id": entry.entry_id,
+        },
+    )
+    section_schema = flow["data_schema"].schema["observations"].schema
+    assert suggested({"data_schema": section_schema}) == sources
+    key = flow["flow_id"]
+    result = await hass.config_entries.flow.async_configure(
+        key, {**SETUP, "climate": [], "observations": {}}
+    )
+    assert suggested(result)["humidity"] == "sensor.indoor_rh"
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        await hass.config_entries.flow.async_configure(key, LIMITS)
+        await hass.async_block_till_done()
+    assert "humidity" not in entry.data["units"][0]
+    assert entry.data["short_cycle_minutes"] == 10
+    assert not any(entry.data[k] for k in sources if k != "short_cycle_minutes")

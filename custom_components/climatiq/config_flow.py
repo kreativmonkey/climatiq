@@ -11,7 +11,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.components.climate import ClimateEntityFeature
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, UnitOfTemperature
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.data_entry_flow import FlowResult, section
 from homeassistant.helpers import device_registry as dr, entity_registry as er, selector
 from homeassistant.util.unit_conversion import TemperatureConverter
 
@@ -23,6 +23,37 @@ def _sensor_selector(device_class: str) -> selector.EntitySelector:
     return selector.EntitySelector(
         selector.EntitySelectorConfig(domain="sensor", device_class=device_class)
     )
+
+
+_OBSERVATION_INPUTS = {
+    "ventilation_flow": "volume_flow_rate",
+    "supply_temperature": "temperature",
+    "extract_temperature": "temperature",
+    "compressor_running": None,
+    "compressor_frequency": "frequency",
+    "defrost_active": None,
+}
+
+
+def _observation_section():
+    fields = {
+        vol.Optional(field): _sensor_selector(kind)
+        if kind
+        else selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="binary_sensor")
+        )
+        for field, kind in _OBSERVATION_INPUTS.items()
+    }
+    fields[vol.Optional("short_cycle_minutes")] = selector.NumberSelector(
+        selector.NumberSelectorConfig(
+            min=1,
+            max=60,
+            step=1,
+            unit_of_measurement="min",
+            mode=selector.NumberSelectorMode.BOX,
+        )
+    )
+    return section(vol.Schema(fields), {"collapsed": True})
 
 
 class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -77,6 +108,35 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             device := dr.async_get(self.hass).async_get(entry.device_id)
         ):
             return device.area_id
+        return None
+
+    def _observation_error(self, values):
+        used = set()
+        registry = er.async_get(self.hass)
+        for field, kind in _OBSERVATION_INPUTS.items():
+            source = values.get(field)
+            if source is None:
+                continue
+            if not isinstance(source, str) or source in used:
+                return "duplicate_observation"
+            used.add(source)
+            entry = registry.async_get(source)
+            if entry and entry.platform == DOMAIN:
+                return "derived_metric_input"
+            if kind is not None:
+                if not self._is_sensor(source, kind):
+                    return "invalid_observation"
+            elif not source.startswith("binary_sensor.") or (
+                self.hass.states.get(source) is None and entry is None
+            ):
+                return "invalid_observation"
+        minutes = values.get("short_cycle_minutes", 10)
+        if (
+            type(minutes) not in (int, float)
+            or not 1 <= minutes <= 60
+            or int(minutes) != minutes
+        ):
+            return "invalid_cycle_duration"
         return None
 
     def _metric_sensor_error(self, entity_id: str | None, kind: str) -> str | None:
@@ -167,6 +227,10 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     errors[field] = "invalid_sensor"
             if not self._is_controller_status(user_input.get("controller_status")):
                 errors["controller_status"] = "invalid_controller_status"
+            observations = user_input.get("observations")
+            if observations is not None:
+                if error := self._observation_error(observations):
+                    errors["base"] = error
             for kind in ("energy", "power"):
                 field = f"{kind}_sensor"
                 if error := self._metric_sensor_error(user_input.get(field), kind):
@@ -216,6 +280,12 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         "power_sensor": user_input.get("power_sensor"),
                         "reference_c": reference_c,
                     }
+                    if observations is not None:
+                        for field in _OBSERVATION_INPUTS:
+                            self._data[field] = observations.get(field)
+                        self._data["short_cycle_minutes"] = int(
+                            observations.get("short_cycle_minutes", 10)
+                        )
                     if existing:
                         self._data["native_control"] = native_control
                     self._templates = [
@@ -274,6 +344,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         fields[vol.Optional("shadow_control", default=False)] = (
             selector.BooleanSelector()
         )
+        fields[vol.Optional("observations")] = _observation_section()
         if existing:
             fields[vol.Optional("native_control", default=False)] = (
                 selector.BooleanSelector()
@@ -287,6 +358,14 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
             if existing:
                 suggestions["climate"] = []
+            suggestions["observations"] = {
+                **{
+                    field: previous[field]
+                    for field in _OBSERVATION_INPUTS
+                    if previous.get(field)
+                },
+                "short_cycle_minutes": previous.get("short_cycle_minutes", 10),
+            }
         return self.async_show_form(
             step_id="reconfigure" if existing else "user",
             data_schema=self.add_suggested_values_to_schema(
@@ -328,6 +407,11 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ):
                     errors["climate"] = "duplicate_climate"
             temperature = user_input.get("temperature")
+            humidity = user_input.get("humidity")
+            if not self._is_sensor(humidity, "humidity") or (
+                humidity and humidity == self._data.get("outdoor_humidity")
+            ):
+                errors["humidity"] = "invalid_sensor"
             if not self._is_sensor(temperature, "temperature") or (
                 temperature and temperature == self._data["outdoor_temperature"]
             ):
@@ -349,6 +433,10 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "max_c": max_c,
             }
             unit.pop("step_override_c", None)
+            if humidity:
+                unit["humidity"] = humidity
+            else:
+                unit.pop("humidity", None)
             if override == "1.0":
                 unit["step_override_c"] = 1.0
             elif override != "auto":
@@ -368,6 +456,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         schema = vol.Schema(
             {
                 vol.Optional("temperature"): _sensor_selector("temperature"),
+                vol.Optional("humidity"): _sensor_selector("humidity"),
                 vol.Optional("step_override_c"): selector.SelectSelector(
                     selector.SelectSelectorConfig(
                         options=["auto", "1.0"],
