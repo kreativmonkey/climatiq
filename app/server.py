@@ -13,11 +13,13 @@ if __package__:
     from .defrost import DefrostConfig, defrost_rate_per_run_h
     from .control import control
     from .economy import economy
+    from .fan import plan as fan_plan
     from .preview import preview
 else:
     from defrost import DefrostConfig, defrost_rate_per_run_h
     from control import control
     from economy import economy
+    from fan import plan as fan_plan
     from preview import preview
 
 MAX_BODY = 65536
@@ -156,6 +158,9 @@ class Handler(BaseHTTPRequestHandler):
     def cycle_log(self, data, result):
         """Best-effort operational summary, outside the API validation contract."""
         try:
+            if self.path == "/v1/fan":
+                log_line("fan", action=result["action"], reason=result["reason"])
+                return
             units = data["units"]
             if self.path == "/v1/assess":
                 states = result["comfort"]
@@ -305,7 +310,13 @@ class Handler(BaseHTTPRequestHandler):
             )
 
     def do_POST(self):
-        if self.path not in ("/v1/assess", "/v1/preview", "/v1/control", "/v1/economy"):
+        if self.path not in (
+            "/v1/assess",
+            "/v1/preview",
+            "/v1/control",
+            "/v1/economy",
+            "/v1/fan",
+        ):
             self.send_error(404)
             return
         lengths = self.headers.get_all("Content-Length", [])
@@ -343,6 +354,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/v1/preview": preview,
                 "/v1/control": control,
                 "/v1/economy": economy,
+                "/v1/fan": fan_plan,
             }[self.path](data)
         except TimeoutError:
             self.send_error(408)
