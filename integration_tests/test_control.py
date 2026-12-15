@@ -158,6 +158,288 @@ def test_no_unsafe_or_unneeded_command(call, changes):
     }
 
 
+def margin_unit(direction=1, **changes):
+    return unit(
+        **{
+            "min_c": 21.5,
+            "max_c": 23,
+            "setpoint_c": 23 if direction > 0 else 21.5,
+            "setpoint_margin_c": 0.5,
+            "samples": [[300, 21.0], [150, 21.0], [0, 21.0]]
+            if direction > 0
+            else [[300, 24.0], [150, 24.0], [0, 24.0]],
+            **changes,
+        }
+    )
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("step", [0.5, 1])
+def test_margin_separates_room_comfort_from_device_setpoint(call, direction, step):
+    changes = {"step_c": step, "setpoint_margin_c": step}
+    if direction < 0 and step == 1:
+        changes.update(min_c=22, setpoint_c=22)
+    item = margin_unit(direction, **changes)
+    data = payload([item])
+    before = copy.deepcopy(data)
+    assert call(data) == {
+        "request_id": REQUEST_ID,
+        "command": {
+            "index": 0,
+            "from_c": item["setpoint_c"],
+            "to_c": item["setpoint_c"] + direction * step,
+        },
+    }
+    assert data == before
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_missing_or_zero_margin_keeps_legacy_response(call, direction):
+    item = margin_unit(direction)
+    del item["setpoint_margin_c"]
+    expected = {"request_id": REQUEST_ID, "command": None}
+    assert call(payload([item])) == expected
+    item["setpoint_margin_c"] = 0
+    assert call(payload([item])) == expected
+    # Inside the original directional cap, short evidence remains sufficient.
+    for margin in (None, 0, 0.5, 3):
+        ordinary = unit(setpoint_c=22, samples=[[60, 19.5], [0, 19.4]])
+        if margin is not None:
+            ordinary["setpoint_margin_c"] = margin
+        assert call(payload([ordinary])) == {
+            "request_id": REQUEST_ID,
+            "command": {"index": 0, "from_c": 22.0, "to_c": 22.5},
+        }
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("margin", [0.5, 1, 1.5, 2, 2.5, 3])
+def test_all_supported_positive_margins(call, direction, margin):
+    assert (
+        call(payload([margin_unit(direction, setpoint_margin_c=margin)]))["command"]
+        is not None
+    )
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_margin_at_original_cap_does_not_require_long_evidence(call, direction):
+    item = margin_unit(
+        direction,
+        setpoint_c=22.5 if direction > 0 else 22,
+        samples=[[60, 21 if direction > 0 else 24], [0, 21 if direction > 0 else 24]],
+    )
+    command = call(payload([item]))["command"]
+    assert command["to_c"] == (23 if direction > 0 else 21.5)
+
+
+@pytest.mark.parametrize(
+    ("changes", "direction", "expected"),
+    [
+        ({"max_c": 23.2}, 1, 23.5),
+        ({"min_c": 21.3}, -1, 21),
+        ({"device_min_c": 16.5, "step_c": 1, "setpoint_margin_c": 1}, -1, 20.5),
+    ],
+)
+def test_margin_respects_grid_origin_and_non_grid_comfort_bounds(
+    call, changes, direction, expected
+):
+    assert (
+        call(payload([margin_unit(direction, **changes)]))["command"]["to_c"]
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("ages", "allowed"),
+    [
+        ([300, 150, 0], True),
+        ([600, 450, 300], True),
+        ([450, 200, 150], True),
+        ([360, 240, 120, 0], True),
+        ([300, 0], True),
+        ([299.9999999, 150, 0], False),
+        ([601, 400, 300], False),
+        ([600.0000001, 450, 300], False),
+        ([600, 450, 300.0000001], False),
+        ([300, 250, 200], False),
+        ([600, 0], False),
+        ([400, 99.9999999, 0], False),
+    ],
+)
+@pytest.mark.parametrize("direction", [1, -1])
+def test_margin_evidence_window_boundaries(call, ages, allowed, direction):
+    item = margin_unit(
+        direction, samples=[[age, 21 if direction > 0 else 24] for age in ages]
+    )
+    result = call(payload([item]))
+    assert (result["command"] is not None) == allowed
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_margin_requires_every_report_in_window_to_confirm_deviation(call, direction):
+    for crossing in (21.5, 22, 23):
+        item = margin_unit(direction)
+        item["samples"][1][1] = crossing
+        assert call(payload([item]))["command"] is None
+    # Stop at the nearest report at least 300 s older; do not extend the window.
+    item = margin_unit(direction)
+    item["samples"].insert(0, [600, 22])
+    assert call(payload([item]))["command"] is not None
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_margin_does_not_override_recovering_trends(call, direction):
+    item = margin_unit(
+        direction,
+        samples=(
+            [[300, 20.5], [150, 20.8], [0, 21.0]]
+            if direction > 0
+            else [[300, 25], [150, 24.5], [0, 24]]
+        ),
+    )
+    assert call(payload([item]))["command"] is None
+    # The five-minute window cannot bypass the longer existing trend either.
+    item = margin_unit(direction)
+    item["samples"].insert(0, [600, 20 if direction > 0 else 25])
+    assert call(payload([item]))["command"] is None
+    # Nor may a non-recovering long slope hide recovery in the newest pair.
+    item = margin_unit(
+        direction,
+        samples=(
+            [[300, 21], [150, 20], [60, 20], [0, 20.1]]
+            if direction > 0
+            else [[300, 24], [150, 25], [60, 25], [0, 24.9]]
+        ),
+    )
+    assert call(payload([item]))["command"] is None
+    # An excursion at 90 s must not be hidden by a valid final 60 s pair.
+    item = margin_unit(direction)
+    item["samples"] = [
+        [300, 21 if direction > 0 else 24],
+        [90, 22],
+        [60, 21 if direction > 0 else 24],
+        [0, 21 if direction > 0 else 24],
+    ]
+    assert call(payload([item]))["command"] is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"blocked": True},
+        {"mode": "off"},
+        {"mode": "other"},
+        {"setpoint_c": 23.25},
+        {"step_c": None},
+        {"step_c": 0.3},
+        {"device_min_c": None},
+        {"device_max_c": None},
+        {"device_max_c": 23.4},
+        {"setpoint_margin_c": 0},
+        {"setpoint_c": 23.5},
+        {"step_c": 1},
+        {"setpoint_c": 30, "setpoint_margin_c": 3, "max_c": 28},
+    ],
+)
+def test_margin_keeps_all_existing_safety_limits(call, changes):
+    assert call(payload([margin_unit(**changes)]))["command"] is None
+
+
+def test_margin_lower_and_hardware_limits(call):
+    for item in (
+        margin_unit(
+            -1,
+            min_c=16,
+            max_c=18,
+            setpoint_c=16,
+            samples=[[300, 19], [0, 19]],
+            setpoint_margin_c=3,
+        ),
+        margin_unit(-1, device_min_c=21.4),
+        margin_unit(-1, setpoint_c=21, setpoint_margin_c=0.5),
+    ):
+        assert call(payload([item]))["command"] is None
+    # The full margin is inclusive; the next step cannot extend it further.
+    assert (
+        call(payload([margin_unit(setpoint_c=25.5, setpoint_margin_c=3)]))["command"][
+            "to_c"
+        ]
+        == 26
+    )
+    assert (
+        call(payload([margin_unit(setpoint_c=26, setpoint_margin_c=3)]))["command"]
+        is None
+    )
+    assert (
+        call(
+            payload([margin_unit(-1, min_c=22, setpoint_c=19.5, setpoint_margin_c=3)])
+        )["command"]["to_c"]
+        == 19
+    )
+
+
+def test_mixed_margins_remain_per_unit_and_select_only_one_command(call):
+    disabled = margin_unit(setpoint_margin_c=0, samples=[[300, 19], [0, 19]])
+    enabled = margin_unit(-1)
+    assert call(payload([disabled, enabled]))["command"] == {
+        "index": 1,
+        "from_c": 21.5,
+        "to_c": 21.0,
+    }
+    assert call(payload([margin_unit(), enabled]))["command"]["index"] == 1
+    assert call(payload([margin_unit(), margin_unit(mode="other")]))["command"] is None
+
+
+@pytest.mark.parametrize(
+    "margin",
+    [
+        True,
+        False,
+        None,
+        -0.5,
+        3.5,
+        0.1,
+        "0.5",
+        float("nan"),
+        float("inf"),
+        -float("inf"),
+        [],
+        {},
+        10**400,
+    ],
+)
+def test_bad_margin_rejects_entire_control_request(endpoint, margin):
+    data = payload([margin_unit(), margin_unit(blocked=True, setpoint_margin_c=margin)])
+    with pytest.raises(ValueError):
+        planner.control(data)
+    assert http(endpoint, json.dumps(data)) == (400, {"error": "request_rejected"})
+
+
+@pytest.mark.parametrize("margin", [0, 0.5])
+def test_margin_is_control_only(endpoint, margin):
+    preview_unit = {
+        k: v for k, v in margin_unit(setpoint_margin_c=margin).items() if k != "blocked"
+    }
+    with pytest.raises(ValueError):
+        preview.preview({"outdoor_c": None, "units": [preview_unit]})
+    assert (
+        http(
+            endpoint,
+            json.dumps({"outdoor_c": None, "units": [preview_unit]}),
+            path="/v1/preview",
+        )[0]
+        == 400
+    )
+    assessment = {
+        "outdoor_c": None,
+        "humidity_pct": None,
+        "units": [
+            {"room_c": 21, "min_c": 20, "max_c": 24, "setpoint_margin_c": margin}
+        ],
+    }
+    assert http(endpoint, json.dumps(assessment), path="/v1/assess")[0] == 400
+
+
 def test_plant_selection_and_mode_conflict(call):
     assert call(payload([unit(blocked=True), unit(), unit()]))["command"]["index"] == 1
     assert call(payload([unit(), unit(mode="other", blocked=True)]))["command"] is None

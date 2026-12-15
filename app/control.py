@@ -6,9 +6,9 @@ from decimal import Decimal
 from ac_optimizer.appdaemon_app.room_regulator import trend_k_per_min
 
 if __package__:
-    from .preview import MAX_UNITS, NOW, _temperature, _unit
+    from .preview import MAX_UNITS, NOW, _number, _temperature, _unit
 else:
-    from preview import MAX_UNITS, NOW, _temperature, _unit
+    from preview import MAX_UNITS, NOW, _number, _temperature, _unit
 
 
 def _direction(unit):
@@ -42,6 +42,25 @@ def _direction(unit):
     return 0
 
 
+def _persistent_deviation(unit, direction):
+    """Confirm five minutes through the nearest qualifying older report."""
+    ages = unit["sample_ages"]
+    start = next(
+        (i for i in reversed(range(len(ages) - 1)) if ages[i] - ages[-1] >= 300),
+        None,
+    )
+    if start is None or ages[start] > 600:
+        return False
+    if any(
+        before - after > 300 for before, after in zip(ages[start:], ages[start + 1 :])
+    ):
+        return False
+    return all(
+        value < unit["min_c"] if direction > 0 else value > unit["max_c"]
+        for _, value in unit["samples"][start:]
+    )
+
+
 def _command(index, unit, direction):
     """Check the local plan against fresh observations, device grid and bounds."""
     if unit["blocked"] or unit["mode"] != "heat" or direction not in (-1, 1):
@@ -61,10 +80,13 @@ def _command(index, unit, direction):
     proposed = current + direction * step
     if not max(Decimal(16), low) <= proposed <= min(Decimal(30), Decimal(str(high))):
         return None
-    if (direction > 0 and proposed > Decimal(str(unit["max_c"]))) or (
-        direction < 0 and proposed < Decimal(str(unit["min_c"]))
-    ):
-        return None
+    cap = Decimal(str(unit["max_c"] if direction > 0 else unit["min_c"]))
+    if direction * (proposed - cap) > 0:
+        margin = Decimal(str(unit.get("setpoint_margin_c", 0)))
+        if direction * (proposed - cap) > margin or not _persistent_deviation(
+            unit, direction
+        ):
+            return None
     return {"index": index, "from_c": float(current), "to_c": float(proposed)}
 
 
@@ -74,6 +96,10 @@ def control(data):
     Ages are relative seconds, not timestamps. request_id is only echoed; no
     identifiers, clock, command execution or mutable controller state are used.
     The caller owns confirmation, pause/lock status, elapsed time and execution.
+    The adapter may supply a positive margin only after 15 min of confirmed,
+    unchanged heat/setpoint feedback with fresh external room evidence, never
+    during startup or unknown/failed readback. Room thresholds and the response
+    schema stay unchanged; the container does not track actuator history.
     """
     if type(data) is not dict or set(data) != {"request_id", "outdoor_c", "units"}:
         raise ValueError
@@ -95,7 +121,20 @@ def control(data):
         if type(raw) is not dict or type(raw.get("blocked")) is not bool:
             raise ValueError
         try:
-            unit = _unit({key: value for key, value in raw.items() if key != "blocked"})
+            margin = (
+                _number(raw["setpoint_margin_c"]) if "setpoint_margin_c" in raw else 0
+            )
+            if not 0 <= margin <= 3 or margin * 2 % 1:
+                raise ValueError
+            unit = _unit(
+                {
+                    key: value
+                    for key, value in raw.items()
+                    if key not in ("blocked", "setpoint_margin_c")
+                }
+            )
+            if margin:
+                unit["setpoint_margin_c"] = margin
         except OverflowError as exc:
             raise ValueError from exc
         units.append(
