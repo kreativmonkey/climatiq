@@ -1,6 +1,7 @@
 """Bounded, in-memory reporting quality; standard library only.
 
-Optional max age accepts 1..3600 seconds. Room age is always capped at 300 s.
+Optional max age accepts 1..3600 seconds. Fresh room evidence is capped at 300 s. A previously observed
+value may still be used separately for bounded setpoint control.
 After three intervals, three typical report periods (at least 60 s) mark a
 report late (weight 0.5), never tighten the caller's stale limit.
 Frozen-room suspicion requires an observed hour of unchanged, fresh reports,
@@ -17,6 +18,7 @@ from statistics import median
 
 MAX_OPTIONAL_AGE_S = 3600
 ROOM_MAX_AGE_S = 300
+LAST_KNOWN_MAX_AGE_S = 30 * 60
 CADENCE_WINDOW = 32
 MIN_INTERVALS = 3
 FROZEN_MIN_S = 3600

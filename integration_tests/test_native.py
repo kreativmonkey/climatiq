@@ -915,3 +915,99 @@ def test_ac22_relay_double_checks_extra_step(direction):
         },
     ):
         assert not _safe_step({**unit, **changes}, command)
+
+
+@pytest.mark.parametrize(
+    "plant", [{"min_c": 21.5, "max_c": 22.5, "setpoint_margin_c": 2}], indirect=True
+)
+async def test_silent_temperature_still_allows_one_stabilized_margin_step(
+    hass, plant, freezer
+):
+    entry, writes, requests = plant
+    hass.states.async_set(ROOM, "21.3", {"unit_of_measurement": "°C"})
+    await refresh(hass, entry)
+    for minute in range(2, 31, 2):
+        freezer.tick(timedelta(minutes=2))
+        await refresh(hass, entry)
+        if minute < 16:
+            assert not writes
+        if writes and entry.runtime_data.native.data["pending"]:
+            assert 16 <= minute <= 18
+            assert requests[-1]["units"][0]["last_known"]
+            assert writes == [{"entity_id": CLIMATE, "temperature": 23.5}]
+            hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23.5})
+            await hass.async_block_till_done()
+    assert len(writes) == 1
+    assert entry.runtime_data.native.status(CLIMATE)[0] == "active"
+
+
+async def test_last_known_expires_during_intent_save(hass, plant, freezer):
+    entry, writes, requests = plant
+    hass.states.async_set(ROOM, "18.5", {"unit_of_measurement": "°C"})
+    await refresh(hass, entry)
+    native = entry.runtime_data.native
+    save = native._save
+    attempted = []
+
+    async def delayed():
+        if native.data.get("pending"):
+            attempted.append(True)
+            freezer.tick(timedelta(seconds=2))
+        await save()
+
+    freezer.tick(timedelta(seconds=1799))
+    with patch.object(native, "_save", delayed):
+        await refresh(hass, entry)
+    assert attempted and not writes
+    assert native.data.get("pending") is None
+
+
+@pytest.mark.parametrize("index", [0, 1])
+async def test_older_planner_only_gets_fresh_peers_after_rejection(hass, index):
+    payload = {
+        "request_id": "f" * 32,
+        "units": [
+            {"last_known": True, "setpoint_margin_c": 2, "blocked": False},
+            {"blocked": False},
+        ],
+    }
+    command = {"index": index, "from_c": 22, "to_c": 22.5}
+    response = {"request_id": payload["request_id"], "command": command}
+    with patch.object(
+        api, "_request", side_effect=[api._UnsupportedRequest(), response]
+    ) as request:
+        if index:
+            assert (
+                await api.control(hass, "http://backend", payload, mode="native")
+                == command
+            )
+        else:
+            with pytest.raises(api.BackendError):
+                await api.control(hass, "http://backend", payload, mode="native")
+    assert request.call_args.args[3]["units"] == [{"blocked": True}, {"blocked": False}]
+    assert payload["units"][0]["last_known"]
+
+
+@pytest.mark.parametrize("event", ["readback", "fan_readback", "manual"])
+async def test_last_known_consumed_across_heads_sharing_room_sensor(
+    hass, plant, freezer, event
+):
+    entry, _, _ = plant
+    native = entry.runtime_data.native
+    peer = "climate.peer"
+    other = {"temperature": ROOM, "climate": peer}
+    freezer.tick(timedelta(seconds=301))
+    now = dt_util.utcnow()
+    if event == "manual":
+        native.manual_since[peer] = now
+    else:
+        native.data.setdefault(event, {})[peer] = {"at": now.isoformat()}
+    with patch.object(native, "units", [*native.units, other]):
+        assert not native._unused_report(0)
+        other["temperature"] = "sensor.other"
+        assert native._unused_report(0)
+        other["temperature"] = ROOM
+        freezer.tick(timedelta(seconds=1))
+        hass.states.async_set(ROOM, "19", {"unit_of_measurement": "°C"})
+        assert native._unused_report(0)
+    native.data.get(event, {}).pop(peer, None)

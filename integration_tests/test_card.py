@@ -233,7 +233,7 @@ def test_feedback_without_controller(page, language):
 
 
 @pytest.mark.parametrize("language", ["de", "en"])
-@pytest.mark.parametrize("age,minutes", [(301, 5), (359, 5), (600, 10), (1800, 30)])
+@pytest.mark.parametrize("age,minutes", [(300.1, 5), (359, 5), (600, 10), (1800, 30)])
 def test_automation_active_last_known_room_reading(page, language, age, minutes):
     page.evaluate(
         """([language, age]) => {

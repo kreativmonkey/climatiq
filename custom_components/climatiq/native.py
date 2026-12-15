@@ -21,6 +21,7 @@ from . import DOMAIN
 from .api import BackendError, control
 from .economic import economic_step_valid
 from .fan_control import FanControl
+from .quality import LAST_KNOWN_MAX_AGE_S
 
 _LOGGER = logging.getLogger(__name__)
 INTERVAL = timedelta(minutes=15)
@@ -243,7 +244,7 @@ def _permit_starts(hass, config, profiles):
             profile["allow_heat_start"] = True
 
 
-def _eligible(profile, device):
+def _eligible(profile, device, *, standby=False):
     features = device.attributes.get("supported_features", 0) if device else 0
     return (
         (
@@ -261,12 +262,40 @@ def _eligible(profile, device):
         and profile["setpoint_c"] is not None
         and 16 <= profile["min_c"] < profile["max_c"] <= 28
         and bool(profile["samples"])
-        and profile["samples"][-1][0] <= 300
+        and 0
+        <= profile["samples"][-1][0]
+        <= (
+            LAST_KNOWN_MAX_AGE_S
+            if profile.get("last_known") is True or standby
+            else 300
+        )
+    )
+
+
+def _last_known_demand(profile, direction):
+    """Check the real observation only. Silence is never a trend sample."""
+    if (
+        profile.get("last_known") is not True
+        or profile["mode"] != "heat"
+        or not profile["samples"]
+        or direction not in (-1, 1)
+        or any(
+            k in profile for k in ("allow_heat_start", "economic_step", "rollback_c")
+        )
+    ):
+        return False
+    age, room = profile["samples"][-1]
+    return (
+        300 < age <= LAST_KNOWN_MAX_AGE_S
+        and 5 <= room <= 35
+        and (room < profile["min_c"] if direction == 1 else room > profile["max_c"])
     )
 
 
 def _extended_evidence(profile, direction):
     """Recheck a continuous, non-recovering deviation at the HA boundary."""
+    if profile.get("last_known") is True:
+        return _last_known_demand(profile, direction)
     samples = profile["samples"]
     if len(samples) < 2 or not 0 <= samples[-1][0] <= 300:
         return False
@@ -311,6 +340,7 @@ def _safe_step(profile, command):
     if "hvac_mode" in command:
         if (
             profile["blocked"]
+            or "last_known" in profile
             or profile.get("allow_heat_start") is not True
             or profile["mode"] != "off"
             or command["hvac_mode"] != "heat"
@@ -339,7 +369,7 @@ def _safe_step(profile, command):
         or not max(16, low) <= after <= min(30, high)
         or abs(after - before) != step
         or (after - low) % step
-        or len(samples) < 2
+        or not samples
     ):
         return False
     direction = 1 if after > before else -1
@@ -354,6 +384,10 @@ def _safe_step(profile, command):
             and excess <= margin
             and _extended_evidence(profile, direction)
         )
+    if profile.get("last_known") is True:
+        return _last_known_demand(profile, direction)
+    if len(samples) < 2 or not 0 <= samples[-1][0] <= 300:
+        return False
     latest_age, latest = samples[-1]
     for age, value in reversed(samples):
         if age > 600:
@@ -388,6 +422,29 @@ def fresh_temperature(hass, unit):
         valid
         and sensor.attributes.get("unit_of_measurement") == "°C"
         and 0 <= (dt_util.utcnow() - sensor.last_reported).total_seconds() <= 300
+    )
+
+
+def _current_report(hass, unit, profile):
+    """Revalidate the selected observation against HA, including after I/O."""
+    if profile.get("last_known") is not True:
+        return fresh_temperature(hass, unit)
+    source = hass.states.get(unit["temperature"]) if unit.get("temperature") else None
+    if not source or not profile["samples"]:
+        return False
+    try:
+        value = float(source.state)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return (
+        source.attributes.get("unit_of_measurement") == "°C"
+        and not source.attributes.get("restored")
+        and not source.attributes.get("assumed_state")
+        and 5 <= value <= 35
+        and round(value, 3) == profile["samples"][-1][1]
+        and 300
+        < (dt_util.utcnow() - source.last_reported).total_seconds()
+        <= LAST_KNOWN_MAX_AGE_S
     )
 
 
@@ -439,7 +496,7 @@ class SetpointGuard:
         device = self.hass.states.get(entity)
         if not (
             allowed
-            and fresh_temperature(self.hass, unit)
+            and _current_report(self.hass, unit, profile)
             and _eligible(profile, device)
         ):
             self.windows.pop(entity, None)
@@ -485,12 +542,16 @@ async def shadow_assessment(hass, config, profiles, outdoor, snapshot):
         blocked = (
             conflict
             or hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS
-            or not fresh_temperature(hass, unit)
+            or not _current_report(hass, unit, profile)
             or not _eligible(profile, device)
         )
         samples = profile["samples"]
         ready = bool(
-            samples and any(samples[-1][0] + 60 <= age <= 600 for age, _ in samples)
+            samples
+            and (
+                profile.get("last_known")
+                or any(samples[-1][0] + 60 <= age <= 600 for age, _ in samples)
+            )
         )
         units.append({**profile, "blocked": blocked or not ready})
         results.append(
@@ -518,8 +579,8 @@ async def shadow_assessment(hass, config, profiles, outdoor, snapshot):
             raise BackendError
         if command is not None:
             index = command["index"]
-            if not _safe_step(units[index], command) or not fresh_temperature(
-                hass, config["units"][index]
+            if not _safe_step(units[index], command) or not _current_report(
+                hass, config["units"][index], units[index]
             ):
                 raise BackendError
             if command.get("hvac_mode") == "heat":
@@ -550,6 +611,8 @@ class NativeControl:
         self.allowed = set()
         self.suspect = set()
         self.holding = set()
+        self.last_known = set()
+        self.manual_since = {}
         self.restoring = {}
         # A new controller instance has no continuous proof of ownership.
         self.fan = FanControl(self)
@@ -765,6 +828,7 @@ class NativeControl:
                 self.prepared = (entity, settings, now + READBACK)
             self.data["pending"] = None
         elif expired or (old is not None and settings != old):
+            self.manual_since[entity] = now
             self.boosts.pop(entity, None)
             self.prepared = None
             self.data["paused"][entity] = (now + HANDOVER).isoformat()
@@ -892,6 +956,40 @@ class NativeControl:
             self.hass, self.units[index]
         )
 
+    def _unused_report(self, index):
+        """One correction per original reading across heads sharing a sensor.
+
+        Confirmed and failed requests both leave durable readbacks. Compare
+        against the report time, including a previous step while still fresh.
+        """
+        sensor = self.units[index]["temperature"]
+        source = self.hass.states.get(sensor)
+        if not source:
+            return False
+        for unit in self.units:
+            if unit.get("temperature") != sensor:
+                continue
+            manual = self.manual_since.get(unit["climate"])
+            if manual and manual >= source.last_reported:
+                return False
+            for field in ("readback", "fan_readback"):
+                record = self.data.get(field, {}).get(unit["climate"])
+                if record is not None:
+                    at = _timestamp(record.get("at"))
+                    if at is None or at >= source.last_reported:
+                        return False
+        return True
+
+    def _can_use(self, index, profile):
+        if profile.get("last_known") is not True:
+            return self._fresh(index)
+        entity = self.devices[index]
+        return (
+            entity in self.last_known
+            and entity not in self.suspect
+            and _current_report(self.hass, self.units[index], profile)
+        )
+
     def _rollback(self, index, profile, now):
         entity = self.devices[index]
         device = self.hass.states.get(entity)
@@ -905,6 +1003,7 @@ class NativeControl:
         if (
             not owned
             or entity in self.holding
+            or entity in self.last_known
             or now - failed < timedelta(minutes=5)
             or self._paused(entity)
             or not device
@@ -982,7 +1081,11 @@ class NativeControl:
                 return
             action = "advance"
         unit = units[index]
-        if "rollback_c" in unit or not economic_step_valid(unit, action):
+        if (
+            "last_known" in unit
+            or "rollback_c" in unit
+            or not economic_step_valid(unit, action)
+        ):
             return
         unit.pop("setpoint_margin_c", None)
         unit["economic_step"] = action
@@ -1015,8 +1118,15 @@ class NativeControl:
                 entity
                 for i, entity in enumerate(self.devices)
                 if entity not in self.restoring
-                and self._fresh(i)
-                and _eligible(profiles[i], self.hass.states.get(entity))
+                and (
+                    self._can_use(i, profiles[i])
+                    or (entity in self.last_known and profiles[i]["mode"] == "off")
+                )
+                and _eligible(
+                    profiles[i],
+                    self.hass.states.get(entity),
+                    standby=entity in self.last_known and profiles[i]["mode"] == "off",
+                )
             }
             if any(profile["mode"] == "other" for profile in profiles):
                 self.allowed.clear()
@@ -1044,10 +1154,19 @@ class NativeControl:
                     "blocked": bool(
                         (waiting and entity != continuation)
                         or entity not in self.allowed
+                        or (
+                            entity in self.last_known
+                            and (
+                                not profile.get("last_known")
+                                or not self._unused_report(i)
+                            )
+                        )
                         or self._paused(entity)
                     ),
                 }
-                for entity, profile in zip(self.devices, profiles, strict=True)
+                for i, (entity, profile) in enumerate(
+                    zip(self.devices, profiles, strict=True)
+                )
             ]
             rollbacks = {}
             for index, (entity, profile) in enumerate(
@@ -1176,7 +1295,10 @@ class NativeControl:
             await self._save()
             if (
                 not self.running
-                or (not rollback and not self._fresh(index))
+                or (not rollback and not self._can_use(index, profiles[index]))
+                or (
+                    profiles[index].get("last_known") and not self._unused_report(index)
+                )
                 or (
                     rollback
                     and self._rollback(index, profiles[index], dt_util.utcnow())

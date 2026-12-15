@@ -246,6 +246,8 @@ class FanControl:
         entity = parent.devices[index]
         if profile["mode"] != "heat":
             return "not_heating"
+        if entity in parent.last_known and not parent._paused(entity):
+            return "waiting_for_report"
         if entity in parent.holding and not parent._paused(entity):
             return "holding"
         if parent._paused(entity) or entity not in parent.allowed:
@@ -293,6 +295,7 @@ class FanControl:
             p = profiles[i]
             if (
                 entity in parent.allowed
+                and parent._fresh(i)
                 and not self._quiet(entity, now, trial=True)
                 and p["min_c"] + 0.1 <= p["samples"][-1][1] <= p["max_c"] - 0.1
             ):
@@ -325,7 +328,7 @@ class FanControl:
         info = self.diagnostics[entity]
         info["reason"] = owned["action"]
         age = now.timestamp() - owned["at"]
-        fresh = entity in parent.allowed
+        fresh = entity in parent.allowed and parent._fresh(i)
         room = p["samples"][-1][1] if fresh else None
         explore = owned["action"] == "explore"
         returning = (
@@ -335,7 +338,9 @@ class FanControl:
                 not fresh
                 and (
                     explore
-                    or entity not in parent.holding
+                    or (
+                        entity not in parent.holding and entity not in parent.last_known
+                    )
                     or any(p["mode"] == "other" for p in profiles)
                 )
             )
@@ -379,7 +384,12 @@ class FanControl:
         self.diagnostics = {}
         for i, entity in enumerate(parent.devices):
             reason = self._eligible(i, profiles[i], now)
-            if reason not in ("stabilizing", "observing", "holding"):
+            if reason not in (
+                "stabilizing",
+                "observing",
+                "holding",
+                "waiting_for_report",
+            ):
                 self.stable.pop(entity, None)
             self.diagnostics[entity] = {
                 "reason": reason,

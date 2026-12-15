@@ -17,6 +17,10 @@ class BackendError(Exception):
     """The endpoint is unreachable or does not speak ClimatIQ v1."""
 
 
+class _UnsupportedRequest(BackendError):
+    """The planner rejected a request before planning (HTTP 400)."""
+
+
 def suggest_url(hass: HomeAssistant) -> str:
     if "hassio" not in hass.config.components:
         return ""
@@ -62,6 +66,8 @@ async def _request(hass, url, path, payload=None, *, headers=None):
                 headers=headers,
                 allow_redirects=False,
             ) as response:
+                if response.status == 400:
+                    raise _UnsupportedRequest
                 if response.status != 200:
                     raise BackendError
                 data = await response.json()
@@ -85,7 +91,24 @@ async def control(hass, url, payload, *, mode, readback=None):
     headers = {"X-ClimatIQ-Mode": mode}
     if readback:
         headers["X-ClimatIQ-Readback"] = json.dumps([readback], allow_nan=False)
-    data = await _request(hass, url, "control", payload, headers=headers)
+    excluded = set()
+    try:
+        data = await _request(hass, url, "control", payload, headers=headers)
+    except _UnsupportedRequest:
+        # Older v1 planners reject unknown fields. Preserve fresh peers and
+        # unit indices, but exclude the carried rooms from the fallback plan.
+        units = list(payload["units"])
+        for i, unit in enumerate(units):
+            if unit.get("last_known"):
+                excluded.add(i)
+                units[i] = dict(unit, blocked=True)
+                units[i].pop("last_known")
+                units[i].pop("setpoint_margin_c", None)
+        if not excluded:
+            raise
+        data = await _request(
+            hass, url, "control", dict(payload, units=units), headers=headers
+        )
     if (
         set(data) != {"request_id", "command"}
         or data["request_id"] != payload["request_id"]
@@ -103,6 +126,7 @@ async def control(hass, url, payload, *, mode, readback=None):
         )
         or type(command["index"]) is not int
         or not 0 <= command["index"] < len(payload["units"])
+        or command["index"] in excluded
         or any(
             type(command[key]) not in (int, float) or not 16 <= command[key] <= 30
             for key in ("from_c", "to_c")

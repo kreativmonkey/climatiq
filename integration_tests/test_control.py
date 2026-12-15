@@ -106,6 +106,8 @@ def test_last_known_priority_and_no_flag_legacy(call):
         {"samples": [[300, 19]]},
         {"samples": [[0, 19]]},
         {"samples": [[1800.001, 19]]},
+        {"samples": [[900, 4.99]]},
+        {"samples": [[900, 35.01]]},
         {"samples": [[900, 19], [900, 18]]},
         {"samples": [[900, None]]},
         {"samples": [[900, True]]},

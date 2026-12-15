@@ -344,7 +344,11 @@ def control(data):
             units[-1]["economic_step"] = raw["economic_step"]
         if "last_known" in raw:
             ages = units[-1]["sample_ages"]
-            if not ages or not 300 < ages[-1] <= 1800:
+            if (
+                not ages
+                or not 300 < ages[-1] <= 1800
+                or not 5 <= units[-1]["samples"][-1][1] <= 35
+            ):
                 raise ValueError
             units[-1]["last_known"] = True
     result = {"request_id": request_id, "command": None}

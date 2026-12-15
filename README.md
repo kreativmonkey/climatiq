@@ -10,7 +10,7 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 - **You're in control.** Manual setpoint and fan changes pause heating control for 30 minutes. Switching a unit off manually prevents automatic restarts until you return control.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.13.2 · App 0.8.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.14.0 · App 0.9.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 [Feature overview](#feature-overview) · [Get started](#get-started) · [Try heating control](#try-heating-control)
 
@@ -181,7 +181,7 @@ An indoor unit near the ceiling can read warmer than a room sensor. A room below
 
 Update the app first. Under **Reconfigure**, choose a separate room sensor and set the optional range per indoor unit in 0.5 K increments from 0 to 3 K. Zero keeps the original limits. Start with **Shadow control** and review the room history before enabling any device commands. This setting also applies if you later switch to native control.
 
-ClimatIQ requires 15 minutes of stable device settings and at least five minutes of readings outside the same comfort limit with no recovery trend. It checks the device grid, hardware limits and the 16–30 °C envelope on every step. An older app keeps the original behavior. The room sensor exposes the configured range, the range used for that decision and the reason as `configured_setpoint_margin_c`, `effective_setpoint_margin_c` and `setpoint_margin_status`.
+ClimatIQ requires 15 minutes of stable device settings. With frequent reports, it also checks for at least five minutes outside the same comfort limit with no recovery trend. The rule for sensors that report on change is described below. It checks the device grid, hardware limits and the 16–30 °C envelope on every step. An older app keeps the original behavior. The room sensor exposes the configured range, the range used for that decision and the reason as `configured_setpoint_margin_c`, `effective_setpoint_margin_c` and `setpoint_margin_status`.
 
 ### What happens on restart?
 
@@ -189,7 +189,13 @@ If an indoor unit initially reports no target during setup, ClimatIQ blocks comm
 
 ### What if the room sensor stops reporting?
 
-Native heating needs a separate room sensor. When a previously valid temperature stops updating, the controller shows **Holding** from five to thirty minutes after the last report. If the configured humidity sensor belongs to the same Home Assistant device, the hold can continue for up to 45 minutes from the original temperature report. This requires at least two subsequent humidity reports at least two minutes apart with no gap over ten minutes. A detected 2 K rise at the heating unit vetoes the extension. The room sensor reports `room_sensor_quality.reason = sibling_activity` during the extension. This indicates device activity only. It keeps existing heat and defers failure rollback. It never counts silence as another measurement, raises output or starts a unit using the old value. An unavailable or suspect sensor gets no grace period. Repeated identical reports are normal in a steady room. ClimatIQ only flags a possible freeze with sustained heating demand and a sustained rise in the indoor unit’s own reading. Without independent evidence a frozen reading may go undetected.
+Native heating needs a separate room sensor. Some sensors report only when the temperature changes. ClimatIQ uses the time of the last report, even when the value hasn't changed.
+
+- **Up to 5 minutes** — the planner uses recent reports to check demand and the direction of change.
+- **Over 5 through 30 minutes** — control stays **Active**. ClimatIQ assumes the last plausible temperature observed while fresh in this session is unchanged. The room card shows its age and `room_sensor_quality.status` becomes `last_known`. If the room is outside its comfort band, a running heater can take one setpoint step in the appropriate direction, including within a configured device margin. A previous correction on that reading counts, even on another head sharing the sensor. A new report is required for another step, a start, economic preheating or a fan increase. The original timestamp stays intact and silence supplies no training data.
+- **After 30 minutes** — temperature control stops using the reading. **Holding** can preserve the settings up to minute 45 if the same physical sensor sends at least two subsequent humidity reports at least two minutes apart with gaps of at most ten minutes. The reason is `sibling_activity`. Humidity indicates device activity only.
+
+A detected 2 K rise at the heating unit during silence limits control to holding through minute 30 and prevents the extension. An unavailable or suspect sensor gets no grace period. A frozen sensor may go undetected without independent evidence.
 
 Once the sensor has failed for five minutes and any hold has expired, the controller can reverse its own confirmed increases above the room band one step at a time. This requires an unchanged device, a working app and permission to control the unit. It stops at the original target or the room band. Manual changes, loss of device availability or a restart invalidate ownership of the increase. **The device can continue heating at its last setting.** The internal sensor never silently replaces the external one.
 

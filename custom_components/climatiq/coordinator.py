@@ -25,7 +25,7 @@ from .api import BackendError, assess, check_backend, preview
 from .inference import PlantEstimator
 from .economic import compare
 from .learning import Learning
-from .quality import QualityTracker, SiblingEvidence
+from .quality import QualityTracker, SiblingEvidence, LAST_KNOWN_MAX_AGE_S
 from .planning import Planning
 from .native import NativeControl, SetpointGuard, input_snapshot, shadow_assessment
 from .thermal import ThermalModel, unavailable_forecast
@@ -87,7 +87,6 @@ VENTILATION_INPUTS = {
     "extract_temperature": ("extract_c", "temperature"),
 }
 OPTIONAL_MAX_AGE = 600
-ROOM_HOLD_S = 30 * 60
 ROOM_HOLD_WITH_ACTIVITY_S = 45 * 60
 
 
@@ -376,14 +375,22 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             return
         self.last_good_room[key] = (report, baseline, veto)
         age = (now - source.last_reported).total_seconds()
-        extended = active and not veto and age > ROOM_HOLD_S
-        limit = ROOM_HOLD_WITH_ACTIVITY_S if extended else ROOM_HOLD_S
+        extended = active and not veto and age > LAST_KNOWN_MAX_AGE_S
+        limit = ROOM_HOLD_WITH_ACTIVITY_S if extended else LAST_KNOWN_MAX_AGE_S
         if age > limit:
             self.last_good_room.pop(key, None)
             return
+        if not extended and not veto:
+            quality.update(
+                status="last_known",
+                reason="assumed_unchanged",
+                control_max_age_s=LAST_KNOWN_MAX_AGE_S,
+                weight=0.0,
+            )
+            return
         quality.update(
             status="holding",
-            reason="sibling_activity" if extended else "awaiting_temperature_report",
+            reason="sibling_activity" if extended else "internal_temperature_rise",
             hold_until_age_s=limit,
             weight=0.0,
         )
@@ -576,11 +583,24 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         ]
         if self.shadow or self.native:
             for unit, profile in zip(config["units"], profiles, strict=True):
+                quality = self.room_quality.get(unit["climate"], {})
+                if (
+                    quality.get("status") == "last_known"
+                    and profile["mode"] == "heat"
+                    and profile["samples"]
+                    and 300 < profile["samples"][-1][0] <= LAST_KNOWN_MAX_AGE_S
+                ):
+                    profile["last_known"] = True
                 if unit["climate"] in self.suspect:
                     profile["samples"] = []
                     self.samples[unit["climate"]].clear()
             if isinstance(self.native, NativeControl):
                 self.native.suspect = self.suspect.copy()
+                self.native.last_known = {
+                    k
+                    for k, q in self.room_quality.items()
+                    if q["status"] == "last_known"
+                }
                 self.native.holding = {
                     k for k, q in self.room_quality.items() if q["status"] == "holding"
                 }
@@ -711,7 +731,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                             {
                                 k: v
                                 for k, v in profile.items()
-                                if k != "setpoint_margin_c"
+                                if k not in ("setpoint_margin_c", "last_known")
                             }
                             for profile in profiles
                         ],

@@ -419,7 +419,7 @@
       const validPause = typeof pause === "string" && /^\d{4}-\d{2}-\d{2}T/.test(pause) && Number.isFinite(Date.parse(pause));
       const roomQuality = model.attrs.room_sensor_quality;
       const carriedAge = automation === "active" && roomQuality?.status === "last_known" &&
-        finite(roomQuality.age_s) && roomQuality.age_s >= 301 && roomQuality.age_s <= 1800
+        finite(roomQuality.age_s) && roomQuality.age_s > 300 && roomQuality.age_s <= 1800
         ? Math.floor(roomQuality.age_s / 60) : null;
       set("automation", `${labels.automation}: ${stateLabel}` +
         (automation === "paused" && model.attrs.resume_required ? (de ? " · Rückgabe erforderlich" : " · Resume required") :

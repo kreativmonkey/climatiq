@@ -453,9 +453,11 @@ async def test_last_known_single_real_report_allows_only_one_step(
     await refresh(hass, entry)
     assert writes == [{"entity_id": CLIMATE, "temperature": target}]
     assert requests[-1]["units"][0]["last_known"] is True
-    assert entry.runtime_data.native.status(CLIMATE) == ("active", None)
+    # All rooms wait briefly for the device to confirm a pending command.
+    assert entry.runtime_data.native.data["pending"]["entity"] == CLIMATE
     hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": target})
     await hass.async_block_till_done()
+    assert entry.runtime_data.native.status(CLIMATE) == ("active", None)
     # Expire the cooldown, but never refresh the room's physical report.
     for seconds in (0, min(1, 1800 - age), max(0, 1800 - age - 1)):
         freezer.tick(timedelta(seconds=seconds))
