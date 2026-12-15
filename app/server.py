@@ -64,6 +64,8 @@ def control_status(unit, index, command, conflict):
         return "blocked"
     if unit["mode"] != "heat":
         return "not_heating"
+    if unit.get("last_known"):
+        return "hold"  # An attested old report is not fresh trend evidence.
     ages = sorted(age for age, _ in unit["samples"] if age <= 600)
     if (
         len(ages) < 2
@@ -222,10 +224,16 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 if unit.get("economic_step") in ("advance", "return"):
                     fields["economic_step"] = unit["economic_step"]
+                if unit.get("last_known"):
+                    fields["last_known"] = "true"
                 fields["hvac"] = unit["mode"]
                 fields["sample_age_s"] = (
                     measurement(round(latest[0], 1)) if latest else "unknown"
                 )
+                if unit.get("last_known") and latest:
+                    # Preserve the actual old report age, including near the
+                    # strict 300s boundary; never present it as fresh evidence.
+                    fields["sample_age_s"] = latest[0]
                 if command and command["index"] == index:
                     fields.update(
                         from_c=measurement(command.get("from_c")),

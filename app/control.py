@@ -12,7 +12,12 @@ else:
 
 
 def _direction(unit):
-    """Require two recent distinct reports and no already recovering trend."""
+    """Use attested carry or require confirmed fresh, nonrecovering evidence."""
+    if unit.get("last_known"):
+        # HA attests this real report may be carried forward. Infer no trend
+        # and do not manufacture a fresh sample or a second observation.
+        latest = unit["samples"][-1][1]
+        return 1 if latest < unit["min_c"] else -1 if latest > unit["max_c"] else 0
     ages = unit["sample_ages"]
     if len(ages) < 2 or ages[-1] > 300:
         return 0
@@ -65,7 +70,7 @@ def _persistent_deviation(unit, direction):
 
 
 def _command(index, unit, direction):
-    """Check the local plan against fresh observations, device grid and bounds."""
+    """Check the local plan against permitted evidence, device grid and bounds."""
     if unit["blocked"] or unit["mode"] != "heat" or direction not in (-1, 1):
         return None
     if direction != _direction(unit) or not 16 <= unit["min_c"] < unit["max_c"] <= 28:
@@ -86,8 +91,8 @@ def _command(index, unit, direction):
     cap = Decimal(str(unit["max_c"] if direction > 0 else unit["min_c"]))
     if direction * (proposed - cap) > 0:
         margin = Decimal(str(unit.get("setpoint_margin_c", 0)))
-        if direction * (proposed - cap) > margin or not _persistent_deviation(
-            unit, direction
+        if direction * (proposed - cap) > margin or (
+            not unit.get("last_known") and not _persistent_deviation(unit, direction)
         ):
             return None
     return {"index": index, "from_c": float(current), "to_c": float(proposed)}
@@ -247,6 +252,10 @@ def control(data):
     Optional economic_step='advance'|'return' attests prior economy approval
     and HA ownership. It never precedes rollback/regular comfort control and
     cannot switch a device on. Return ownership/baseline is checked by HA.
+    Optional last_known=true attests a plausible Celsius report aged >300
+    through 1800 seconds, still representative according to HA. It permits
+    a single heat setpoint step without inferring trend or persistence. HA
+    owns report consumption and margin stability; fresh commands win first.
     """
     if type(data) is not dict or set(data) != {"request_id", "outdoor_c", "units"}:
         raise ValueError
@@ -269,6 +278,17 @@ def control(data):
             type(raw) is not dict
             or type(raw.get("blocked")) is not bool
             or ("allow_heat_start" in raw and type(raw["allow_heat_start"]) is not bool)
+            or ("last_known" in raw and raw["last_known"] is not True)
+            or (
+                "last_known" in raw
+                and (
+                    raw.get("mode") != "heat"
+                    or any(
+                        key in raw
+                        for key in ("economic_step", "allow_heat_start", "rollback_c")
+                    )
+                )
+            )
             or (
                 "economic_step" in raw
                 and (
@@ -295,6 +315,7 @@ def control(data):
                         "allow_heat_start",
                         "rollback_c",
                         "economic_step",
+                        "last_known",
                     )
                 }
             )
@@ -321,6 +342,11 @@ def control(data):
             units[-1]["setpoint_margin_c"] = margin
         if "economic_step" in raw:
             units[-1]["economic_step"] = raw["economic_step"]
+        if "last_known" in raw:
+            ages = units[-1]["sample_ages"]
+            if not ages or not 300 < ages[-1] <= 1800:
+                raise ValueError
+            units[-1]["last_known"] = True
     result = {"request_id": request_id, "command": None}
     if any(unit["mode"] not in ("heat", "off") for unit in units):
         return result
@@ -347,7 +373,10 @@ def control(data):
                 candidates.append((unit["min_c"] - latest, index, 2))
         elif latest > unit["max_c"]:
             candidates.append((latest - unit["max_c"], index, -1))
-    for _, index, direction in sorted(candidates, key=lambda item: -item[0]):
+    for _, index, direction in sorted(
+        candidates,
+        key=lambda item: (units[item[1]].get("last_known", False), -item[0]),
+    ):
         command = (
             _heat_start_command(index, units[index])
             if direction == 2
