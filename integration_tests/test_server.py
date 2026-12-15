@@ -128,7 +128,7 @@ def test_invalid_schema(endpoint, bad):
         b"[" * 1100,
     ],
 )
-@pytest.mark.parametrize("path", ["/v1/assess", "/v1/preview"])
+@pytest.mark.parametrize("path", ["/v1/assess", "/v1/preview", "/v1/fan"])
 def test_invalid_json(endpoint, body, path):
     assert request(endpoint, body, path=path)[0] == 400
 
@@ -144,7 +144,7 @@ def test_invalid_json(endpoint, body, path):
         ({"Transfer-Encoding": "chunked"}, 400),
     ],
 )
-@pytest.mark.parametrize("path", ["/v1/assess", "/v1/preview"])
+@pytest.mark.parametrize("path", ["/v1/assess", "/v1/preview", "/v1/fan"])
 def test_headers(endpoint, headers, status, path):
     assert request(endpoint, b"{}", headers=headers, path=path)[0] == status
 
@@ -157,10 +157,11 @@ def test_headers(endpoint, headers, status, path):
         ("Content-Length: 20\r\nContent-Type: application/json\r\n", b"{}", 400),
     ],
 )
-def test_raw_framing(endpoint, headers, body, status):
+@pytest.mark.parametrize("path", ["/v1/assess", "/v1/fan"])
+def test_raw_framing(endpoint, headers, body, status, path):
     with socket.create_connection(endpoint, timeout=3) as sock:
         sock.sendall(
-            b"POST /v1/assess HTTP/1.1\r\nHost: local\r\n"
+            f"POST {path} HTTP/1.1\r\nHost: local\r\n".encode()
             + headers.encode()
             + b"\r\n"
             + body
@@ -184,12 +185,15 @@ def test_routes_emit_redacted_errors(endpoint, capsys):
     assert "request_rejected http=400" in err
 
 
-def test_body_timeout(endpoint, monkeypatch):
+@pytest.mark.parametrize("path", ["/v1/assess", "/v1/fan"])
+def test_body_timeout(endpoint, monkeypatch, path):
     monkeypatch.setattr(server, "TIMEOUT", 0.1)
     with socket.create_connection(endpoint, timeout=3) as sock:
         sock.sendall(
-            b"POST /v1/assess HTTP/1.1\r\nHost: local\r\n"
-            b"Content-Type: application/json\r\nContent-Length: 20\r\n\r\n{"
+            (
+                f"POST {path} HTTP/1.1\r\nHost: local\r\n"
+                "Content-Type: application/json\r\nContent-Length: 20\r\n\r\n{"
+            ).encode()
         )
         response = http.client.HTTPResponse(sock)
         response.begin()
@@ -479,6 +483,10 @@ def test_preview_standalone_import(tmp_path):
     with ZipFile(archive, "w") as bundle:
         for name in APP:
             bundle.write(ROOT / "app" / name, "climatiq/" + name)
+        # Packaging is integrated separately; exercise the new Docker sibling
+        # import now without changing the packaging manifest in this task.
+        if "fan.py" not in APP:
+            bundle.write(ROOT / "app/fan.py", "climatiq/fan.py")
     with ZipFile(archive) as bundle:
         bundle.extractall(tmp_path)
     directory = tmp_path / "climatiq"
@@ -895,3 +903,158 @@ def test_http_economy(endpoint, capsys):
     assert "saving_eur=" in capsys.readouterr().err
     data["units"][0]["climate"] = "climate.private"
     assert request(endpoint, json.dumps(data), path="/v1/economy")[0] == 400
+
+
+def fan_payload(**changes):
+    return {
+        "min_c": 21.5,
+        "max_c": 22.5,
+        "setpoint_c": 24,
+        "samples": [[900, 21], [600, 21], [300, 21], [0, 21]],
+        "assist": True,
+        "explore": False,
+        **changes,
+    }
+
+
+def test_http_fan_real_planner_and_private_summary(endpoint, capsys):
+    data = fan_payload()
+    capsys.readouterr()
+    expected = server.fan_plan(copy.deepcopy(data))
+    assert expected["action"] == "assist"
+    assert set(expected) == {"action", "reason"}
+    assert re.fullmatch(r"[a-z]+(?:_[a-z]+)*", expected["reason"])
+    for _ in range(2):
+        assert request(endpoint, json.dumps(data), path="/v1/fan") == (200, expected)
+    out, err = capsys.readouterr()
+    assert out == ""
+    lines = err.splitlines()
+    assert len(lines) == 2
+    for line in lines:
+        assert re.fullmatch(
+            r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ fan action=assist reason="
+            + expected["reason"],
+            line,
+        )
+
+
+@pytest.mark.parametrize("action", ["assist", "explore", "hold"])
+def test_http_fan_dispatch_preserves_exact_response(endpoint, monkeypatch, action):
+    calls = []
+    result = {"action": action, "reason": "synthetic_reason"}
+
+    def plan(data):
+        calls.append(data)
+        return result
+
+    monkeypatch.setattr(server, "fan_plan", plan)
+    data = fan_payload()
+    assert request(endpoint, json.dumps(data), path="/v1/fan") == (200, result)
+    assert calls == [data]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"min_c": None},
+        {"min_c": True},
+        {"max_c": "22.5"},
+        {"min_c": 22.5},
+        {"setpoint_c": None},
+        {"setpoint_c": False},
+        {"setpoint_c": float("inf")},
+        {"assist": 1},
+        {"assist": None},
+        {"explore": "false"},
+        {"explore": None},
+        {"samples": None},
+        {"samples": [[0, True]]},
+        {"samples": [[False, 21]]},
+        {"samples": [[-1, 21]]},
+        {"samples": [[3601, 21]]},
+        {"samples": [[0, None]]},
+        {"samples": [[0, 21, 22]]},
+        {"samples": [[0, 21], [0, 21]]},
+        {"samples": [[0, 21], [300, 21]]},
+        {"samples": [[i, 21] for i in range(240, -1, -1)]},
+        {"entity_id": "climate.private_synthetic"},
+    ],
+)
+def test_http_fan_rejects_malformed_without_payload_logs(endpoint, capsys, changes):
+    capsys.readouterr()
+    assert request(endpoint, json.dumps(fan_payload(**changes)), path="/v1/fan") == (
+        400,
+        {"error": "request_rejected"},
+    )
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ request_rejected http=400\n", err
+    )
+
+
+@pytest.mark.parametrize("data", [None, [], {}, True])
+def test_http_fan_requires_exact_root(endpoint, data):
+    assert request(endpoint, json.dumps(data), path="/v1/fan")[0] == 400
+
+
+@pytest.mark.parametrize("field", list(fan_payload()))
+def test_http_fan_requires_all_fields(endpoint, field):
+    data = fan_payload()
+    del data[field]
+    assert request(endpoint, json.dumps(data), path="/v1/fan")[0] == 400
+
+
+def test_http_fan_get_is_not_supported(endpoint):
+    assert request(endpoint, method="GET", path="/v1/fan")[0] == 404
+
+
+def test_http_fan_accepts_maximum_sample_count(endpoint):
+    data = fan_payload(samples=[[age, 21] for age in range(3585, -1, -15)])
+    assert len(data["samples"]) == 240
+    assert request(endpoint, json.dumps(data), path="/v1/fan") == (
+        200,
+        server.fan_plan(data),
+    )
+
+
+@pytest.mark.parametrize(
+    "changes,action",
+    [
+        ({"assist": False}, "hold"),
+        (
+            {
+                "assist": False,
+                "explore": True,
+                "samples": [[900, 21.75], [600, 21.75], [300, 21.75], [0, 21.75]],
+            },
+            "explore",
+        ),
+        ({"samples": [[1200, 21], [900, 21], [600, 21], [301, 21]]}, "hold"),
+    ],
+)
+def test_http_fan_real_hold_and_explore(endpoint, changes, action):
+    data = fan_payload(**changes)
+    status, result = request(endpoint, json.dumps(data), path="/v1/fan")
+    assert status == 200
+    assert result == server.fan_plan(data)
+    assert result["action"] == action
+
+
+def test_fan_docker_sibling_import():
+    data = fan_payload()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json,sys,server; print(json.dumps(server.fan_plan(json.load(sys.stdin))))",
+        ],
+        cwd=Path(server.__file__).parent,
+        env={"PYTHONDONTWRITEBYTECODE": "1"},
+        input=json.dumps(data),
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == server.fan_plan(data)
