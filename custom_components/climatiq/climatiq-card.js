@@ -576,6 +576,7 @@
           .activity dt,.activity dd {margin:0;overflow-wrap:anywhere}
           .activity dd {text-align:end;color:var(--primary-text-color)}
           .activity .projection {font-weight:500;color:var(--primary-text-color);font-variant-numeric:tabular-nums}
+          .activity summary {cursor:pointer;padding:8px 0;font-size:.82rem}
           .power {display:flex;justify-content:space-between;align-items:baseline;gap:12px}
           .power strong {font-variant-numeric:tabular-nums}
           table {width:100%;border-collapse:collapse;table-layout:fixed;margin-top:8px;font-size:.875rem}
@@ -602,9 +603,12 @@
               <dt id="defrostLabel"></dt><dd id="defrostState"></dd>
             </dl>
             <div class="projection" id="defrostProjection"></div>
-            <small id="activityCaveat"></small>
-            <small id="activityStats"></small>
             <small id="activityHumidity"></small>
+            <details id="activityDetails">
+              <summary id="activityMore"></summary>
+              <small id="activityCaveat"></small>
+              <small id="activityStats"></small>
+            </details>
           </section>
           <section class="metrics meta" id="metrics" aria-labelledby="metricsTitle" hidden>
             <h3 id="metricsTitle"></h3>
@@ -722,16 +726,16 @@
           title:"Anlagenaktivität", compressor:"Verdichter", defrost:"Abtauung",
           running:"Läuft", idle:"Ruht", uncertain:"Unklar", active:"Aktiv", inactive:"Inaktiv", possible:"Möglich",
           sensor:"gemessen", frequency:"aus Frequenz abgeleitet", power:"aus Leistung abgeleitet", unknown:"Quelle unbekannt",
-          projection:"Erwartete Abtauungen nächste Stunde", caveat:"Projektion bei unveränderten Bedingungen, keine Wahrscheinlichkeit oder genaue Zeitangabe.",
+          projection:"Erwartete Abtauungen nächste Stunde", caveat:"Schätzung bei unveränderten Bedingungen. Der Laufanteil bezieht sich auf die letzte Stunde. Die Zähler starten beim Neuladen.",
           observation:"Beobachtet", duty:"Laufanteil", starts:"Abgeleitete Starts", cycles:"Abgeleitete vollständige Kurzzyklen",
-          humidity:"Außenfeuchte fehlt: gesättigte Luft angenommen.", unavailable:"Anlagendaten nicht verfügbar."
+          humidity:"Ohne Außenfeuchte wird gesättigte Luft angenommen.", unavailable:"Anlagendaten nicht verfügbar."
         } : {
           title:"Plant activity", compressor:"Compressor", defrost:"Defrost",
           running:"Running", idle:"Idle", uncertain:"Uncertain", active:"Active", inactive:"Inactive", possible:"Possible",
           sensor:"measured", frequency:"inferred from frequency", power:"inferred from power", unknown:"unknown source",
-          projection:"Expected defrost events next hour", caveat:"Projection with unchanged conditions, not a probability or an exact time.",
+          projection:"Expected defrost events next hour", caveat:"Projection with unchanged conditions using the past hour's duty cycle. Counters reset on reload.",
           observation:"Observed", duty:"Duty", starts:"Inferred starts", cycles:"Inferred complete short cycles",
-          humidity:"Outdoor humidity missing: saturated air assumed.", unavailable:"Plant data unavailable."
+          humidity:"Without outdoor humidity, saturated air is assumed.", unavailable:"Plant data unavailable."
         };
         const state = (key, allowed) => allowed.includes(data[key]) ? labels[data[key]] : labels.uncertain;
         const source = (key, allowed) => allowed.includes(data[key]) ? labels[data[key]] : labels.unknown;
@@ -743,7 +747,13 @@
         write("defrostLabel", labels.defrost);
         write("compressor", `${state("compressor_state", ["running", "idle"])} · ${source("compressor_source", ["sensor", "frequency", "power"])}`);
         write("defrostState", `${state("defrost_state", ["active", "inactive", "possible"])} · ${source("defrost_source", ["sensor", "power"])}`);
-        write("defrostProjection", `${labels.projection}: ${nonnegative(data.expected_defrost_next_hour)}`);
+        const weatherOnly = !finite(data.expected_defrost_next_hour) && heating &&
+          finite(data.defrost_per_hour) && data.defrost_per_hour >= 0;
+        write("defrostProjection", !valid ? labels.unavailable : weatherOnly
+          ? `${TEXT[de ? "de" : "en"].defrost}: ${number(data.defrost_per_hour)}`
+          : `${labels.projection}: ${nonnegative(data.expected_defrost_next_hour)}`);
+        element("activityDetails").hidden = !valid;
+        write("activityMore", de ? "Laufzeit und Schätzgrundlage" : "Runtime and estimate details");
         write("activityCaveat", valid ? labels.caveat : labels.unavailable);
         const duty = finite(data.duty_fraction) && data.duty_fraction >= 0 && data.duty_fraction <= 1
           ? number(data.duty_fraction * 100) + " %" : "—";
@@ -751,7 +761,7 @@
           `${labels.starts}: ${count(data.estimated_starts)} · ${labels.cycles}: ${count(data.estimated_short_cycles)}`);
         element("activityStats").hidden = !valid;
         write("activityHumidity", data.humidity_known === false ? labels.humidity : "");
-        element("activityHumidity").hidden = data.humidity_known !== false;
+        element("activityHumidity").hidden = data.humidity_known !== false || !(weatherOnly || finite(data.expected_defrost_next_hour));
       } else if (this._config.show_defrost !== false && !activities.length && heating && finite(attrs.defrost_per_hour) && attrs.defrost_per_hour >= 0) {
         const labels = TEXT[de ? "de" : "en"];
         element("estimate").hidden = false;

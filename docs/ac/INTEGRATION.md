@@ -1,4 +1,4 @@
-# ClimatIQ für Home Assistant · Integration 0.6.0 · App 0.3.1
+# ClimatIQ für Home Assistant · Integration 0.7.0 · App 0.3.1
 
 Die Einrichtung aktiviert zunächst nur die Komfortbewertung. Optional gibt es eine schaltfreie Heizvorschau und eine separat freizugebende Heizregelung. Die App berechnet und validiert Heizschritte. Ausschließlich die HA-Integration sendet Stellbefehle. Ein HA-Token wird nicht benötigt. Mit der Raumkarte kannst du außerdem eine Empfindung melden, den Gerätesollwert ändern oder eine Handpause beenden.
 
@@ -40,7 +40,17 @@ Für eine einzelne Anlagenkarte stattdessen `type: custom:climatiq-system-card` 
 
 **Heizvorschau.** Die optionale Vorschau berechnet pro Abruf einen einzelnen Schritt des Raumreglers. Als Ziel dient die Mitte des Komfortbereichs. Sie nutzt aktuelle Messungen, Gerätegrenzen und das gemeldete Raster. Bei Kühlung oder unklarem Betriebsmodus eines Innengeräts wird die Heizvorschau der ganzen Anlage gesperrt. Die Vorschau schaltet nichts, hat keinen dauerhaften Lernstand und kann vom laufenden Regler mit Zeitplan, bestätigten Stellschritten und individuellen Grenzen abweichen.
 
-Die Abtauschätzung gilt für das Außengerät. Bei Multi-Split erscheint sie nur auf der Anlagenkarte. Eine einzelne Single-Split-Raumkarte kann die Schätzung ebenfalls anzeigen. Das automatisch erzeugte Dashboard zeigt sie einmal pro Anlage. Ohne Temperatur keine Schätzung, ohne Feuchtemessung konservative Annahme. Der Ansatz berücksichtigt keine tatsächliche Verdichterlaufzeit. `show_defrost: false` blendet den Hinweis aus, `show_metrics: false` den Verbrauchsbereich der Anlagenkarte.
+Die kompakten Raumkarten öffnen per Antippen den Dialog. Sie brauchen keine zusätzliche Mushroom-Installation. Das Kartenmodul erhält bei jeder Inhaltsänderung eine neue Adresse. Bereits geöffnete Dashboards nach einem Update einmal neu laden.
+
+## Verdichter und Abtauung
+
+Bei Multi-Split gilt die Schätzung einmal pro Außengerät. Single-Split kann die wetterabhängige Rate zusätzlich auf der Raumkarte anzeigen. Im visuellen Editor lässt sich die Anzeige ausblenden. `show_defrost: false` verbirgt die Aktivität, `show_metrics: false` die Verbrauchstabelle.
+
+Ohne Verdichtersensor wählt man die **elektrische Leistung der gesamten Anlage**. Ein gemeinsamer Hauszähler verfälscht das Ergebnis. ClimatIQ lernt die Ruhe- und Betriebsleistung beim Umschalten oder aus wiederholten, klar getrennten Tiefphasen im Heizbetrieb. Es gibt keine feste Wattgrenze. Bei gleichbleibender Leistung, fehlender Kalibrierung, gemischten Betriebsarten oder zu alten Leistungsdaten bleibt die Schätzung offen. Ein echtes Betriebssignal hat Vorrang vor Frequenz und Leistung.
+
+Bei passendem Wetter und mindestens zehn Minuten Laufzeit kann ein kurzer Leistungseinbruch auf eine Abtauung hindeuten. Die Schätzung gilt höchstens fünf Minuten. Modulation oder eine Abschaltung können ähnlich aussehen. Nur ein direktes Abtausignal bestätigt das Ereignis. Der Aktivitätssensor hält Schätzwerte und ihre Herkunft getrennt von den gemessenen Zählern. Die Kalibrierung und die Zähler beginnen beim Laden neu.
+
+Die wetterabhängige Rate gilt je Verdichterlaufstunde. Ohne Außenfeuchte wird gesättigte Luft angenommen. Bei mindestens 45 verwertbaren Minuten in der letzten Stunde multipliziert ClimatIQ die Rate mit dem beobachteten Laufanteil. Das ergibt die **erwartete Anzahl für die nächste Stunde** bei gleichbleibendem Wetter und Betrieb. Die Zahl ist keine Prozentangabe. Das Verfahren kennt weder den nächsten Abtauzeitpunkt noch die Wetterentwicklung. Bei ungenügender Datenlage bleibt die Rate je Laufstunde separat verfügbar, sofern aktuelle Wetterdaten vorliegen. Die Schätzung hat keinen Einfluss auf Stellbefehle.
 
 ## Verbrauch und Heizgradtage pro Anlage
 
@@ -58,7 +68,7 @@ Im Abschnitt **Lüftung und Verdichter** sind alle Eingänge optional. Für die 
 
 Bei bestätigten Temperaturmeldungen zählt pro Raum, lokalem Kalendertag und festem Dreistundenfenster die letzte Stimme. Für dasselbe Komfortband werden bis zu 60 Tage berücksichtigt. Nach mindestens drei Tagen kann eine Mehrheit von mindestens 75 % eine Verschiebung um bis zu 0,5 K gegenüber der Bandmitte vorschlagen. Der Vorschlag bleibt innerhalb der Grenzen. Lüfteränderungen, Lärm und Zugluft zählen nicht als Temperaturwunsch. Unter **Komfortlernen und Prognose** lässt sich die letzte Meldung entfernen. Die Aktion `climatiq.reset_comfort` löscht den Verlauf des gewählten Raums dauerhaft. Bei automatisierten Aufrufen von `climatiq.feedback` die Bestätigung ausgeschaltet lassen.
 
-Starts, Laufzeit und Kurztakte benötigen ein echtes binäres Verdichtersignal. Die Abtaudauer benötigt ein eigenes binäres Signal. Eine Frequenzmessung in Hz kann unabhängig davon angezeigt werden. Die Zähler beginnen beim Laden der Anlage neu. Unterbrechungen zählen nicht als Laufzeit. Ein Kurztakt benötigt einen beobachteten Start und Stopp unterhalb der konfigurierten Dauer. Bei 14 Minuten Betrieb und einer Grenze von 10 Minuten zählen 4 Minuten zur Laufzeit oberhalb der Kurztaktgrenze. Das allein belegt keine gleichmäßige Verdichterleistung. Alle Auswertungen bleiben von der Gerätesteuerung getrennt.
+Gemessene Starts, Laufzeit und Kurztakte benötigen ein echtes binäres Verdichtersignal. Die gemessene Abtaudauer benötigt ein eigenes binäres Signal. Eine Frequenzmessung in Hz kann unabhängig davon angezeigt werden. Unterbrechungen zählen nicht als Laufzeit. Ein Kurztakt benötigt einen beobachteten Start und Stopp unterhalb der konfigurierten Dauer. Bei 14 Minuten Betrieb und einer Grenze von 10 Minuten zählen 4 Minuten zur Laufzeit oberhalb der Kurztaktgrenze. Das allein belegt keine gleichmäßige Verdichterleistung.
 
 ## Beobachten und vergleichen
 

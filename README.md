@@ -10,7 +10,7 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 - **You're in control.** Manual changes pause native heating control for 30 minutes. Resume earlier from the room card.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.6.0 · App 0.3.1** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.7.0 · App 0.3.1** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 ## Get started
 
@@ -82,6 +82,21 @@ Open a room and expand **Comfort learning and forecast**. Suggestions stay insid
 - **Optional measurements.** Under **Ventilation and compressor**, add any available airflow, supply and extract temperature sensors. Use the actual outdoor unit's running and defrost signals for starts, runtime and defrost duration. A frequency sensor in Hz adds a separate measurement. Indoor unit heating mode alone cannot establish that the compressor is running.
 
 Compressor counters cover the current integration session. A short cycle requires both a measured start and stop within the configured threshold (default 10 minutes). Runtime beyond the threshold counts only the excess minutes of each observed interval. Unknown periods add no time or starts. A reload or restart resets these counters.
+
+## Can I estimate defrost without a compressor sensor?
+
+Yes. The **system card** covers one outdoor unit, including all its indoor units. The integration loads the compact room tiles and their visual editors itself. After an update, reload any open dashboard once to pick up the new card module. No Mushroom installation is required.
+
+| Available data | What ClimatIQ can show |
+| --- | --- |
+| Outdoor temperature | A weather-based estimate of defrost events **per compressor running hour**. Outdoor humidity refines the estimate. Missing humidity assumes saturated air. |
+| Dedicated AC power meter | Estimated compressor activity after observing distinct idle and operating levels. When all heads stay in heating mode, repeated low-power periods can establish the idle level. A constant reading is insufficient. |
+| Power and outdoor conditions | A short power dip following sustained heating can indicate **possible** defrost. Modulation and ordinary stops can look similar. |
+| Optional hardware signals | A running signal takes priority over frequency, then power. A defrost signal takes priority over pattern recognition. Measured totals stay separate. |
+
+With at least 45 minutes of usable activity in the last hour, the system projects the next hour under unchanged conditions. For example, 0.4 events per running hour at 50% duty gives **0.2 expected events**. This number gives neither an exact start time nor a calibrated probability. The estimate uses current weather and recent runtime. It does not call a weather forecast service or change heating commands.
+
+The activity sensor exposes the data sources, observation time, duty fraction and estimated starts and short cycles. Reloading the integration resets calibration and counts. Check the meter covers only this AC system. Compare estimates with actual device telemetry where available before using them to draw conclusions about efficiency.
 
 ## Compare the planner with your current controller
 

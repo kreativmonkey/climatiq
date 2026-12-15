@@ -17,6 +17,7 @@ INTEGRATION = (
     "comfort.py",
     "thermal.py",
     "monitoring.py",
+    "inference.py",
     "native.py",
     "metrics.py",
     "performance.py",

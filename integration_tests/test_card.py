@@ -1073,6 +1073,8 @@ def test_plant_activity_sources_and_projected_number(
         "0,29" if de else "0.29"
     )
     assert "%" not in overview.locator("#defrostProjection").inner_text()
+    expect(overview.locator("#activityStats")).not_to_be_visible()
+    overview.locator("#activityMore").click()
     expect(overview.locator("#activityCaveat")).to_contain_text(
         "unveränderten Bedingungen" if de else "unchanged conditions"
     )
@@ -1127,6 +1129,7 @@ def test_plant_activity_measured_states_and_unknown_counts(
         states[defrost][0 if de else 1]
     )
     expect(overview.locator("#defrostProjection")).to_contain_text("—")
+    overview.locator("#activityMore").click()
     expect(overview.locator("#activityStats")).to_contain_text(
         "Kurzzyklen: —" if de else "short cycles: —"
     )
@@ -1151,7 +1154,9 @@ def test_unavailable_plant_activity_suppresses_stale_data_and_rate_fallback(
     plant_activity(page, data, state=state)
     expect(overview.locator("#compressor")).to_contain_text("Unklar")
     expect(overview.locator("#defrostState")).to_contain_text("Unklar")
-    expect(overview.locator("#defrostProjection")).to_contain_text("—")
+    expect(overview.locator("#defrostProjection")).to_contain_text(
+        "Anlagendaten nicht verfügbar"
+    )
     expect(overview.locator("#estimate")).not_to_be_visible()
     expect(overview.locator("#activityStats")).not_to_be_visible()
     expect(overview.locator("#activityHumidity")).not_to_be_visible()
@@ -1209,4 +1214,5 @@ def test_plant_activity_rejects_invalid_projection_values(page, value):
     )
     expect(overview.locator("#defrostProjection")).to_contain_text("—")
     expect(overview.locator("#compressor")).to_have_text("Unklar · Quelle unbekannt")
+    overview.locator("#activityMore").click()
     expect(overview.locator("#activityStats")).to_contain_text("Starts: —")
