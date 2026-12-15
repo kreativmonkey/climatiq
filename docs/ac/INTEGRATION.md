@@ -1,4 +1,4 @@
-# ClimatIQ für Home Assistant · Integration 0.8.0 · App 0.4.0
+# ClimatIQ für Home Assistant · Integration 0.9.0 · App 0.4.1
 
 Die Einrichtung aktiviert zunächst nur die Komfortbewertung. Optional gibt es eine schaltfreie Heizvorschau und eine separat freizugebende Heizregelung. Die App berechnet und validiert Heizschritte. Ausschließlich die HA-Integration sendet Stellbefehle. Ein HA-Token wird nicht benötigt. Mit der Raumkarte kannst du außerdem eine Empfindung melden, den Gerätesollwert ändern oder eine Handpause beenden.
 
@@ -64,6 +64,10 @@ Für Vergleiche über mehrere vollständige Heiztage die Summe der kWh durch die
 
 ## Lernen und zusätzliche Sensoren
 
+Der Diagnosesensor **Lüftungsmesswerte** erscheint pro Anlage, sobald mindestens ein Lüftungsfühler konfiguriert ist. Zuluft strömt zu den Räumen. Abluft kommt aus den Räumen und wird vor der Wärmerückgewinnung gemessen. Fortluft nach dem Wärmetauscher, Außenluft und die Abluft einer Brauchwasserwärmepumpe haben andere Messorte. Volumenstrom und Temperaturen müssen zur selben Lüftungsanlage gehören.
+
+Unter `sources` stehen die ausgewählten Entitäten. `source_status` zeigt je Quelle an, ob sie aktuell, veraltet, ungültig, ausgefallen oder nicht konfiguriert ist. Nach zehn Minuten ohne Meldung fällt der betreffende Wert aus dem Modell. `supply_minus_extract_k` enthält die Differenz Zuluft minus Abluft in Kelvin, sofern beide vorliegen. Das gemeinsame Lüftungsmerkmal erfordert zusätzlich den Volumenstrom.
+
 Im Abschnitt **Lüftung und Verdichter** sind alle Eingänge optional. Für die Lüftung sind Volumenstrom, Zuluft und Abluft einzeln auswählbar. Je Raum lässt sich zusätzlich die relative Feuchte angeben. Die Integration beobachtet die Raumtemperatur in Fünfminutenintervallen. Sie prüft Prognosen nach 30 und 60 Minuten gegen die tatsächlich gemessene Temperatur, bevor sie mit dem Ergebnis weiterlernt. In `thermal_quality` stehen die mittleren absoluten Fehler der letzten bis zu 96 getrennten Prüfzeitfenster je Horizont. Nach mindestens 48 Trainingsbeispielen und 12 Prüfzeitfenstern muss ein Modell den Vergleichsfehler um mehr als 2 % senken. Andernfalls bleibt die aktuelle Temperatur die Vergleichsprognose. Der Dialog zeigt nur die besser bewerteten Modellprognosen. Der Modellzustand liegt im Arbeitsspeicher und beginnt nach einem Neuladen neu.
 
 Bei bestätigten Temperaturmeldungen zählt pro Raum, lokalem Kalendertag und festem Dreistundenfenster die letzte Stimme. Für dasselbe Komfortband werden bis zu 60 Tage berücksichtigt. Nach mindestens drei Tagen kann eine Mehrheit von mindestens 75 % eine Verschiebung um bis zu 0,5 K gegenüber der Bandmitte vorschlagen. Der Vorschlag bleibt innerhalb der Grenzen. Lüfteränderungen, Lärm und Zugluft zählen nicht als Temperaturwunsch. Unter **Komfortlernen und Prognose** lässt sich die letzte Meldung entfernen. Die Aktion `climatiq.reset_comfort` löscht den Verlauf des gewählten Raums dauerhaft. Bei automatisierten Aufrufen von `climatiq.feedback` die Bestätigung ausgeschaltet lassen.
@@ -80,7 +84,7 @@ Im Komfortsensor stehen der konfigurierte und der für die aktuelle Entscheidung
 
 ## Beobachten und vergleichen
 
-Bei der Einrichtung oder unter **Neu konfigurieren** den **Schattenbetrieb** auswählen. Native Regelung ausschalten und den AppDaemon-Statussensor leer lassen. Der vorhandene Regler bleibt zuständig. ClimatIQ fragt alle 30 Sekunden die Heizentscheidung der App ab. Der Schattenbetrieb erzeugt keine Stellbefehle und sperrt Plus, Minus und Rückgabe auf der Karte. Komfortrückmeldungen bleiben verfügbar.
+Bei der Einrichtung oder unter **Neu konfigurieren** den **Schattenbetrieb** auswählen. Native Regelung ausschalten. Der vorhandene Regler bleibt zuständig. ClimatIQ fragt alle 30 Sekunden die Heizentscheidung der App ab. Der Schattenbetrieb erzeugt keine Stellbefehle und sperrt Plus, Minus und Rückgabe auf der Karte. Komfortrückmeldungen bleiben verfügbar.
 
 Die Attribute des Komfortsensors zeigen den beobachteten Sollwert (`shadow_observed_c`), den vorgeschlagenen neuen Wert (`shadow_setpoint_c`), die Änderung mit Vorzeichen (`shadow_step_c`) und die wirksame Schrittweite (`control_step_c`). Der Status `waiting` bedeutet, dass weitere Messungen fehlen. `blocked` steht für ein gesperrtes Gerät, zum Beispiel bei ausgeschalteter Heizung oder veraltetem Raumfühler. Bei `hold` ist für dieses Gerät kein Schritt vorgesehen. `proposed` zeigt einen Vorschlag, `unavailable` eine fehlende oder verworfene Antwort. Die Vorschläge sind Momentaufnahmen. Gerätebestätigungen, manuelle Pausen und die Wartezeit nach einem Befehl werden hier nicht simuliert.
 
@@ -88,7 +92,7 @@ Die Attribute des Komfortsensors zeigen den beobachteten Sollwert (`shadow_obser
 
 ## Optionale native Heizregelung
 
-Unter **Neu konfigurieren** die native Heizregelung aktivieren, den AppDaemon-Statussensor leer lassen und abschließend bestätigen, dass alle anderen Regler für diese Geräte deaktiviert sind. Erforderlich sind HA und Geräte in °C, externe Raumtemperatursensoren mit gültigen °C-Werten, Komfortgrenzen zwischen 16 und 28 °C sowie Geräte mit Einzeltemperatur, gemeldeten Grenzen und 0,5- oder 1-Grad-Raster.
+Unter **Neu konfigurieren** die native Heizregelung aktivieren und abschließend bestätigen, dass alle anderen Regler für diese Geräte deaktiviert sind. Erforderlich sind HA und Geräte in °C, externe Raumtemperatursensoren mit gültigen °C-Werten, Komfortgrenzen zwischen 16 und 28 °C sowie Geräte mit Einzeltemperatur, gemeldeten Grenzen und 0,5- oder 1-Grad-Raster.
 
 Die App plant je Abruf höchstens einen Sollwertschritt für die gesamte Anlage. Bei mehreren geeigneten Geräten hat die größte Abweichung Vorrang. Die Messwerte müssen mindestens 60 Sekunden auseinanderliegen und innerhalb der letzten zehn Minuten erfasst worden sein. Der jüngste darf höchstens fünf Minuten alt sein. Steigt die Temperatur bereits in Richtung Komfortbereich oder fällt sie entsprechend, wartet die Regelung. Sie erhöht den Sollwert höchstens bis zur oberen Komfortgrenze und senkt ihn höchstens bis zur unteren. Die HA-Integration verwaltet Pausen, Zustand und Gerätebestätigung, prüft die Antwort erneut und leitet ausschließlich `climate.set_temperature` weiter. Zwischen Stellversuchen liegen mindestens 15 Minuten. Die Regelung startet keine ausgeschalteten Geräte und ändert weder Betriebsart noch Lüfter. Kühlung oder ein unklarer Betriebsmodus eines Geräts sperrt Heizschritte für die gesamte Anlage. Bei fehlenden Voraussetzungen oder Backend-Ausfall erfolgen keine neuen Stellbefehle.
 
@@ -96,15 +100,11 @@ Ein erkannter Handeingriff an Betriebsart, Sollwert oder Lüfter pausiert das be
 
 Die bestehende Heizvorschau bleibt separat aktivierbar und schaltet auch bei eingeschalteter nativer Regelung selbst nichts. Ihr Vorschlag ist keine Ausführungsbestätigung.
 
-## Migration von der AppDaemon-Brücke
-
-Die Kopplung an einen vorhandenen AppDaemon-Ausführer dient der Migration bestehender Anlagen und wird für die native Regelung nicht benötigt. Beide dürfen dieselben Geräte nicht gleichzeitig regeln. Für die Brücke je Kopf `comfort_sensor` explizit auf den ClimatIQ-Komfortsensor setzen und unter **Neu konfigurieren** den passenden Statussensor auswählen. Mehrere Anlagen benötigen getrennte Ausführer mit eigenen Status-, Modus- und Szenen-IDs sowie Zustandsdateien und Protokollen.
-
-„Zurück zur Automatik“ gibt beim kompatiblen Ausführer nur die identische aktive Pause unter einem gültigen Experimentplan außerhalb der Wartung frei. Schutzfristen bleiben erhalten. Der nächste reguläre Zyklus entscheidet über Stellbefehle. Bei fehlender Bestätigung nach zehn Sekunden den aktualisierten Status prüfen. Vor dem Wechsel zur nativen Regelung den externen Ausführer stoppen und die Statuskopplung lösen. Das Entfernen der Integration allein stoppt keinen externen Regler.
+Ältere Einträge mit externer Statuskopplung unter **Neu konfigurieren** prüfen. Die frühere Übergabe an einen externen Regler entfällt. Ein Update oder das Entfernen der Integration beendet keine andere Steuerung.
 
 ## Betrieb und Entfernen
 
-Alle 30 Sekunden erfolgt eine Bewertung je Anlage. Bei einem Ausfall wird der Komfortsensor nicht verfügbar. Nach wiederhergestellter Verbindung aktualisiert sich der Zustand. Unter **Neu konfigurieren** zusätzliche Geräte auswählen. Im Raumdialog lassen sich Geräte entfernen, nach Umbenennung neu zuordnen und Fühler und Grenzen ändern. Bestehende Sensor-IDs bleiben erhalten. Nur bei der alten AppDaemon-Brücke müssen Änderungen zusätzlich im externen Planer und Ausführer nachgeführt werden.
+Alle 30 Sekunden erfolgt eine Bewertung je Anlage. Bei einem Ausfall wird der Komfortsensor nicht verfügbar. Nach wiederhergestellter Verbindung aktualisiert sich der Zustand. Unter **Neu konfigurieren** zusätzliche Geräte auswählen. Im Raumdialog lassen sich Geräte entfernen, nach Umbenennung neu zuordnen und Fühler und Grenzen ändern. Bestehende Sensor-IDs bleiben erhalten.
 
 Zum Entfernen Karten bzw. Testdashboard löschen, Integrationseinträge entfernen und danach die App stoppen. Bei manueller Installation den Ordner der Integration entfernen und Home Assistant neu starten. Bereits gesendete manuelle Sollwerte werden dadurch nicht zurückgestellt.
 

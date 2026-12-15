@@ -1,4 +1,4 @@
-"""Pure room-temperature control for the AppDaemon executor."""
+"""Pure room-temperature control for the ClimatIQ heating preview."""
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace

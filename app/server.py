@@ -6,12 +6,12 @@ import re
 import signal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from ac_optimizer.defrost import DefrostConfig, defrost_rate_per_run_h
-
 if __package__:
+    from .defrost import DefrostConfig, defrost_rate_per_run_h
     from .control import control
     from .preview import preview
 else:
+    from defrost import DefrostConfig, defrost_rate_per_run_h
     from control import control
     from preview import preview
 

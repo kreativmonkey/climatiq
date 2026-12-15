@@ -42,8 +42,8 @@ APP = (
     "preview.py",
     "control.py",
     "DOCS.md",
-    "ac_optimizer/defrost.py",
-    "ac_optimizer/appdaemon_app/room_regulator.py",
+    "defrost.py",
+    "room_regulator.py",
 )
 
 
@@ -76,13 +76,6 @@ def main():
             raise ValueError("Unexpected integration domain")
         archive(staging / "climatiq-integration.zip", integration)
         archive(staging / "climatiq-app.zip", app)
-        archive(
-            staging / "climatiq-executor.zip",
-            {
-                "room_regulator.py": "app/ac_optimizer/appdaemon_app/room_regulator.py",
-                "ac_optimizer_executor.py": "ac_optimizer/appdaemon_app/ac_optimizer_executor.py",
-            },
-        )
         for file in staging.iterdir():
             file.replace(DIST / file.name)
             print(DIST / file.name)

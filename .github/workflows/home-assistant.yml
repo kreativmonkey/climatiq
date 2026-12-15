@@ -22,7 +22,6 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
       - run: python3 -m pip install pytest==9.0.3 ruff==0.15.14
-      - run: just ac-check
       - run: just ha-setup
       - run: .venv/bin/python -m playwright install-deps chromium
       - run: just ha-check

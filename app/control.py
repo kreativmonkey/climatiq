@@ -3,11 +3,11 @@
 import re
 from decimal import Decimal
 
-from ac_optimizer.appdaemon_app.room_regulator import trend_k_per_min
-
 if __package__:
+    from .room_regulator import trend_k_per_min
     from .preview import MAX_UNITS, NOW, _number, _temperature, _unit
 else:
+    from room_regulator import trend_k_per_min
     from preview import MAX_UNITS, NOW, _number, _temperature, _unit
 
 

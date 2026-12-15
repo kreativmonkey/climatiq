@@ -1,5 +1,5 @@
 {
-  description = "ClimatIQ – Offline-Tests des AC-Optimierers";
+  description = "ClimatIQ – Home Assistant integration and heating planner";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 

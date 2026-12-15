@@ -17,19 +17,8 @@ ha-smoke: ha-package
 ha-check: ha-package
     ruff check --isolated custom_components app integration_tests scripts/package_ha.py
     ruff format --isolated --check custom_components app integration_tests scripts/package_ha.py
-    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -c /dev/null -p no:cacheprovider -q integration_tests/test_server.py integration_tests/test_control.py
+    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -c /dev/null -p no:cacheprovider -q integration_tests/test_server.py integration_tests/test_control.py integration_tests/test_room_regulator.py
     .venv/bin/python -m pytest -c /dev/null -p no:cacheprovider --asyncio-mode=auto -q integration_tests/test_integration.py integration_tests/test_actions.py integration_tests/test_native.py integration_tests/test_shadow.py integration_tests/test_metrics.py integration_tests/test_performance.py integration_tests/test_monitoring.py integration_tests/test_comfort.py integration_tests/test_thermal.py integration_tests/test_inference.py
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest -c /dev/null -p no:cacheprovider -q integration_tests/test_card.py
-
-ac-test *args:
-    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -c /dev/null -p no:cacheprovider -q ac_optimizer/tests {{args}}
-
-ac-lint:
-    ruff check --isolated ac_optimizer
-
-ac-fmt-check:
-    ruff format --isolated --check ac_optimizer
-
-ac-check: ac-fmt-check ac-lint ac-test
 
 import? 'operations.local'

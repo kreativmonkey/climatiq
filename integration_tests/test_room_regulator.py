@@ -1,16 +1,12 @@
-"""Exercise the regulator through the same sibling import as AppDaemon."""
+"""Exercise the room regulator used in ClimatIQ previews."""
 
 import json
 import math
-import sys
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "appdaemon_app"))
-
-from room_regulator import (  # noqa: E402
+from app.room_regulator import (
     RegulatorConfig,
     RoomInput,
     RoomState,

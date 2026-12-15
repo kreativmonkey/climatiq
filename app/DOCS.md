@@ -14,13 +14,13 @@ The HTTP API has no authentication and is intended for a trusted internal networ
 
 ## Optional heating control
 
-Control is off by default and can only be enabled through **Reconfigure** on an existing integration entry. Leave the AppDaemon status sensor unset and explicitly confirm that all other controllers for these devices are disabled. HA and devices must use °C. Each indoor unit needs a valid external room temperature sensor, a comfort band within 16–28 °C, single-target temperature support, reported device limits, and a 0.5 or 1 °C step.
+Control is off by default and can only be enabled through **Reconfigure** on an existing integration entry. Explicitly confirm that all other controllers for these devices are disabled. HA and devices must use °C. Each indoor unit needs a valid external room temperature sensor, a comfort band within 16–28 °C, single-target temperature support, reported device limits, and a 0.5 or 1 °C step.
 
 The app plans and validates at most one temperature step per request for the whole system, using recent measurements, trend, comfort bounds, device limits and grid. The HA integration owns device identities, persistent pauses, command readback and the service relay. It rechecks the proposal and current state before calling only `climate.set_temperature`. Attempts are spaced at least 15 minutes apart. It does not turn devices on, change HVAC mode or adjust fans. Cooling or an unknown operating mode on any indoor unit blocks heating commands for the system. Missing prerequisites or an unavailable backend prevent new commands.
 
 A detected manual change to mode, temperature or fan pauses that unit for 30 minutes. An expected device readback not received within 90 seconds also causes a pause. **Return to automation** releases only the matching current pause after saving it. It sends no device command. A subsequent regular update decides whether to act. Disabling native control or removing the integration stops its control but does not restore previous setpoints.
 
-The existing heating preview is independent and never executes commands. Its proposal is not confirmation of a native control action. To migrate from the AppDaemon bridge, stop the old executor and remove its status-sensor coupling before enabling native control. Removing the integration does not stop an external executor.
+The existing heating preview is independent and never executes commands. Its proposal is not confirmation of a native control action. Stop all other controllers before enabling native control. Removing the integration does not stop another controller.
 
 ## HTTP API v1
 

@@ -253,7 +253,7 @@ def test_preview_midpoint_and_no_mutation():
 def test_preview_matches_original_regulator():
     from datetime import timedelta
     from app.preview import NOW, preview
-    from ac_optimizer.appdaemon_app.room_regulator import (
+    from app.room_regulator import (
         RegulatorConfig,
         RoomInput,
         RoomState,

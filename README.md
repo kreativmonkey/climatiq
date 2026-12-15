@@ -10,7 +10,7 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 - **You're in control.** Manual changes pause native heating control for 30 minutes. Resume earlier from the room card.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.8.0 · App 0.4.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.9.0 · App 0.4.1** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 ## Get started
 
@@ -98,6 +98,12 @@ With at least 45 minutes of usable activity in the last hour, the system project
 
 The activity sensor exposes the data sources, observation time, duty fraction and estimated starts and short cycles. Reloading the integration resets calibration and counts. Check the meter covers only this AC system. Compare estimates with actual device telemetry where available before using them to draw conclusions about efficiency.
 
+## Check the ventilation inputs
+
+If you use mechanical ventilation, choose airflow, supply air **to the rooms** and extract air **from the rooms before heat recovery** on the same ventilation system. Exhaust air after heat recovery and sensors on a water heater measure a different air stream. Each input is optional.
+
+Open the installation’s **Ventilation inputs** diagnostic sensor to check the selected entities, their status and the supply-minus-extract difference in kelvin. The sensor appears when at least one source is configured. Measurements more than ten minutes old are excluded. Partial data can still contribute individual features. The combined airflow term requires all three readings.
+
 ## When the unit and the room disagree
 
 An indoor unit near the ceiling can read warmer than a room sensor. A room below 21.5 °C may still need heat when the unit is set to 23 °C. With a comfort band of 21.5–22.5 °C, **Additional device setpoint range** of 1 K allows a single 0.5 K step to 23.5 °C. The upper room comfort limit stays at 22.5 °C. The same range applies below the lower limit when the room is too warm.
@@ -108,7 +114,7 @@ ClimatIQ requires 15 minutes of stable device settings and at least five minutes
 
 ## Compare the planner with your current controller
 
-Select **Shadow control** during setup or reconfiguration. Leave native control and the legacy status sensor off. The integration requests the same heating decision as native control every 30 seconds. It never dispatches that decision or opens a manual pause. The room card disables temperature adjustments and hand-back. Comfort feedback stays available.
+Select **Shadow control** during setup or reconfiguration. Leave native heating control off. The integration requests the same heating decision as native control every 30 seconds. It never dispatches that decision or opens a manual pause. The room card disables temperature adjustments and hand-back. Comfort feedback stays available.
 
 Use the room sensor's history to compare the actual setpoint (`shadow_observed_c`) with a proposed change (`shadow_setpoint_c`, signed difference in `shadow_step_c`). `control_step_c` shows the configured resolution. Proposals are independent snapshots. They can repeat while waiting for the actual room conditions to change. Shadow mode does not simulate device acknowledgements, manual overrides or cooldowns. A proposal is not evidence of energy savings.
 
@@ -116,7 +122,7 @@ Use the room sensor's history to compare the actual setpoint (`shadow_observed_c
 
 ## Try heating control
 
-Start by checking the readings and recording comfort feedback. Feedback stays in Home Assistant and does not change temperatures or train a model yet. The optional heating preview runs a separate simulation and can differ from actual commands.
+Start by checking the readings and recording comfort feedback. Feedback stays in Home Assistant and informs comfort suggestions. It never directly changes temperatures. The optional heating preview runs a separate simulation and can differ from actual commands.
 
 1. Verify that each indoor unit accepts its advertised **0.5 or 1 °C** step. Choose a separate room temperature sensor for each controlled room and use Celsius in Home Assistant.
 2. Disable other controllers for these units. Open **Settings → Devices & services → ClimatIQ → Reconfigure**, turn off shadow control, enable native heating control and confirm the device list.
@@ -124,7 +130,7 @@ Start by checking the readings and recording comfort feedback. Feedback stays in
 
 The app requires a sustained deviation and checks the temperature trend. Home Assistant checks the response against current device state, sends at most one step per outdoor unit every 15 minutes and watches for confirmation. Reconfigure again to disable control.
 
-**Upgrading from an earlier experiment?** AppDaemon is only relevant to the [legacy controller](README-legacy.md) and its optional hand-back adapter. New installations need just the app and integration. The experimental heating loop does not include predictive energy scheduling or tariff optimization.
+**Upgrading from an earlier experiment?** The external hand-back adapter has been retired. Use **Reconfigure** to review the operating mode on older entries. An integration update cannot stop another controller. Leave native control disabled until you have stopped every other writer. Predictive energy scheduling and tariff optimization remain experimental goals.
 
 ## Documentation and development
 
@@ -135,8 +141,7 @@ With Nix flakes enabled, run the checks from the repository root. Setup download
 ```sh
 nix develop -c just ha-setup
 nix develop -c just ha-check
-nix develop -c just ac-check
 nix develop -c just ha-smoke
 ```
 
-`nix develop -c just ha-package` builds ZIP archives under `dist/`. The standalone executor archive is for legacy installations only.
+`nix develop -c just ha-package` builds the integration and app ZIP files under `dist/`.

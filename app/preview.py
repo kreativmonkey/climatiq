@@ -4,13 +4,22 @@ import math
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from ac_optimizer.appdaemon_app.room_regulator import (
-    RegulatorConfig,
-    RoomInput,
-    RoomState,
-    RoomTarget,
-    regulate,
-)
+if __package__:
+    from .room_regulator import (
+        RegulatorConfig,
+        RoomInput,
+        RoomState,
+        RoomTarget,
+        regulate,
+    )
+else:
+    from room_regulator import (
+        RegulatorConfig,
+        RoomInput,
+        RoomState,
+        RoomTarget,
+        regulate,
+    )
 
 MAX_UNITS = 256
 MAX_SAMPLES = 512
