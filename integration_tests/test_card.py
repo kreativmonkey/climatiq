@@ -609,6 +609,83 @@ def test_closed_room_card_is_compact(page):
     assert page.evaluate("calls") == []
 
 
+@pytest.mark.parametrize("width", [280, 320, 420])
+@pytest.mark.parametrize("language", ["de", "en"])
+def test_room_tile_icon_two_lines_and_narrow_layout(page, width, language):
+    page.set_viewport_size({"width": width, "height": 800})
+    page.evaluate(
+        """language => {
+      hass.locale={language};
+      hass.states['climate.living'].attributes.friendly_name='Living room · South-facing windows';
+      card.hass={...hass,states:{...hass.states}};
+    }""",
+        language,
+    )
+    expect(page.locator(".climate-icon svg")).to_be_visible()
+    expect(page.locator(".open-indicator")).to_be_visible()
+    expect(page.locator("#scale")).to_be_visible()
+    assert page.locator(".summary").get_attribute("aria-haspopup") == "dialog"
+    assert (
+        page.locator("#name").get_attribute("title")
+        == "Living room · South-facing windows"
+    )
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert page.locator(".summary").evaluate(
+        "node => node.scrollWidth <= node.clientWidth"
+    )
+    icon, name, room, status, band, bar = [
+        page.locator(selector).bounding_box()
+        for selector in (
+            ".climate-icon",
+            "#name",
+            "#room",
+            "#status",
+            "#band",
+            "#scale",
+        )
+    ]
+    assert icon["x"] < name["x"] < room["x"]
+    assert status["y"] > name["y"]
+    assert band["y"] > room["y"]
+    assert bar["y"] > status["y"]
+    assert page.locator(".summary").bounding_box()["height"] < 120
+    page.locator(".summary").click()
+    expect(page.locator("dialog#details")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator(".summary")).to_be_focused()
+    assert page.evaluate("calls") == []
+
+
+@pytest.mark.parametrize(
+    "state", ["within", "below", "above", "unknown", "unavailable"]
+)
+def test_room_tile_icon_follows_state_and_ha_theme(page, state):
+    page.evaluate(
+        """state => {
+      document.body.style.setProperty('--success-color','#148b68');
+      document.body.style.setProperty('--info-color','#216ec4');
+      document.body.style.setProperty('--warning-color','#c66b16');
+      const sensor=hass.states['sensor.room'];
+      hass.states['sensor.room']={...sensor,state};
+      card.hass={...hass,states:{...hass.states}};
+    }""",
+        state,
+    )
+    expected = {
+        "within": "rgb(20, 139, 104)",
+        "below": "rgb(33, 110, 196)",
+        "above": "rgb(198, 107, 22)",
+        "unknown": "rgb(82, 96, 107)",
+        "unavailable": "rgb(82, 96, 107)",
+    }[state]
+    assert (
+        page.locator(".climate-icon").evaluate("node=>getComputedStyle(node).color")
+        == expected
+    )
+    assert page.locator(".summary").get_attribute("data-state") == state
+    assert page.evaluate("calls") == []
+
+
 @pytest.mark.parametrize("language", ["de", "en"])
 @pytest.mark.parametrize("method", ["close", "escape", "backdrop"])
 def test_room_dialog_close_and_focus_return(page, language, method):

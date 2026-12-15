@@ -113,18 +113,28 @@
           button:hover { background:var(--secondary-background-color); }
           button:disabled { cursor:default; opacity:.45; }
           button[aria-disabled="true"] { cursor:default; opacity:.55; }
-          .summary { border:0; background:transparent; width:100%; padding:16px; text-align:start;
-            display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px 12px; align-items:center; }
-          .name { font-weight:600; overflow-wrap:anywhere; }
-          .reading { font-size:1.65rem; font-weight:500; letter-spacing:-.03em; font-variant-numeric:tabular-nums; white-space:nowrap; }
+          .summary { border:0; background:transparent; width:100%; padding:14px 16px 12px; text-align:start;
+            display:grid; grid-template-columns:40px minmax(0,1fr) auto 14px; gap:4px 10px; align-items:center; }
+          .climate-icon { grid-column:1; grid-row:1/3; display:grid; place-items:center;
+            width:40px; height:40px; border-radius:50%; color:var(--room-accent,var(--secondary-text-color));
+            background:color-mix(in srgb,currentColor 12%,transparent); }
+          .climate-icon svg { width:24px; height:24px; }
+          .summary[data-state="within"] { --room-accent:var(--success-color,#19a574); }
+          .summary[data-state="below"] { --room-accent:var(--info-color,var(--primary-color)); }
+          .summary[data-state="above"] { --room-accent:var(--warning-color,#ff8b38); }
+          .name { grid-column:2; grid-row:1; font-size:.9rem; font-weight:600;
+            overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+          .reading { grid-column:3; grid-row:1; text-align:end; font-size:1.5rem; line-height:1.2;
+            font-weight:500; letter-spacing:-.02em; font-variant-numeric:tabular-nums; white-space:nowrap; }
           .meta { color:var(--secondary-text-color); font-size:.875rem; line-height:1.5; overflow-wrap:anywhere; }
-          .status { display:flex; align-items:center; gap:6px; font-size:.84rem; overflow-wrap:anywhere; }
-          .status::before { content:""; width:8px; height:8px; flex:none; border-radius:50%; background:var(--secondary-text-color); }
-          .status[data-state="within"]::before { background:var(--success-color,#19a574); }
-          .status[data-state="below"]::before { background:var(--info-color,var(--primary-color)); }
-          .status[data-state="above"]::before { background:var(--warning-color,var(--primary-color)); }
-          #band { text-align:end; font-size:.82rem; }
-          .scale { grid-column:1/-1; height:6px; border-radius:5px; background:var(--divider-color); position:relative; margin:3px 0; }
+          .status { grid-column:2; grid-row:2; color:var(--secondary-text-color); font-size:.75rem;
+            line-height:1.4; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+          #band { grid-column:3; grid-row:2; text-align:end; font-size:.72rem; white-space:nowrap; font-variant-numeric:tabular-nums; }
+          .open-indicator { grid-column:4; grid-row:1/3; width:14px; height:18px; color:var(--secondary-text-color); }
+          :host(:dir(rtl)) .open-indicator { transform:rotate(180deg); }
+          .summary:hover .open-indicator, .summary:focus-visible .open-indicator { color:var(--primary-color); }
+          .scale { grid-column:1/-1; grid-row:3; height:6px; border-radius:5px;
+            background:var(--divider-color); position:relative; margin:9px 0 2px; }
           .scale::before { content:""; position:absolute; inset:0 20%; background:var(--success-color, #19a574); border-radius:5px; }
           .scale::after { content:""; position:absolute; left:var(--position); top:50%; transform:translate(-50%,-50%); width:10px; height:10px; border:2px solid var(--card-background-color, white); border-radius:50%; background:var(--primary-text-color); }
           dialog { width:min(440px,calc(100vw - 24px)); max-width:none; max-height:90dvh; padding:0;
@@ -161,6 +171,9 @@
             border-radius:12px; background:transparent; overflow-wrap:anywhere; }
           [hidden] { display:none !important; }
           @media (max-width:380px) {
+            .summary { grid-template-columns:36px minmax(0,1fr) auto 12px; padding-inline:12px; column-gap:6px; }
+            .climate-icon { width:36px; height:36px; }
+            .reading { font-size:1.375rem; }
             .body { padding-inline:14px; }
             .feelings { gap:5px; }
             .feelings button { font-size:.8rem; padding-inline:1px; }
@@ -168,9 +181,16 @@
         </style>
         <ha-card>
           <button type="button" class="summary" aria-haspopup="dialog" aria-controls="details">
+            <span class="climate-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9 14.5V5a3 3 0 0 1 6 0v9.5a5 5 0 1 1-6 0Z"/>
+                <path d="M12 8v9"/><circle cx="12" cy="18" r="1.8" fill="currentColor" stroke="none"/>
+              </svg>
+            </span>
             <span class="name" id="name"></span><span class="reading" id="room"></span>
             <span class="status" id="status"></span>
             <span class="meta" id="band"></span>
+            <svg class="open-indicator" viewBox="0 0 16 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 7 5 5-5 5"/></svg>
             <span class="scale" id="scale" aria-hidden="true"></span>
           </button>
           <dialog id="details" aria-labelledby="roomTitle">
@@ -414,9 +434,12 @@
       set("room", comfort(model.state === "unavailable" ? null : model.attrs.room_c));
       this._el.room.setAttribute("aria-label", `${labels.room}: ${comfort(model.state === "unavailable" ? null : model.attrs.room_c)}`);
       const bandValid = finite(model.attrs.min_c) && finite(model.attrs.max_c) && model.attrs.min_c <= model.attrs.max_c;
-      set("band", bandValid ? `${comfort(model.attrs.min_c)} – ${comfort(model.attrs.max_c)}` : "—");
+      set("band", bandValid ? `${number(displayUnit === "°F" ? model.attrs.min_c * 9 / 5 + 32 : model.attrs.min_c)}–${comfort(model.attrs.max_c)}` : "—");
       set("status", labels[model.state]);
       this._el.status.dataset.state = model.state;
+      this._summary.dataset.state = model.state;
+      this._el.name.title = this._el.name.textContent;
+      this._el.status.title = this._el.status.textContent;
       this._summary.setAttribute("aria-expanded", String(this._el.details.open));
       this._summary.setAttribute("aria-label", `${this._el.name.textContent}. ${labels.room}: ${this._el.room.textContent}. ${labels.band}: ${this._el.band.textContent}. ${labels[model.state]}. ${labels.expand}`);
       this._el.close.setAttribute("aria-label", labels.collapse);
