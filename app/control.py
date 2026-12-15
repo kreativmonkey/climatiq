@@ -1,7 +1,7 @@
 """Stateless, relative-age heating plan for one outdoor unit; no HA access."""
 
 import re
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 
 if __package__:
     from .room_regulator import trend_k_per_min
@@ -93,6 +93,46 @@ def _command(index, unit, direction):
     return {"index": index, "from_c": float(current), "to_c": float(proposed)}
 
 
+def _heat_start_command(index, unit):
+    """Allow one explicitly approved, cold-start heat step without extra margin."""
+    if (
+        unit["blocked"]
+        or unit["mode"] != "off"
+        or not unit.get("allow_heat_start", False)
+        or _direction(unit) != 1
+        or not _persistent_deviation(unit, 1)
+        or not 16 <= unit["min_c"] < unit["max_c"] <= 28
+    ):
+        return None
+    low, high, current, step = (
+        unit[key] for key in ("device_min_c", "device_max_c", "setpoint_c", "step_c")
+    )
+    if None in (low, high, current, step) or step not in (0.5, 1.0):
+        return None
+    if not max(16, low) <= current <= min(30, high):
+        return None
+    low, high, current, step = (
+        Decimal(str(value)) for value in (low, high, current, step)
+    )
+    if (current - low) % step:
+        return None
+    midpoint = (Decimal(str(unit["min_c"])) + Decimal(str(unit["max_c"]))) / 2
+    steps = ((midpoint - low) / step).to_integral_value(rounding=ROUND_CEILING)
+    target = low + steps * step
+    if (
+        not max(Decimal(16), low)
+        <= target
+        <= min(Decimal(30), high, Decimal(str(unit["max_c"])))
+    ):
+        return None
+    return {
+        "index": index,
+        "from_c": float(current),
+        "to_c": float(target),
+        "hvac_mode": "heat",
+    }
+
+
 def control(data):
     """Validate the whole plant before selecting at most one checked command.
 
@@ -121,7 +161,11 @@ def control(data):
         raise ValueError
     units = []
     for raw in raw_units:
-        if type(raw) is not dict or type(raw.get("blocked")) is not bool:
+        if (
+            type(raw) is not dict
+            or type(raw.get("blocked")) is not bool
+            or ("allow_heat_start" in raw and type(raw["allow_heat_start"]) is not bool)
+        ):
             raise ValueError
         try:
             margin = (
@@ -133,7 +177,7 @@ def control(data):
                 {
                     key: value
                     for key, value in raw.items()
-                    if key not in ("blocked", "setpoint_margin_c")
+                    if key not in ("blocked", "setpoint_margin_c", "allow_heat_start")
                 }
             )
             if margin:
@@ -144,6 +188,7 @@ def control(data):
             {
                 **unit,
                 "blocked": raw["blocked"],
+                "allow_heat_start": raw.get("allow_heat_start", False),
                 "sample_ages": sorted(
                     (float(pair[0]) for pair in raw["samples"]), reverse=True
                 ),
@@ -155,15 +200,22 @@ def control(data):
     # Pick the largest confirmed deviation. Use configuration order only for ties.
     candidates = []
     for index, unit in enumerate(units):
-        if unit["blocked"] or unit["mode"] != "heat" or not unit["samples"]:
+        if unit["blocked"] or not unit["samples"]:
             continue
         latest = unit["samples"][-1][1]
         if latest < unit["min_c"]:
-            candidates.append((unit["min_c"] - latest, index, 1))
+            if unit["mode"] == "heat":
+                candidates.append((unit["min_c"] - latest, index, 1))
+            elif unit["mode"] == "off" and unit["allow_heat_start"]:
+                candidates.append((unit["min_c"] - latest, index, 2))
         elif latest > unit["max_c"]:
             candidates.append((latest - unit["max_c"], index, -1))
     for _, index, direction in sorted(candidates, key=lambda item: -item[0]):
-        command = _command(index, units[index], direction)
+        command = (
+            _heat_start_command(index, units[index])
+            if direction == 2
+            else _command(index, units[index], direction)
+        )
         if command is not None:
             result["command"] = command
             break

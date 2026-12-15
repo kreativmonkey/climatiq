@@ -4,6 +4,9 @@ import json
 import math
 import re
 import signal
+import sys
+from collections import Counter
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 if __package__:
@@ -19,6 +22,50 @@ MAX_BODY = 65536
 MAX_UNITS = 256
 TIMEOUT = 5
 DEFROST = DefrostConfig()
+
+
+def log_line(event, **fields):
+    """Only callers' fixed labels and sanitized scalars; never HTTP raw data."""
+    try:
+        stamp = (
+            datetime.now(timezone.utc)
+            .isoformat(timespec="seconds")
+            .replace("+00:00", "Z")
+        )
+        print(
+            stamp,
+            event,
+            *(f"{key}={value}" for key, value in fields.items()),
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception:
+        pass  # A broken log sink must never change an HTTP result.
+
+
+def measurement(value):
+    return format(number(value), ".6g") if value is not None else "unknown"
+
+
+def control_status(unit, index, command, conflict):
+    if conflict:
+        return "conflict"
+    if command and command["index"] == index:
+        return (
+            "heat_start_proposed" if command.get("hvac_mode") == "heat" else "proposed"
+        )
+    if unit["blocked"]:
+        return "blocked"
+    if unit["mode"] != "heat":
+        return "not_heating"
+    ages = sorted(age for age, _ in unit["samples"] if age <= 600)
+    if (
+        len(ages) < 2
+        or ages[0] > 300
+        or not any(age - ages[0] >= 60 for age in ages[1:])
+    ):
+        return "insufficient_data"
+    return "hold"  # No selected command; do not claim a specific planner cause.
 
 
 def number(value, nullable=False):
@@ -99,7 +146,121 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def send_error(self, code, message=None, explain=None):
+        log_line("request_rejected", http=code)
         self.reply(code, {"error": "request_rejected"})
+
+    def cycle_log(self, data, result):
+        """Best-effort operational summary, outside the API validation contract."""
+        try:
+            units = data["units"]
+            if self.path == "/v1/assess":
+                states = result["comfort"]
+                event, mode, command = "assess", "assess", None
+            elif self.path == "/v1/control":
+                values = self.headers.get_all("X-ClimatIQ-Mode", [])
+                mode = (
+                    values[0]
+                    if len(values) == 1 and values[0] in ("shadow", "native")
+                    else "plan"
+                )
+                event, command = "control", result["command"]
+                conflict = any(unit["mode"] not in ("heat", "off") for unit in units)
+                states = [
+                    control_status(unit, index, command, conflict)
+                    for index, unit in enumerate(units)
+                ]
+            else:
+                return  # Preview and successful health polls remain quiet.
+            counts = Counter(states)
+            log_line(
+                event,
+                mode=mode,
+                outdoor_c=measurement(data["outdoor_c"]),
+                units=len(units),
+                **counts,
+            )
+            if event == "assess":
+                return
+            for index, (unit, state) in enumerate(zip(units, states, strict=True)):
+                samples = unit.get("samples", [])
+                latest = min(samples, key=lambda pair: pair[0]) if samples else None
+                fields = {
+                    "mode": mode,
+                    "unit": index + 1,
+                    "room_c": measurement(latest[1] if latest else None),
+                    "min_c": measurement(unit["min_c"]),
+                    "max_c": measurement(unit["max_c"]),
+                    "setpoint_c": measurement(unit.get("setpoint_c")),
+                    "status": state,
+                }
+                fields["hvac"] = unit["mode"]
+                fields["sample_age_s"] = (
+                    measurement(round(latest[0], 1)) if latest else "unknown"
+                )
+                if command and command["index"] == index:
+                    fields.update(
+                        from_c=measurement(command.get("from_c")),
+                        to_c=measurement(command.get("to_c")),
+                    )
+                log_line("unit", **fields)
+            self.readback_log(mode, len(units))
+        except Exception:
+            log_line("cycle_log_unavailable")
+
+    def readback_log(self, mode, unit_count):
+        values = self.headers.get_all("X-ClimatIQ-Readback", [])
+        if not values:
+            return
+        try:
+            if len(values) != 1 or len(values[0]) > 8192:
+                raise ValueError
+            items = json.loads(
+                values[0],
+                object_pairs_hook=unique_object,
+                parse_constant=lambda _: number(None),
+            )
+            if type(items) is not list or len(items) > unit_count:
+                raise ValueError
+            seen = set()
+            checked = []
+            for item in items:
+                keys(
+                    item,
+                    ("unit", "result", "requested_c", "observed_c")
+                    + (("action",) if "action" in item else ()),
+                )
+                unit = item["unit"]
+                action = item.get("action", "setpoint")
+                if (
+                    type(unit) is not int
+                    or not 1 <= unit <= unit_count
+                    or unit in seen
+                    or item["result"] not in ("confirmed", "changed", "timeout")
+                    or action not in ("setpoint", "prepare_heat", "start_heat")
+                ):
+                    raise ValueError
+                seen.add(unit)
+                checked.append(
+                    (
+                        unit,
+                        action,
+                        item["result"],
+                        number(item["requested_c"]),
+                        number(item["observed_c"], True),
+                    )
+                )
+            for unit, action, outcome, requested, observed in checked:
+                log_line(
+                    "readback_reported",
+                    mode=mode,
+                    unit=unit,
+                    result=outcome,
+                    action=action,
+                    requested_c=measurement(requested),
+                    observed_c=measurement(observed),
+                )
+        except Exception:
+            log_line("readback_ignored", reason="invalid_header")
 
     def do_GET(self):
         if self.path != "/v1/health":
@@ -109,7 +270,15 @@ class Handler(BaseHTTPRequestHandler):
         ):
             self.send_error(400)
         else:
-            self.reply(200, {"service": "climatiq", "api": 1, "setpoint_margin": True})
+            self.reply(
+                200,
+                {
+                    "service": "climatiq",
+                    "api": 1,
+                    "setpoint_margin": True,
+                    "heat_start": True,
+                },
+            )
 
     def do_POST(self):
         if self.path not in ("/v1/assess", "/v1/preview", "/v1/control"):
@@ -156,12 +325,17 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, OverflowError, RecursionError):
             self.send_error(400)
             return
+        self.cycle_log(data, result)
         self.reply(200, result)
 
 
 class Server(HTTPServer):
+    def server_activate(self):
+        super().server_activate()
+        log_line("startup", api=1)
+
     def handle_error(self, request, client_address):
-        pass
+        log_line("request_failed")
 
 
 if __name__ == "__main__":

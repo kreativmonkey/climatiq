@@ -418,13 +418,15 @@
       const pause = model.attrs.pause_until;
       const validPause = typeof pause === "string" && /^\d{4}-\d{2}-\d{2}T/.test(pause) && Number.isFinite(Date.parse(pause));
       set("automation", `${labels.automation}: ${stateLabel}` +
-        (automation === "paused" && validPause ? ` · ${labels.until} ${new Intl.DateTimeFormat(this.lang,
+        (automation === "paused" && model.attrs.resume_required ? (de ? " · Rückgabe erforderlich" : " · Resume required") :
+          automation === "paused" && validPause ? ` · ${labels.until} ${new Intl.DateTimeFormat(this.lang,
           {dateStyle:"short", timeStyle:"short"}).format(new Date(pause))}` : ""));
       if (shadow) {
         const shadowState = model.state !== "unavailable" &&
           ["waiting", "blocked", "hold", "proposed"].includes(model.attrs.shadow_state)
           ? model.attrs.shadow_state : "unavailable";
-        const shadowLabel = ({waiting:labels.shadowWaiting, blocked:labels.shadowBlocked,
+        const shadowLabel = shadowState === "proposed" && model.attrs.shadow_hvac_mode === "heat"
+          ? (de ? "Heizstart vorgeschlagen" : "Heating start proposed") : ({waiting:labels.shadowWaiting, blocked:labels.shadowBlocked,
           hold:labels.shadowHold, proposed:labels.shadowProposed})[shadowState] || labels.shadowUnavailable;
         const target = shadowState === "unavailable" ? "—" : comfort(model.attrs.shadow_setpoint_c);
         const step = model.attrs.shadow_step_c;
@@ -469,7 +471,10 @@
         ? "Steuerung gesperrt. Bestätige beim Neukonfigurieren, dass andere Regler deaktiviert sind."
         : "Control blocked. Reconfigure and confirm that other controllers are disabled.");
       if (shadow) set("separate", labels.shadowNote);
-      set("manual", model.attrs.native_control ? labels.nativeManual : labels.manual);
+      set("manual", model.attrs.native_control && model.attrs.automatic_heat ?
+        (de ? "Automatischer Heizstart freigegeben. Nach manuellem Ausschalten bleibt das Gerät bis zur Rückgabe aus." :
+          "Automatic heating start enabled. Switching off manually keeps this unit off until you resume control.") :
+        model.attrs.native_control ? labels.nativeManual : labels.manual);
       this._el.manual.hidden = shadow || needsConfirmation;
       set("targetLabel", labels.target);
       set("target", temp(model.device.temperature, model.unit));

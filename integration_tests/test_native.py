@@ -62,7 +62,7 @@ async def plant(hass, enable_custom_integrations, request):
     )
     entry.add_to_hass(hass)
 
-    async def backend(hass, url, path, payload=None):
+    async def backend(hass, url, path, payload=None, *, headers=None):
         if path == "health":
             return {"service": "climatiq", "api": 1, "setpoint_margin": True}
         if path == "assess":
@@ -196,7 +196,7 @@ async def test_malformed_or_unsafe_backend_command(hass, plant, command):
     seed(entry)
     original = api._request
 
-    async def bad(hass, url, path, payload=None):
+    async def bad(hass, url, path, payload=None, *, headers=None):
         if path == "control":
             return {"request_id": payload["request_id"], "command": command}
         return await original(hass, url, path, payload)
@@ -231,7 +231,7 @@ async def test_inflight_backend_race_prevents_write(hass, plant, race):
     entered, release = asyncio.Event(), asyncio.Event()
     original = api._request
 
-    async def delayed(hass, url, path, payload=None):
+    async def delayed(hass, url, path, payload=None, *, headers=None):
         result = await original(hass, url, path, payload)
         if path == "control":
             entered.set()
@@ -269,6 +269,327 @@ async def test_competing_controller_blocks_native(hass, plant):
     assert entry.runtime_data.native.status(CLIMATE)[0] == "disconnected"
 
 
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "versuch",
+        "aus",
+        "schatten",
+        "unknown",
+        "unavailable",
+        "wartung_unbekannt",
+        "active",
+        "wartung",
+    ],
+)
+async def test_legacy_handoff_only_releases_confirmed_maintenance(hass, plant, mode):
+    entry, writes, _ = plant
+    hass.states.async_set("sensor.owner", mode, {"managed_heads": ["native_test"]})
+    seed(entry)
+    await refresh(hass, entry)
+    assert bool(writes) is (mode == "wartung")
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        {"managed_heads": ["renamed_key"]},
+        {"managed_heads": "native_test"},
+        {"managed_heads": [None]},
+        {"managed_climates": None},
+        {"managed_climates": {"x": None}},
+    ],
+)
+async def test_ambiguous_controller_contract_blocks(hass, plant, attributes):
+    entry, writes, _ = plant
+    hass.states.async_set("sensor.owner", "aus", attributes)
+    seed(entry)
+    await refresh(hass, entry)
+    assert writes == []
+
+
+async def test_owner_appearing_while_backend_returns_hold_disconnects(hass, plant):
+    entry, writes, _ = plant
+    original = api._request
+
+    async def hold(hass, url, path, payload=None, *, headers=None):
+        if path == "control":
+            hass.states.async_set(
+                "sensor.owner", "active", {"managed_climates": {"x": CLIMATE}}
+            )
+            return {"request_id": payload["request_id"], "command": None}
+        return await original(hass, url, path, payload)
+
+    with patch.object(api, "_request", side_effect=hold):
+        await refresh(hass, entry)
+    assert writes == []
+    assert not entry.runtime_data.native.online
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [{}, [], {"paused": {}, "observed": {}, "pending": None, "next_at": "bad"}],
+)
+async def test_corrupt_restore_is_not_treated_as_a_new_controller(hass, plant, stored):
+    entry, writes, _ = plant
+    from custom_components.climatiq.native import NativeControl
+
+    controller = NativeControl(hass, entry)
+    with (
+        patch.object(controller.store, "async_load", return_value=stored),
+        patch.object(controller.store, "async_save") as save,
+    ):
+        with pytest.raises(HomeAssistantError):
+            await controller.load()
+        save.assert_not_awaited()
+    assert not controller.running
+    assert writes == []
+
+
+@pytest.mark.parametrize("mode", ["active", "aus", "schatten", "wartung", "unknown"])
+def test_public_conflict_query_preserves_exact_mapping_veto(hass, mode):
+    from custom_components.climatiq.native import conflicting_controller
+
+    hass.states.async_set(
+        "sensor.owner", mode, {"managed_climates": {"alias": CLIMATE}}
+    )
+    assert conflicting_controller(hass, [CLIMATE]) == "sensor.owner"
+    assert conflicting_controller(hass, ["climate.unrelated"]) is None
+    assert conflicting_controller(hass, []) is None
+
+
+def test_explicit_entity_mapping_takes_precedence_over_aliases(hass):
+    from custom_components.climatiq.native import conflicting_controller
+
+    hass.states.async_set(
+        "sensor.owner",
+        "versuch",
+        {
+            "managed_climates": {"native_test": "climate.unrelated"},
+            "managed_heads": ["native_test"],
+        },
+    )
+    assert conflicting_controller(hass, [CLIMATE]) is None
+    assert conflicting_controller(hass, ["climate.unrelated"]) == "sensor.owner"
+
+
+@pytest.mark.parametrize(
+    "attributes", [{}, {"restored": True}, {"assumed_state": True}]
+)
+def test_stale_or_restored_maintenance_cannot_release_legacy_owner(
+    hass, freezer, attributes
+):
+    from custom_components.climatiq.native import conflicting_controller
+
+    hass.states.async_set(
+        "sensor.owner", "wartung", {"managed_heads": ["alias"], **attributes}
+    )
+    if not attributes:
+        assert conflicting_controller(hass, [CLIMATE]) is None
+        freezer.tick(timedelta(seconds=301))
+    assert conflicting_controller(hass, [CLIMATE]) == "sensor.owner"
+
+
+def test_maintenance_release_does_not_hide_a_second_controller(hass):
+    from custom_components.climatiq.native import conflicting_controller
+
+    hass.states.async_set("sensor.legacy", "wartung", {"managed_heads": ["alias"]})
+    hass.states.async_set(
+        "sensor.owner", "active", {"managed_climates": {"alias": CLIMATE}}
+    )
+    assert conflicting_controller(hass, [CLIMATE]) == "sensor.owner"
+
+
+async def test_new_owner_while_waiting_for_cycle_lock_prevents_backend_call(
+    hass, plant
+):
+    entry, writes, requests = plant
+    controller = entry.runtime_data.native
+    profile = {
+        "mode": "heat",
+        "min_c": 20,
+        "max_c": 24,
+        "setpoint_c": 22,
+        "device_min_c": 16,
+        "device_max_c": 30,
+        "step_c": 0.5,
+        "samples": [[120, 19], [0, 19]],
+    }
+    before = len(requests)
+    await controller.lock.acquire()
+    try:
+        task = asyncio.create_task(
+            controller.cycle([profile], None, controller.snapshot())
+        )
+        await asyncio.sleep(0)
+        assert not task.done()
+        hass.states.async_set(
+            "sensor.owner", "active", {"managed_climates": {"x": CLIMATE}}
+        )
+    finally:
+        controller.lock.release()
+    await task
+    assert writes == []
+    assert len(requests) == before
+    assert not controller.online
+
+
+async def test_new_owner_after_persisted_intent_prevents_send(hass, plant):
+    entry, writes, _ = plant
+    controller = entry.runtime_data.native
+    save = controller.store.async_save
+
+    async def competing(data):
+        await save(data)
+        hass.states.async_set(
+            "sensor.owner", "active", {"managed_climates": {"x": CLIMATE}}
+        )
+
+    seed(entry)
+    with patch.object(controller.store, "async_save", side_effect=competing):
+        await refresh(hass, entry)
+    assert writes == []
+    assert controller.data["pending"] is None
+    assert not controller.online
+
+
+async def test_pause_introduced_during_backend_call_is_respected(hass, plant):
+    entry, writes, _ = plant
+    controller = entry.runtime_data.native
+    original = api._request
+
+    async def pause(hass, url, path, payload=None, *, headers=None):
+        result = await original(hass, url, path, payload)
+        if path == "control":
+            controller.data["paused"][CLIMATE] = (
+                dt_util.utcnow() + timedelta(minutes=30)
+            ).isoformat()
+        return result
+
+    seed(entry)
+    with patch.object(api, "_request", side_effect=pause):
+        await refresh(hass, entry)
+    assert writes == []
+    assert controller.data["pending"] is None
+    assert controller.status(CLIMATE)[0] == "paused"
+
+
+@pytest.mark.parametrize("failure", ["load", "verify", "save"])
+async def test_storage_fault_prevents_later_retry_without_verified_restore(
+    hass, plant, failure
+):
+    entry, writes, _ = plant
+    controller = entry.runtime_data.native
+    seed(entry)
+    if failure == "save":
+        faulty = patch.object(
+            controller.store,
+            "async_save",
+            side_effect=HomeAssistantError("synthetic save failure"),
+        )
+    elif failure == "load":
+        faulty = patch.object(
+            controller.store,
+            "async_load",
+            side_effect=HomeAssistantError("synthetic load failure"),
+        )
+    else:
+        faulty = patch.object(controller.store, "async_load", return_value=None)
+    with faulty:
+        await refresh(hass, entry)
+    assert writes == []
+    assert not controller.persistence_ok
+    assert controller.status(CLIMATE)[0] == "disconnected"
+    await refresh(hass, entry)
+    assert writes == []
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("paused", {CLIMATE: "not a timestamp"}),
+        ("paused", {CLIMATE: "2026-01-01T00:00:00"}),
+        ("observed", {CLIMATE: ["heat", True, "low"]}),
+        ("observed", {CLIMATE: ["heat", 10**400, "low"]}),
+        ("readback", None),
+        (
+            "readback",
+            {
+                CLIMATE: {
+                    "requested_c": 22.5,
+                    "observed_c": None,
+                    "result": "timeout",
+                    "at": "not a timestamp",
+                }
+            },
+        ),
+        (
+            "pending",
+            {"entity": CLIMATE, "settings": ["heat", 22.5, "low"], "expires": "broken"},
+        ),
+    ],
+)
+async def test_invalid_safety_fields_fail_restore_closed(hass, plant, field, value):
+    from custom_components.climatiq.native import NativeControl
+
+    entry, writes, _ = plant
+    data = {
+        "paused": {},
+        "observed": {},
+        "pending": None,
+        "next_at": None,
+        field: value,
+    }
+    controller = NativeControl(hass, entry)
+    with patch.object(controller.store, "async_load", return_value=data):
+        with pytest.raises(HomeAssistantError):
+            await controller.load()
+    assert not controller.persistence_ok
+    assert writes == []
+
+
+async def test_failed_pause_resume_keeps_pause_and_disconnects(hass, plant):
+    entry, writes, _ = plant
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23})
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    controller = entry.runtime_data.native
+    until = controller.status(CLIMATE)[1]
+    assert until is not None
+    with patch.object(
+        controller.store,
+        "async_save",
+        side_effect=HomeAssistantError("synthetic save failure"),
+    ):
+        with pytest.raises(HomeAssistantError):
+            await controller.resume(CLIMATE, until)
+    assert controller.data["paused"][CLIMATE] == until
+    assert not controller.persistence_ok
+    assert controller.status(CLIMATE)[0] == "disconnected"
+    assert writes == []
+
+
+async def test_valid_same_value_device_readback_is_not_lost(hass, plant):
+    entry, writes, _ = plant
+    seed(entry)
+    await refresh(hass, entry)
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 22.5})
+    await hass.async_block_till_done()
+    controller = entry.runtime_data.native
+    assert controller.data["readback"][CLIMATE]["result"] == "confirmed"
+    assert controller.data["pending"] is None
+    assert controller.persistence_ok
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize("value", ["unknown", "unavailable", "nan", "inf"])
+def test_freshness_requires_a_numeric_external_room_reading(hass, value):
+    from custom_components.climatiq.native import fresh_temperature
+
+    hass.states.async_set(ROOM, value, {"unit_of_measurement": "°C"})
+    assert not fresh_temperature(hass, {"temperature": ROOM})
+
+
 async def test_concurrent_refresh_does_not_double_write(hass, plant):
     entry, writes, _ = plant
     seed(entry)
@@ -294,7 +615,7 @@ async def test_control_backend_failure_disconnects(hass, plant):
     seed(entry)
     original = api._request
 
-    async def fail_control(hass, url, path, payload=None):
+    async def fail_control(hass, url, path, payload=None, *, headers=None):
         if path == "control":
             raise api.BackendError
         return await original(hass, url, path, payload)
@@ -374,7 +695,7 @@ async def test_mismatched_response_id_never_accepted(hass, plant):
     seed(entry)
     original = api._request
 
-    async def stale(hass, url, path, payload=None):
+    async def stale(hass, url, path, payload=None, *, headers=None):
         data = await original(hass, url, path, payload)
         if path == "control":
             data["request_id"] = "0" * 32

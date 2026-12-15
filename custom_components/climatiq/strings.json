@@ -76,12 +76,14 @@
           "shadow_control": "Shadow control (no device writes)",
           "energy_sensor": "System electricity consumption counter (optional)",
           "power_sensor": "System electrical power sensor (optional)",
-          "reference_c": "Heating degree reference temperature (°C)"
+          "reference_c": "Heating degree reference temperature (°C)",
+          "control_only": "Switch control mode only (keep every assignment)"
         },
         "data_description": {
           "energy_sensor": "Cumulative counter with the energy device class and total or total_increasing state class in Wh, kWh or MWh. Leave empty or clear the selection to skip energy-dependent metrics. Do not select ClimatIQ-derived sensors.",
           "power_sensor": "Power of this entire AC system in W, kW or MW. Enables activity estimates without a compressor sensor. Use a dedicated system meter.",
-          "reference_c": "Heating degree reference: 5–35 °C, default 20 °C. Supports 22 °C and fractional values. Does not change device or room setpoints."
+          "reference_c": "Heating degree reference: 5–35 °C, default 20 °C. Supports 22 °C and fractional values. Does not change device or room setpoints.",
+          "control_only": "Opens the quick switch. Other edits on this page are ignored. Rooms, sensors and comfort limits are preserved."
         },
         "sections": {
           "observations": {
@@ -108,7 +110,7 @@
       },
       "native_confirm": {
         "title": "Explicitly approve native heating control",
-        "description": "After saving, ClimatIQ can change heating setpoints for {climates}. First disable all other controllers and automations for these devices. Manual changes pause control for 30 minutes.",
+        "description": "ClimatIQ may adjust heating targets for {climates}. Automatic heating starts are limited to {starts}. Enable signal – {enable}. Disable other controllers and automations for these devices first.",
         "data": {
           "confirm_other_controllers_disabled": "I have disabled all other controllers for these devices and approve native heating control."
         }
@@ -118,6 +120,20 @@
         "description": "The retired controller coupling will be removed. Device control and card setpoint adjustments stay blocked until you confirm. First disable other controllers for these devices. Native control is not enabled automatically.",
         "data": {
           "confirm_other_controllers_disabled": "Other controllers for these devices are disabled"
+        }
+      },
+      "control_mode": {
+        "title": "Switch control mode",
+        "description": "All existing room assignments are preserved. Shadow only calculates proposals. Native controls devices after another confirmation. Existing manual pauses remain. A previous controller veto still requires explicit release.",
+        "data": {
+          "mode": "Control mode",
+          "automatic_heat": "Automatic heating start (optional)",
+          "control_enable": "Native enable signal (optional)",
+          "confirm_mode_change": "I confirm this mode change"
+        },
+        "data_description": {
+          "automatic_heat": "Empty means no automatic starts. Only selected devices may change from Off to Heat after sustained confirmed heating demand. Switching off manually blocks restart until hand-back. Paused or excluded devices stay blocked. Requires a supporting App version.",
+          "control_enable": "Optional input_boolean or binary_sensor. Must be On for final Native approval. It may be Off in Shadow. A saved signal is preserved during reconfiguration. Other controllers must still be safely disabled."
         }
       }
     },
@@ -146,7 +162,14 @@
       "invalid_reference_c": "Enter a finite reference temperature between 5 and 35 °C, for example 20 or 22.",
       "duplicate_observation": "Choose distinct sensors for the optional readings.",
       "invalid_observation": "Check the sensor types for ventilation and compressor readings.",
-      "invalid_cycle_duration": "Set the short cycle threshold to a whole number from 1 to 60 minutes."
+      "invalid_cycle_duration": "Set the short cycle threshold to a whole number from 1 to 60 minutes.",
+      "native_controller_conflict": "Another controller ({controller}) still manages these devices. Disable it through its maintenance/enable mechanism, then confirm again.",
+      "invalid_control_mode": "Select Shadow or Native.",
+      "mode_confirmation_required": "Explicitly confirm the mode change.",
+      "invalid_automatic_heat": "Select each existing, available device at most once. Heat and Off modes are required. Open pauses, exclusions and unconfirmed devices prevent selection.",
+      "heat_start_not_supported": "Automatic heating start is unsupported by this App or the App is unreachable. Clear the list or check the App.",
+      "invalid_control_enable": "Select an existing input_boolean or binary_sensor.",
+      "control_enable_off": "The saved enable signal is Off, unknown or unavailable. Turn it On and confirm again. Existing settings remain unchanged."
     },
     "abort": {
       "duplicate_climate": "An indoor unit was assigned to another ClimatIQ entry during setup. Start setup again.",
@@ -296,6 +319,12 @@
       "options": {
         "auto": "Auto (reported step)",
         "1.0": "1 °C (whole degrees only)"
+      }
+    },
+    "control_mode": {
+      "options": {
+        "shadow": "Shadow – proposals only",
+        "native": "Native – control devices"
       }
     }
   },

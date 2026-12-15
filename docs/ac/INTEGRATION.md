@@ -1,4 +1,4 @@
-# ClimatIQ für Home Assistant · Integration 0.9.0 · App 0.4.1
+# ClimatIQ für Home Assistant · Integration 0.10.0 · App 0.5.0
 
 Die Einrichtung aktiviert zunächst nur die Komfortbewertung. Optional gibt es eine schaltfreie Heizvorschau und eine separat freizugebende Heizregelung. Die App berechnet und validiert Heizschritte. Ausschließlich die HA-Integration sendet Stellbefehle. Ein HA-Token wird nicht benötigt. Mit der Raumkarte kannst du außerdem eine Empfindung melden, den Gerätesollwert ändern oder eine Handpause beenden.
 
@@ -94,15 +94,23 @@ Die Attribute des Komfortsensors zeigen den beobachteten Sollwert (`shadow_obser
 
 ## Optionale native Heizregelung
 
-Unter **Neu konfigurieren** die native Heizregelung aktivieren und abschließend bestätigen, dass alle anderen Regler für diese Geräte deaktiviert sind. Erforderlich sind HA und Geräte in °C, externe Raumtemperatursensoren mit gültigen °C-Werten, Komfortgrenzen zwischen 16 und 28 °C sowie Geräte mit Einzeltemperatur, gemeldeten Grenzen und 0,5- oder 1-Grad-Raster.
+Unter **Neu konfigurieren → Nur Steuerungsmodus wechseln** bleiben Räume, Sensoren und Komfortgrenzen erhalten. Zuerst **Shadow** prüfen. Für **Native** alle anderen schreibenden Regler sperren und die Geräteliste bestätigen. Ein optionales Freigabesignal muss bei der Bestätigung und vor jedem Befehl eingeschaltet sein. Vor Rückgabe an den alten Regler zuerst **Shadow** bestätigen und ausstehende Geräteantworten prüfen. Beim Rückwechsel werden die Startfreigaben gelöscht. Gerätesollwerte bleiben erhalten.
 
-Die App plant je Abruf höchstens einen Sollwertschritt für die gesamte Anlage. Bei mehreren geeigneten Geräten hat die größte Abweichung Vorrang. Die Messwerte müssen mindestens 60 Sekunden auseinanderliegen und innerhalb der letzten zehn Minuten erfasst worden sein. Der jüngste darf höchstens fünf Minuten alt sein. Steigt die Temperatur bereits in Richtung Komfortbereich oder fällt sie entsprechend, wartet die Regelung. Sie erhöht den Sollwert höchstens bis zur oberen Komfortgrenze und senkt ihn höchstens bis zur unteren. Die HA-Integration verwaltet Pausen, Zustand und Gerätebestätigung, prüft die Antwort erneut und leitet ausschließlich `climate.set_temperature` weiter. Zwischen Stellversuchen liegen mindestens 15 Minuten. Die Regelung startet keine ausgeschalteten Geräte und ändert weder Betriebsart noch Lüfter. Kühlung oder ein unklarer Betriebsmodus eines Geräts sperrt Heizschritte für die gesamte Anlage. Bei fehlenden Voraussetzungen oder Backend-Ausfall erfolgen keine neuen Stellbefehle.
+Erforderlich sind HA und Geräte in °C, externe Raumtemperatursensoren mit gültigen °C-Werten, Komfortgrenzen zwischen 16 und 28 °C sowie Geräte mit Einzeltemperatur, gemeldeten Grenzen und 0,5- oder 1-Grad-Raster.
+
+Die App plant je Abruf höchstens einen Sollwertschritt für die gesamte Anlage. Bei mehreren geeigneten Geräten hat die größte Abweichung Vorrang. Die Messwerte müssen mindestens 60 Sekunden auseinanderliegen und innerhalb der letzten zehn Minuten erfasst worden sein. Der jüngste darf höchstens fünf Minuten alt sein. Steigt die Temperatur bereits in Richtung Komfortbereich oder fällt sie entsprechend, wartet die Regelung. Sie erhöht den Sollwert höchstens bis zur oberen Komfortgrenze und senkt ihn höchstens bis zur unteren. Die HA-Integration verwaltet Pausen, Zustand und Gerätebestätigung, prüft die Antwort erneut und sendet Änderungen über `climate.set_temperature`. Zwischen Regelentscheidungen mit Gerätebefehl liegen mindestens 15 Minuten. Automatisches Abschalten und Lüfterwahl sind nicht enthalten. Kühlung oder ein unklarer Betriebsmodus eines Geräts sperrt Heizschritte für die gesamte Anlage. Bei fehlenden Voraussetzungen oder Backend-Ausfall erfolgen keine neuen Stellbefehle.
+
+**Automatischer Heizstart** gilt nur für die ausgewählten Innengeräte. Der Raum muss mindestens fünf Minuten durchgehend zu kalt sein. Der Startwert liegt auf der ersten Rasterstufe ab Bandmitte innerhalb der Komfortgrenzen. Bei Bedarf wird zuerst der Sollwert im ausgeschalteten Zustand gesetzt. Erst nach Bestätigung und erneuter Prüfung darf `climate.set_hvac_mode` auf Heizen wechseln. Bei gemeinsamem Raumfühler verhindert ein bereits heizendes Gerät einen zweiten Start. Nach manuellem Ausschalten oder gescheitertem Heizstart ist die Rückgabe am Raumdialog erforderlich.
 
 Ein erkannter Handeingriff an Betriebsart, Sollwert oder Lüfter pausiert das betreffende Gerät für 30 Minuten. Fehlt die Bestätigung nach 90 Sekunden, pausiert die Regelung ebenfalls. „Zurück zur Automatik“ hebt nur die noch identische Pause nach dauerhafter Speicherung auf. Die Aktion schaltet nichts. Ein folgender regulärer Abruf prüft den nächsten Schritt. Zum Abschalten die native Heizregelung unter **Neu konfigurieren** deaktivieren. Bereits gesetzte Sollwerte bleiben bestehen.
 
 Die bestehende Heizvorschau bleibt separat aktivierbar und schaltet auch bei eingeschalteter nativer Regelung selbst nichts. Ihr Vorschlag ist keine Ausführungsbestätigung.
 
 Ältere Einträge mit externer Statuskopplung unter **Neu konfigurieren** prüfen. Die frühere Übergabe an einen externen Regler entfällt. Ein Update oder das Entfernen der Integration beendet keine andere Steuerung.
+
+## Live-Protokoll
+
+Unter **Einstellungen → Apps → ClimatIQ → Protokoll** stehen die Uhrzeit in UTC, die Komfortbewertung und je Planungszyklus die Innengeräte in Einrichtungsreihenfolge. `mode=shadow` zeigt nur Vorschläge. Bei `mode=native` prüft HA die Vorschläge erneut. `readback_reported` mit `action=prepare_heat` meldet die Vorbereitung, `action=start_heat` den Wechsel zum Heizmodus. Erst `result=confirmed` bestätigt den jeweiligen Schritt. Das Protokoll enthält Mess- und Sollwerte. Beim Weitergeben auf Datenschutz achten.
 
 ## Betrieb und Entfernen
 

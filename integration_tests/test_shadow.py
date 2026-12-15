@@ -72,7 +72,7 @@ async def shadow_plant(hass, enable_custom_integrations, request):
     )
     entry.add_to_hass(hass)
 
-    async def backend(hass, url, path, payload=None):
+    async def backend(hass, url, path, payload=None, *, headers=None):
         if path == "health":
             return {
                 "service": "climatiq",
@@ -235,7 +235,7 @@ async def test_broken_response_clears_previous_proposal(hass, shadow_plant, fail
     assert output(hass, entry)["shadow_state"] == "proposed"
     original = api._request
 
-    async def broken(hass, url, path, payload=None):
+    async def broken(hass, url, path, payload=None, *, headers=None):
         if path != "control":
             return await original(hass, url, path, payload)
         if failure == "transport":
@@ -263,7 +263,7 @@ async def test_inflight_data_race_discards_stale_proposal(hass, shadow_plant, ch
     entered, release = asyncio.Event(), asyncio.Event()
     original = api._request
 
-    async def delayed(hass, url, path, payload=None):
+    async def delayed(hass, url, path, payload=None, *, headers=None):
         response = await original(hass, url, path, payload)
         if path == "control":
             entered.set()

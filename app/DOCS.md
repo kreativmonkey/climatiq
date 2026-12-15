@@ -1,8 +1,8 @@
-# ClimatIQ · 0.4.0
+# ClimatIQ · 0.5.0
 
-The heating planner now supports an optional device setpoint range for rooms with external sensors. Update the app before the integration. Existing clients can keep sending their original requests.
+Follow heating proposals and device reports in the app log. Automatic heating starts require an explicit selection in the integration. Update the app before the integration. Existing clients can keep sending their original requests.
 
-The app provides comfort assessment, a separate heating preview, and an opt-in heating planner with command validation. It has no Home Assistant credentials, entity IDs or service access. Only the HA integration relays validated temperature commands. No HA token is required.
+The app provides comfort assessment, a separate heating preview, and an opt-in heating planner with command validation. It has no Home Assistant credentials, entity IDs or service access. Only the HA integration relays validated commands. No HA token is required.
 
 ## Installation
 
@@ -16,11 +16,17 @@ The HTTP API has no authentication and is intended for a trusted internal networ
 
 Control is off by default and can only be enabled through **Reconfigure** on an existing integration entry. Explicitly confirm that all other controllers for these devices are disabled. HA and devices must use °C. Each indoor unit needs a valid external room temperature sensor, a comfort band within 16–28 °C, single-target temperature support, reported device limits, and a 0.5 or 1 °C step.
 
-The app plans and validates at most one temperature step per request for the whole system, using recent measurements, trend, comfort bounds, device limits and grid. The HA integration owns device identities, persistent pauses, command readback and the service relay. It rechecks the proposal and current state before calling only `climate.set_temperature`. Attempts are spaced at least 15 minutes apart. It does not turn devices on, change HVAC mode or adjust fans. Cooling or an unknown operating mode on any indoor unit blocks heating commands for the system. Missing prerequisites or an unavailable backend prevent new commands.
+The app plans and validates at most one temperature step per request for the whole system, using recent measurements, trend, comfort bounds, device limits and grid. The HA integration owns device identities, persistent pauses, command readback and the service relay. It rechecks the proposal and current state before each call. Normal setpoint adjustments use `climate.set_temperature`. Heating starts are opt-in per unit. They can require a preparation call while off, followed by `climate.set_hvac_mode` after the target is confirmed and the planner reconfirms demand. These two calls count as one adjustment. Adjustments are at least 15 minutes apart. Cooling or an unknown operating mode on any indoor unit blocks heating commands for the system. Missing prerequisites or an unavailable backend prevent new commands.
 
-A detected manual change to mode, temperature or fan pauses that unit for 30 minutes. An expected device readback not received within 90 seconds also causes a pause. **Return to automation** releases only the matching current pause after saving it. It sends no device command. A subsequent regular update decides whether to act. Disabling native control or removing the integration stops its control but does not restore previous setpoints.
+A detected manual change to mode, temperature or fan pauses that unit for 30 minutes. Missing readback for 90 seconds also causes a pause. A manual shutdown or failed start on a start-enabled unit needs an explicit hand-back. **Return to automation** releases only the matching current pause after saving it. It sends no device command. A subsequent regular update decides whether to act. Disabling native control or removing the integration stops its control but does not restore previous setpoints.
 
 The existing heating preview is independent and never executes commands. Its proposal is not confirmation of a native control action. Stop all other controllers before enabling native control. Removing the integration does not stop another controller.
+
+## Live log
+
+During normal polling, `assess` summarizes comfort across the installation. Each `control` request shows its mode and one line per unit, numbered from 1 in setup order. Times are UTC. Temperatures, targets and sample ages can reveal household activity. No HA names or entity IDs are sent. Health checks are silent.
+
+The optional HTTP headers `X-ClimatIQ-Mode` and `X-ClimatIQ-Readback` carry diagnostics only. A proposal remains subject to local checks. A later `readback_reported` line relays the HA observation, with `action=prepare_heat` for the target while off and `action=start_heat` for the mode change. Reports are best effort and may be absent after a restart. The HA integration stores the most recent result locally.
 
 ## HTTP API v1
 
@@ -47,3 +53,5 @@ Comfort values are `below`, `within`, `above`, or `unknown`. The defrost estimat
 `POST /v1/control` takes `request_id` (32 hexadecimal characters), `outdoor_c`, and `units` in the preview format with an additional required boolean `blocked` per unit. It returns the same request ID and either `command: null` or `command: {index, from_c, to_c}`. A command changes one already-heating unit by one reported step within both device limits and 16–30 °C. Planning requires reports at least 60 seconds apart within the last ten minutes. The newest must be at most five minutes old. The deviation must persist without a recovering trend. Among eligible units the largest deviation takes priority.
 
 When `GET /v1/health` advertises `setpoint_margin: true`, the caller may include `setpoint_margin_c` per control unit. Omission or zero stops upward steps at the upper comfort limit and downward steps at the lower limit. A positive value (0.5 to 3 K in 0.5 K increments) extends those directional limits symmetrically. The caller must first observe stable device settings for 15 minutes. A step beyond the original limit also requires a continuous deviation spanning at least 300 seconds, measured back from the latest reading, with no gaps over 300 seconds. The ten-minute trend and freshness checks still apply. The endpoint is stateless and never executes commands. The HA integration owns timing, manual pauses and confirmation.
+
+When health advertises `heat_start: true`, the caller may set `allow_heat_start: true` on an eligible off unit. For a sustained cold deviation of at least five minutes, the planner can return a command with an additional `hvac_mode` field equal to `heat`. The start target is the first device step at or above the midpoint of the comfort band, within that band. The device margin never extends the start range.

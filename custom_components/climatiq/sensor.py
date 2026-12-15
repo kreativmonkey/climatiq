@@ -168,7 +168,11 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
     def extra_state_attributes(self):
         result = self.coordinator.data[self._index].copy()
         result.pop("comfort")
+        if self.climate in self.coordinator.config_entry.data.get("automatic_heat", []):
+            result["automatic_heat"] = True
         if self.coordinator.native:
+            if self.coordinator.native.data.get("held", {}).get(self.climate):
+                result["resume_required"] = True
             result["last_readback"] = self.coordinator.native.data.get(
                 "readback", {}
             ).get(self.climate)

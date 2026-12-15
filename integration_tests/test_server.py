@@ -5,6 +5,10 @@ import threading
 import copy
 import subprocess
 import sys
+import os
+import queue
+import re
+from pathlib import Path
 
 import pytest
 
@@ -51,7 +55,7 @@ def payload(**changes):
 def test_health(endpoint):
     assert request(endpoint, method="GET", path="/v1/health") == (
         200,
-        {"service": "climatiq", "api": 1, "setpoint_margin": True},
+        {"service": "climatiq", "api": 1, "setpoint_margin": True, "heat_start": True},
     )
 
 
@@ -168,11 +172,16 @@ def test_raw_framing(endpoint, headers, body, status):
         assert json.loads(response.read()) == {"error": "request_rejected"}
 
 
-def test_routes_and_silence(endpoint, capsys):
+def test_routes_emit_redacted_errors(endpoint, capsys):
     assert request(endpoint, method="GET", path="/secret-user-value")[0] == 404
     assert request(endpoint, method="DELETE")[0] == 501
     assert request(endpoint, b"secret-user-value")[0] == 400
-    assert capsys.readouterr() == ("", "")
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "secret-user-value" not in err
+    assert "request_rejected http=404" in err
+    assert "request_rejected http=501" in err
+    assert "request_rejected http=400" in err
 
 
 def test_body_timeout(endpoint, monkeypatch):
@@ -463,9 +472,14 @@ def test_preview_no_names_or_logs(endpoint, capsys):
 def test_preview_standalone_import(tmp_path):
     # Same sibling-import path as `python3 server.py`, without binding a port.
     from zipfile import ZipFile
-    from scripts.package_ha import DIST
+    from scripts.package_ha import APP, ROOT
 
-    with ZipFile(DIST / "climatiq-app.zip") as bundle:
+    # Stage in pytest's temporary directory; never modify repository dist/.
+    archive = tmp_path / "app.zip"
+    with ZipFile(archive, "w") as bundle:
+        for name in APP:
+            bundle.write(ROOT / "app" / name, "climatiq/" + name)
+    with ZipFile(archive) as bundle:
         bundle.extractall(tmp_path)
     directory = tmp_path / "climatiq"
     result = subprocess.run(
@@ -485,3 +499,373 @@ def test_preview_standalone_import(tmp_path):
     assert json.loads(result.stdout) == {
         "units": [{"reason": "confirm_step", "setpoint_c": 22.0}]
     }
+
+
+def control_payload(units=None):
+    return {
+        "request_id": "abcdef0123456789abcdef0123456789",
+        "outdoor_c": 5,
+        "units": units if units is not None else [dict(preview_unit(), blocked=False)],
+    }
+
+
+def control_request(endpoint, units=None, headers=None):
+    return request(
+        endpoint,
+        json.dumps(control_payload(units)),
+        path="/v1/control",
+        headers={"Content-Type": "application/json", **(headers or {})},
+    )
+
+
+def test_assess_summary_only_and_health_no_spam(endpoint, capsys):
+    capsys.readouterr()
+    for _ in range(3):
+        assert request(endpoint, method="GET", path="/v1/health")[0] == 200
+    assert capsys.readouterr() == ("", "")
+    assert request(endpoint, json.dumps(payload()))[0] == 200
+    out, err = capsys.readouterr()
+    lines = err.splitlines()
+    assert out == "" and len(lines) == 1
+    assert re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ assess ", lines[0])
+    assert "outdoor_c=1" in err and "units=5" in err
+    assert (
+        "below=1" in err
+        and "within=2" in err
+        and "above=1" in err
+        and "unknown=1" in err
+    )
+    assert "unit=" not in err
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        (None, "plan"),
+        ("shadow", "shadow"),
+        ("native", "native"),
+        ("SHADOW", "plan"),
+        ("secret-room", "plan"),
+    ],
+)
+def test_control_mode_whitelist_and_proposal_logs(endpoint, capsys, mode, expected):
+    capsys.readouterr()
+    headers = {} if mode is None else {"X-ClimatIQ-Mode": mode}
+    status, data = control_request(endpoint, headers=headers)
+    assert status == 200
+    assert data["command"] == {"index": 0, "from_c": 22, "to_c": 22.5}
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert f"control mode={expected} outdoor_c=5 units=1 proposed=1" in err
+    assert "unit=1 room_c=19 min_c=20 max_c=24 setpoint_c=22 status=proposed" in err
+    assert "hvac=heat sample_age_s=0 from_c=22 to_c=22.5" in err
+    assert control_payload()["request_id"] not in err
+    assert "secret-room" not in err and "confirmed" not in err
+
+
+@pytest.mark.parametrize(
+    "changes,expected",
+    [
+        ({"blocked": True}, "blocked"),
+        ({"mode": "off"}, "not_heating"),
+        ({"mode": "other"}, "conflict"),
+        ({"samples": []}, "insufficient_data"),
+        ({"samples": [[0, 19]]}, "insufficient_data"),
+        ({"samples": [[30, 19], [0, 19]]}, "insufficient_data"),
+        ({"samples": [[600, 19], [301, 19]]}, "insufficient_data"),
+        ({"samples": [[60, 22], [0, 22]]}, "hold"),
+    ],
+)
+def test_control_statuses_do_not_invent_confirmation(
+    endpoint, capsys, changes, expected
+):
+    capsys.readouterr()
+    unit = {**preview_unit(), "blocked": False, **changes}
+    assert control_request(endpoint, [unit])[0] == 200
+    err = capsys.readouterr().err
+    assert f"status={expected}" in err
+    assert "readback_reported" not in err and "confirmed" not in err
+
+
+def test_conflict_logged_for_all_units_and_latest_sample_not_input_order(
+    endpoint, capsys
+):
+    capsys.readouterr()
+    units = [
+        {**preview_unit(samples=[[0, 18], [120, 19], [60, 18.5]]), "blocked": False},
+        {**preview_unit(mode="other"), "blocked": False},
+    ]
+    assert control_request(endpoint, units)[1]["command"] is None
+    err = capsys.readouterr().err
+    assert "conflict=2" in err
+    assert "unit=1 room_c=18" in err and err.count("status=conflict") == 2
+
+
+def test_heat_start_is_only_a_proposal(endpoint, capsys, monkeypatch):
+    command = {"index": 0, "from_c": 20, "to_c": 22, "hvac_mode": "heat"}
+    monkeypatch.setattr(
+        server,
+        "control",
+        lambda data: {"request_id": data["request_id"], "command": command},
+    )
+    capsys.readouterr()
+    status, result = control_request(endpoint)
+    assert status == 200 and result["command"] == command
+    err = capsys.readouterr().err
+    assert "status=heat_start_proposed" in err and "from_c=20 to_c=22" in err
+    assert "confirmed" not in err
+
+
+@pytest.mark.parametrize("action", [None, "setpoint", "prepare_heat", "start_heat"])
+@pytest.mark.parametrize(
+    "outcome,observed", [("confirmed", 22.5), ("changed", 23), ("timeout", None)]
+)
+def test_readback_whitelist_and_action_are_explicit(
+    endpoint, capsys, action, outcome, observed
+):
+    item = {"unit": 1, "result": outcome, "requested_c": 22.5, "observed_c": observed}
+    if action is not None:
+        item["action"] = action
+    capsys.readouterr()
+    assert (
+        control_request(endpoint, headers={"X-ClimatIQ-Readback": json.dumps([item])})[
+            0
+        ]
+        == 200
+    )
+    err = capsys.readouterr().err
+    assert (
+        f"readback_reported mode=plan unit=1 result={outcome} action={action or 'setpoint'}"
+        in err
+    )
+    assert (
+        "requested_c=22.5 observed_c="
+        + ("unknown" if observed is None else str(observed))
+        in err
+    )
+    if action is None:
+        assert "action=start_heat" not in err
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "private-token",
+        "[" * 1100,
+        "x" * 8193,
+        "{}",
+        "null",
+        "[NaN]",
+        '[{"unit":1,"unit":1,"result":"confirmed","requested_c":22,"observed_c":22}]',
+        json.dumps(
+            [{"unit": 0, "result": "confirmed", "requested_c": 22, "observed_c": 22}]
+        ),
+        json.dumps(
+            [{"unit": True, "result": "confirmed", "requested_c": 22, "observed_c": 22}]
+        ),
+        json.dumps(
+            [{"unit": 2, "result": "confirmed", "requested_c": 22, "observed_c": 22}]
+        ),
+        json.dumps(
+            [
+                {
+                    "unit": 1,
+                    "result": "private-token",
+                    "requested_c": 22,
+                    "observed_c": 22,
+                }
+            ]
+        ),
+        json.dumps(
+            [{"unit": 1, "result": "confirmed", "requested_c": True, "observed_c": 22}]
+        ),
+        json.dumps(
+            [
+                {
+                    "unit": 1,
+                    "result": "confirmed",
+                    "requested_c": 22,
+                    "observed_c": "private-token",
+                }
+            ]
+        ),
+        json.dumps(
+            [
+                {
+                    "unit": 1,
+                    "result": "confirmed",
+                    "requested_c": 22,
+                    "observed_c": float("inf"),
+                }
+            ]
+        ),
+        json.dumps(
+            [
+                {
+                    "unit": 1,
+                    "result": "confirmed",
+                    "requested_c": 22,
+                    "observed_c": 22,
+                    "name": "private-token",
+                }
+            ]
+        ),
+        json.dumps(
+            [
+                {
+                    "unit": 1,
+                    "result": "confirmed",
+                    "requested_c": 22,
+                    "observed_c": 22,
+                    "action": "private-token",
+                }
+            ]
+        ),
+    ],
+)
+def test_invalid_readback_never_changes_http_result_or_leaks(endpoint, capsys, value):
+    expected = control_request(endpoint)
+    capsys.readouterr()
+    assert control_request(endpoint, headers={"X-ClimatIQ-Readback": value}) == expected
+    err = capsys.readouterr().err
+    assert "readback_ignored reason=invalid_header" in err
+    assert "private-token" not in err and "readback_reported" not in err
+
+
+def test_duplicate_readback_unit_rejects_entire_header(endpoint, capsys):
+    item = {"unit": 1, "result": "confirmed", "requested_c": 22, "observed_c": 22}
+    capsys.readouterr()
+    units = [{**preview_unit(), "blocked": False}] * 2
+    assert (
+        control_request(
+            endpoint, units, {"X-ClimatIQ-Readback": json.dumps([item, item])}
+        )[0]
+        == 200
+    )
+    err = capsys.readouterr().err
+    assert "readback_reported" not in err and "readback_ignored" in err
+
+
+def test_duplicate_headers_use_neutral_mode_and_ignore_readback(endpoint, capsys):
+    body = json.dumps(control_payload()).encode()
+    item = json.dumps(
+        [{"unit": 1, "result": "confirmed", "requested_c": 22, "observed_c": 22}]
+    )
+    capsys.readouterr()
+    with socket.create_connection(endpoint, timeout=3) as sock:
+        sock.sendall(
+            (
+                "POST /v1/control HTTP/1.0\r\nHost: private-host\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\nX-ClimatIQ-Mode: shadow\r\nX-ClimatIQ-Mode: native\r\n"
+                f"X-ClimatIQ-Readback: {item}\r\nX-ClimatIQ-Readback: {item}\r\n\r\n"
+            ).encode()
+            + body
+        )
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        assert response.status == 200
+        response.read()
+    err = capsys.readouterr().err
+    assert "control mode=plan" in err and "readback_ignored" in err
+    assert "private-host" not in err
+
+
+def test_logging_failure_does_not_change_api(endpoint, monkeypatch):
+    class BrokenStderr:
+        def write(self, text):
+            raise OSError("private-sink")
+
+    expected = control_request(endpoint)
+    monkeypatch.setattr(server.sys, "stderr", BrokenStderr())
+    assert control_request(endpoint) == expected
+    assert request(endpoint, b"private-token")[0] == 400
+
+
+def test_subprocess_logs_are_flushed_while_running_and_pipes_are_drained():
+    code = """
+import signal
+from app.server import Handler, Server
+signal.signal(signal.SIGTERM, signal.default_int_handler)
+with Server(('127.0.0.1', 0), Handler) as server:
+    print(server.server_address[1], flush=True)
+    try:
+        server.serve_forever(poll_interval=0.02)
+    except KeyboardInterrupt:
+        pass
+"""
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    env.pop("PYTHONUNBUFFERED", None)
+    process = subprocess.Popen(
+        [sys.executable, "-c", code],
+        cwd=Path(server.__file__).resolve().parents[1],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    stdout, stderr = queue.Queue(), queue.Queue()
+
+    def drain(pipe, destination):
+        for line in iter(pipe.readline, b""):
+            destination.put(line.decode())
+        pipe.close()
+
+    readers = [
+        threading.Thread(target=drain, args=(process.stdout, stdout), daemon=True),
+        threading.Thread(target=drain, args=(process.stderr, stderr), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    try:
+        endpoint = ("127.0.0.1", int(stdout.get(timeout=5)))
+        assert "startup api=1" in stderr.get(timeout=5)
+        assert process.poll() is None
+        assert (
+            request(endpoint, method="GET", path="/v1/health")[1]["heat_start"] is True
+        )
+        with pytest.raises(queue.Empty):
+            stderr.get(timeout=0.1)
+        assert request(endpoint, json.dumps(payload()))[0] == 200
+        assert "assess mode=assess" in stderr.get(timeout=5)
+        readback = json.dumps(
+            [
+                {
+                    "unit": 1,
+                    "result": "confirmed",
+                    "requested_c": 22.5,
+                    "observed_c": 22.5,
+                    "action": "setpoint",
+                }
+            ]
+        )
+        assert (
+            control_request(
+                endpoint,
+                headers={"X-ClimatIQ-Mode": "shadow", "X-ClimatIQ-Readback": readback},
+            )[0]
+            == 200
+        )
+        lines = [stderr.get(timeout=5) for _ in range(3)]
+        assert "control mode=shadow" in lines[0]
+        assert "status=proposed" in lines[1]
+        assert "readback_reported" in lines[2] and "action=setpoint" in lines[2]
+        # Generate more than a pipe buffer while readers continuously drain both
+        # pipes. Logging must not deadlock an HTTP request or process shutdown.
+        for _ in range(3):
+            assert (
+                control_request(endpoint, [{**preview_unit(), "blocked": False}] * 128)[
+                    0
+                ]
+                == 200
+            )
+        assert process.poll() is None
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        for reader in readers:
+            reader.join(timeout=2)
+    assert process.returncode == 0

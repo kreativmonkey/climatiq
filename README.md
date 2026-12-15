@@ -7,10 +7,10 @@
 Set a comfort range for each room. See how warm it is by the sofa, adjust the indoor unit and tell ClimatIQ when the room feels cold or the fan sounds too loud.
 
 - **One view per outdoor unit.** Group indoor units and see which rooms are outside their comfort range.
-- **You're in control.** Manual changes pause native heating control for 30 minutes. Resume earlier from the room card.
+- **You're in control.** Setpoint and fan changes pause heating control for 30 minutes. Switching a unit off manually prevents automatic restarts until you return control.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.9.0 · App 0.4.1** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.10.0 · App 0.5.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 ## Get started
 
@@ -130,10 +130,24 @@ Use the room sensor's history to compare the actual setpoint (`shadow_observed_c
 Start by checking the readings and recording comfort feedback. Feedback stays in Home Assistant and informs comfort suggestions. It never directly changes temperatures. The optional heating preview runs a separate simulation and can differ from actual commands.
 
 1. Verify that each indoor unit accepts its advertised **0.5 or 1 °C** step. Choose a separate room temperature sensor for each controlled room and use Celsius in Home Assistant.
-2. Disable other controllers for these units. Open **Settings → Devices & services → ClimatIQ → Reconfigure**, turn off shadow control, enable native heating control and confirm the device list.
-3. Observe the first adjustments. ClimatIQ changes only units already in **Heat** mode. It never switches power, mode or fan speed. A conflicting mode blocks the entire group.
+2. Open **Settings → Devices & services → ClimatIQ → Reconfigure → Switch control mode only**. Existing room assignments, sensors and comfort bands stay in place.
+3. Choose **Shadow** to test. Under **Automatic heating start**, select only units that may switch from Off to Heat. Leave the list empty for setpoint adjustment only. An optional **Native enable signal** must be on for automatic commands. Use it to coordinate with another controller or maintenance switch.
+4. Disable all other writers. Choose **Native**, review the device list, start permissions and enable signal, then confirm. ClimatIQ blocks heating if a unit is cooling or has an unknown operating mode. It cannot detect every third-party automation.
+5. Check the first readback. To stop, switch back to **Shadow** before restoring the previous controller. This clears start permissions and leaves the current device settings in place.
 
-The app requires a sustained deviation and checks the temperature trend. Home Assistant checks the response against current device state, sends at most one step per outdoor unit every 15 minutes and watches for confirmation. Reconfigure again to disable control.
+ClimatIQ selects one adjustment per outdoor unit every 15 minutes at most. A start needs at least five minutes of sustained cold without recovery. If needed, Home Assistant first sets a target near the middle of the comfort band while the unit is off. Only a matching readback and renewed demand permit the second call to switch to Heat. A shared room sensor cannot start another unit while one using that sensor is heating. ClimatIQ does not switch units off automatically or select fan speeds. Devices that cannot confirm a setpoint while off may need a manual start.
+
+### Follow the planner
+
+Open **Settings → Apps → ClimatIQ → Log**. During control, each 30-second cycle shows the outdoor temperature, comfort counts and one line per unit in setup order. Times are UTC. The app logs temperatures and setpoints, without room names or entity IDs. Redact sensitive measurements before sharing logs.
+
+| Log field | Meaning |
+| --- | --- |
+| `mode=shadow` | Planning only. Home Assistant cannot send these proposals. |
+| `mode=native` | The integration checks the plan again before sending anything. |
+| `status=hold` / `blocked` | No adjustment selected / the unit is ineligible or waiting. |
+| `status=proposed` / `heat_start_proposed` | A suggested setpoint / start. |
+| `readback_reported` | Home Assistant reported the result of a setpoint, preparation or mode change. Check `action` and `result`. |
 
 **Upgrading from an earlier experiment?** The external hand-back adapter has been retired. Use **Reconfigure** to review the operating mode on older entries. An integration update cannot stop another controller. Leave native control disabled until you have stopped every other writer. Predictive energy scheduling and tariff optimization remain experimental goals.
 

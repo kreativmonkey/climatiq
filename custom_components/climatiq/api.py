@@ -1,6 +1,7 @@
 """Local, versioned ClimatIQ API. No Home Assistant credentials are required."""
 
 import asyncio
+import json
 import math
 import re
 
@@ -50,7 +51,7 @@ def normalize_url(raw: str) -> str:
     return str(url.origin())
 
 
-async def _request(hass, url, path, payload=None):
+async def _request(hass, url, path, payload=None, *, headers=None):
     session = async_get_clientsession(hass)
     try:
         async with asyncio.timeout(6):
@@ -58,6 +59,7 @@ async def _request(hass, url, path, payload=None):
                 "GET" if payload is None else "POST",
                 f"{url}/v1/{path}",
                 json=payload,
+                headers=headers,
                 allow_redirects=False,
             ) as response:
                 if response.status != 200:
@@ -70,15 +72,20 @@ async def _request(hass, url, path, payload=None):
     return data
 
 
-async def check_backend(hass, url):
+async def check_backend(hass, url, *, require_heat_start=False):
     data = await _request(hass, url, "health")
     if data.get("service") != "climatiq" or data.get("api") != 1:
+        raise BackendError
+    if require_heat_start and data.get("heat_start") is not True:
         raise BackendError
     return data.get("setpoint_margin") is True
 
 
-async def control(hass, url, payload):
-    data = await _request(hass, url, "control", payload)
+async def control(hass, url, payload, *, mode, readback=None):
+    headers = {"X-ClimatIQ-Mode": mode}
+    if readback:
+        headers["X-ClimatIQ-Readback"] = json.dumps([readback], allow_nan=False)
+    data = await _request(hass, url, "control", payload, headers=headers)
     if (
         set(data) != {"request_id", "command"}
         or data["request_id"] != payload["request_id"]
@@ -87,7 +94,13 @@ async def control(hass, url, payload):
     command = data["command"]
     if command is not None and (
         not isinstance(command, dict)
-        or set(command) != {"index", "from_c", "to_c"}
+        or (
+            set(command) != {"index", "from_c", "to_c"}
+            and not (
+                set(command) == {"index", "from_c", "to_c", "hvac_mode"}
+                and command["hvac_mode"] == "heat"
+            )
+        )
         or type(command["index"]) is not int
         or not 0 <= command["index"] < len(payload["units"])
         or any(

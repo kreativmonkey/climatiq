@@ -76,12 +76,14 @@
           "shadow_control": "Schattenbetrieb (keine Gerätebefehle)",
           "energy_sensor": "Stromverbrauchszähler der Anlage (optional)",
           "power_sensor": "Elektrische Leistung der Anlage (optional)",
-          "reference_c": "Heizgrad-Bezugstemperatur (°C)"
+          "reference_c": "Heizgrad-Bezugstemperatur (°C)",
+          "control_only": "Nur Steuerungsmodus wechseln (alle Zuordnungen behalten)"
         },
         "data_description": {
           "energy_sensor": "Kumulativer Energiezähler mit Geräteklasse Energie und Zustandsklasse total oder total_increasing in Wh, kWh oder MWh. Leer lassen oder die Auswahl löschen, um energieabhängige Kennzahlen auszulassen. Keine von ClimatIQ berechneten Sensoren verwenden.",
           "power_sensor": "Leistung der gesamten Klimaanlage in W, kW oder MW. Ermöglicht auch ohne Verdichtersensor eine Schätzung. Keinen Hauszähler wählen.",
-          "reference_c": "Bezugstemperatur für Heizgrade: 5 bis 35 °C, standardmäßig 20 °C. Auch 22 °C und Dezimalwerte sind möglich. Ändert keine Geräte- oder Raum-Sollwerte."
+          "reference_c": "Bezugstemperatur für Heizgrade: 5 bis 35 °C, standardmäßig 20 °C. Auch 22 °C und Dezimalwerte sind möglich. Ändert keine Geräte- oder Raum-Sollwerte.",
+          "control_only": "Öffnet den Schnellwechsel. Alle anderen Eingaben auf dieser Seite werden dabei ignoriert. Räume, Fühler und Komfortgrenzen bleiben erhalten."
         },
         "sections": {
           "observations": {
@@ -108,7 +110,7 @@
       },
       "native_confirm": {
         "title": "Native Heizregelung ausdrücklich freigeben",
-        "description": "Nach dem Speichern kann ClimatIQ die Heizsollwerte von {climates} ändern. Deaktiviere zuerst alle anderen Regler und Automationen für diese Geräte. Manuelle Änderungen pausieren die Regelung für 30 Minuten.",
+        "description": "ClimatIQ darf Heizsollwerte für {climates} ändern. Automatischer Heizstart ist nur für diese Geräte freigegeben – {starts}. Freigabesignal – {enable}. Sperre zuerst alle anderen Regler und Automationen dieser Geräte.",
         "data": {
           "confirm_other_controllers_disabled": "Ich habe alle anderen Regler für diese Geräte deaktiviert und gebe die native Heizregelung frei."
         }
@@ -118,6 +120,20 @@
         "description": "Die bisherige Controller-Kopplung wird entfernt. Bis zur Bestätigung bleiben Gerätesteuerung und Karten-Sollwertänderungen gesperrt. Deaktiviere zuerst andere Regler dieser Geräte. Es wird keine native Regelung automatisch aktiviert.",
         "data": {
           "confirm_other_controllers_disabled": "Andere Regler dieser Geräte sind deaktiviert"
+        }
+      },
+      "control_mode": {
+        "title": "Steuerungsmodus wechseln",
+        "description": "Alle vorhandenen Raumzuordnungen bleiben erhalten. Shadow berechnet nur Vorschläge. Native steuert die Geräte nach zusätzlicher Bestätigung. Bestehende Handpausen werden nicht aufgehoben. Beim Rückwechsel zu Shadow werden Startfreigaben entfernt.",
+        "data": {
+          "mode": "Steuerungsmodus",
+          "automatic_heat": "Automatischer Heizstart (optional)",
+          "control_enable": "Freigabesignal für Native (optional)",
+          "confirm_mode_change": "Ich bestätige diesen Moduswechsel"
+        },
+        "data_description": {
+          "automatic_heat": "Bei leerer Auswahl bleiben ausgeschaltete Geräte aus. Nur ausgewählte Geräte dürfen bei länger bestätigtem Heizbedarf von Aus nach Heizen wechseln. Manuelles Ausschalten sperrt den Wiederstart bis zur Rückgabe. Pausierte oder ausgeschlossene Geräte bleiben gesperrt. Benötigt eine unterstützende App-Version.",
+          "control_enable": "Ein ausgewählter Schalter oder Binärsensor muss zur Freigabe und vor jedem Befehl eingeschaltet sein. In Shadow darf er aus sein. Ein gespeichertes Signal bleibt bei Rekonfiguration erhalten. Andere Steuerungen müssen unabhängig davon sicher gesperrt sein."
         }
       }
     },
@@ -146,7 +162,14 @@
       "invalid_reference_c": "Gib eine endliche Bezugstemperatur zwischen 5 und 35 °C ein, zum Beispiel 20 oder 22.",
       "duplicate_observation": "Bitte unterschiedliche Sensoren für die optionalen Messwerte auswählen.",
       "invalid_observation": "Bitte die Sensortypen für Lüftung und Verdichter prüfen.",
-      "invalid_cycle_duration": "Kurztaktgrenze in ganzen Minuten von 1 bis 60 angeben."
+      "invalid_cycle_duration": "Kurztaktgrenze in ganzen Minuten von 1 bis 60 angeben.",
+      "native_controller_conflict": "Eine andere Steuerung ({controller}) verwaltet diese Geräte noch. Zuerst über deren Wartungs-/Freigabeweg sperren und erneut bestätigen.",
+      "invalid_control_mode": "Wähle Shadow oder Native.",
+      "mode_confirmation_required": "Bestätige den Moduswechsel ausdrücklich.",
+      "invalid_automatic_heat": "Wähle jedes vorhandene, verfügbare Gerät höchstens einmal. Erforderlich sind die Modi Heizen und Aus. Offene Pausen, Ausschlüsse und unbestätigte Geräte verhindern die Auswahl.",
+      "heat_start_not_supported": "Der automatische Heizstart ist für diese App nicht verfügbar oder die App ist nicht erreichbar. Liste leeren oder App prüfen.",
+      "invalid_control_enable": "Wähle einen vorhandenen input_boolean oder binary_sensor.",
+      "control_enable_off": "Das gespeicherte Freigabesignal ist aus, unbekannt oder nicht verfügbar. Einschalten und erneut bestätigen. Die bisherigen Einstellungen bleiben erhalten."
     },
     "abort": {
       "duplicate_climate": "Ein Innengerät wurde während der Einrichtung einem anderen ClimatIQ-Eintrag zugeordnet. Starte die Einrichtung erneut.",
@@ -296,6 +319,12 @@
       "options": {
         "auto": "Auto (gemeldete Schrittweite)",
         "1.0": "1 °C (nur ganze Grad)"
+      }
+    },
+    "control_mode": {
+      "options": {
+        "shadow": "Shadow – nur Vorschläge",
+        "native": "Native – Geräte steuern"
       }
     }
   },

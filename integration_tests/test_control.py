@@ -455,6 +455,82 @@ def test_plant_selection_and_mode_conflict(call):
     assert call(payload([unit(), unit()]))["command"]["index"] == 0
 
 
+def test_explicit_heat_start_uses_first_comfort_midpoint_raster(call):
+    item = unit(
+        mode="off",
+        allow_heat_start=True,
+        setpoint_c=16,
+        samples=[[300, 18], [150, 18], [0, 18]],
+    )
+    assert call(payload([item]))["command"] == {
+        "index": 0,
+        "from_c": 16.0,
+        "to_c": 22.0,
+        "hvac_mode": "heat",
+    }
+
+
+@pytest.mark.parametrize("current", [22, 23])
+def test_heat_start_always_targets_midpoint_raster(call, current):
+    item = unit(
+        mode="off",
+        allow_heat_start=True,
+        setpoint_c=current,
+        samples=[[300, 18], [150, 18], [0, 18]],
+    )
+    assert call(payload([item]))["command"] == {
+        "index": 0,
+        "from_c": float(current),
+        "to_c": 22.0,
+        "hvac_mode": "heat",
+    }
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"mode": "off", "allow_heat_start": False},
+        {"mode": "off", "allow_heat_start": True, "blocked": True},
+        {"mode": "off", "allow_heat_start": True, "samples": [[299, 19], [0, 19]]},
+        {
+            "mode": "off",
+            "allow_heat_start": True,
+            "samples": [[300, 19], [150, 19], [0, 19.1]],
+        },
+        {"mode": "off", "allow_heat_start": True, "setpoint_c": 22},
+        {"mode": "off", "allow_heat_start": True, "step_c": 0.3},
+        {"mode": "off", "allow_heat_start": True, "device_min_c": 15},
+        {"mode": "off", "allow_heat_start": True, "device_max_c": 21.5},
+    ],
+)
+def test_heat_start_keeps_existing_safety_and_evidence_limits(call, changes):
+    assert call(payload([unit(**changes)]))["command"] is None
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true", [], {}])
+def test_allow_heat_start_must_be_boolean(endpoint, value):
+    data = payload([unit(mode="off", allow_heat_start=value)])
+    with pytest.raises(ValueError):
+        planner.control(data)
+    assert http(endpoint, json.dumps(data)) == (400, {"error": "request_rejected"})
+
+
+def test_heat_start_competes_by_largest_comfort_violation(call):
+    start = unit(
+        mode="off",
+        allow_heat_start=True,
+        setpoint_c=16,
+        samples=[[300, 19], [150, 19], [0, 19]],
+    )
+    larger = unit(
+        mode="off",
+        allow_heat_start=True,
+        setpoint_c=16,
+        samples=[[300, 17], [150, 17], [0, 17]],
+    )
+    assert call(payload([start, larger]))["command"]["index"] == 1
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -549,13 +625,16 @@ def test_truncated_request(endpoint):
         assert response.status == 400
 
 
-def test_no_logs_or_extra_response_data(endpoint, capsys):
+def test_cycle_summary_excludes_request_ids_and_rejected_payloads(endpoint, capsys):
     assert http(endpoint, json.dumps(payload(request_id=REQUEST_ID.upper())))[1] == {
         "request_id": REQUEST_ID.upper(),
         "command": {"index": 0, "from_c": 22.0, "to_c": 22.5},
     }
     assert http(endpoint, b"private-user-value")[0] == 400
-    assert capsys.readouterr() == ("", "")
+    out, err = capsys.readouterr()
+    assert not out
+    assert "status=proposed" in err and "request_rejected http=400" in err
+    assert REQUEST_ID not in err.lower() and "private-user-value" not in err
     assert http(endpoint, None, path="/v1/health", method="GET")[0] == 200
     assert (
         http(

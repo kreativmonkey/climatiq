@@ -14,6 +14,7 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, UnitOfTemperat
 from homeassistant.data_entry_flow import FlowResult, section
 from homeassistant.helpers import device_registry as dr, entity_registry as er, selector
 from homeassistant.util.unit_conversion import TemperatureConverter
+from homeassistant.util import dt as dt_util
 
 from . import DOMAIN, legacy_entry
 from .api import BackendError, check_backend, normalize_url, suggest_url
@@ -80,6 +81,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._templates: list[dict[str, Any]] = []
         self._room_index = 0
         self._control_release_confirmed = False
+        self._quick_control = False
 
     def _used_climates(self) -> set[str]:
         return {
@@ -202,6 +204,16 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Select the backend and indoor units belonging to one installation."""
         errors: dict[str, str] = {}
         existing = self._existing
+        if existing and user_input and user_input.get("control_only") is True:
+            self._data = {
+                key: value
+                for key, value in existing.data.items()
+                if key != "controller_status"
+            }
+            self._units = [dict(unit) for unit in existing.data.get("units", [])]
+            self._quick_control = True
+            self._control_release_confirmed = False
+            return await self.async_step_control_mode()
         previous = (
             {
                 key: value
@@ -346,6 +358,9 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         fields[vol.Optional("observations")] = _observation_section()
         if existing:
+            fields[vol.Optional("control_only", default=False)] = (
+                selector.BooleanSelector()
+            )
             fields[vol.Optional("native_control", default=False)] = (
                 selector.BooleanSelector()
             )
@@ -378,6 +393,262 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return entity_id.startswith("climate.") and (
             self.hass.states.get(entity_id) is not None
             or er.async_get(self.hass).async_get(entity_id) is not None
+        )
+
+    async def _automatic_heat_choices(self):
+        """Exclude known pauses, exclusions, readback failures and stale devices.
+
+        Only explicit mappings are used for previous controllers; unknown
+        pause data blocks selection conservatively. This never clears a pause.
+        """
+        from .native import controller_store
+
+        devices = {unit["climate"] for unit in self._units}
+        blocked = set()
+        try:
+            saved = (
+                await controller_store(self.hass, self._existing.entry_id).async_load()
+                or {}
+            )
+            pauses = saved.get("paused", {})
+            if not isinstance(pauses, dict):
+                return []
+            for entity, until in pauses.items():
+                parsed = (
+                    dt_util.parse_datetime(until) if isinstance(until, str) else None
+                )
+                if (
+                    parsed is None
+                    or parsed.utcoffset() is None
+                    or parsed > dt_util.utcnow()
+                ):
+                    blocked.add(entity)
+            if saved.get("pending"):
+                blocked.update(devices)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return []
+        for state in self.hass.states.async_all("sensor"):
+            attrs = state.attributes
+            if attrs.get("climate_entity") in devices and (
+                attrs.get("automation_state") == "paused"
+                or (
+                    attrs.get("automation_state") == "blocked"
+                    and attrs.get("climatiq_system") != self._existing.entry_id
+                )
+                or attrs.get("pause_until")
+            ):
+                blocked.add(attrs["climate_entity"])
+            heads = attrs.get("managed_heads")
+            if isinstance(heads, (list, tuple)):
+                for field in ("paused_heads", "excluded_heads"):
+                    entries = attrs.get(field, {})
+                    if not isinstance(entries, (dict, list, tuple)):
+                        blocked.update(
+                            entity
+                            for entity in devices
+                            if entity.split(".", 1)[1] in heads
+                        )
+                    else:
+                        blocked.update(
+                            entity
+                            for entity in devices
+                            if entity.split(".", 1)[1] in heads
+                            and entity.split(".", 1)[1] in entries
+                        )
+        return sorted(
+            entity
+            for entity in devices - blocked
+            if (
+                (state := self.hass.states.get(entity)) is not None
+                and state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE)
+                and isinstance(state.attributes.get("hvac_modes"), (list, tuple))
+                and all(
+                    isinstance(mode, str) for mode in state.attributes["hvac_modes"]
+                )
+                and {"heat", "off"} <= set(state.attributes["hvac_modes"])
+            )
+        )
+
+    def _control_enable_valid(self, entity):
+        return (
+            isinstance(entity, str)
+            and entity.split(".", 1)[0] in ("input_boolean", "binary_sensor")
+            and (
+                self.hass.states.get(entity) is not None
+                or er.async_get(self.hass).async_get(entity) is not None
+            )
+        )
+
+    async def _control_preflight(self):
+        """Final permission checks; never clear another controller or a pause."""
+        errors = {}
+        climates = [unit["climate"] for unit in self._units]
+        if len(set(climates)) != len(climates) or set(climates) & self._used_climates():
+            errors["base"] = "duplicate_climate"
+        automatic = self._data.get("automatic_heat", [])
+        if automatic:
+            try:
+                await check_backend(
+                    self.hass, self._data["url"], require_heat_start=True
+                )
+            except BackendError:
+                errors["base"] = "heat_start_not_supported"
+            choices = await self._automatic_heat_choices()
+            if (
+                not isinstance(automatic, list)
+                or any(
+                    not isinstance(entity, str) or entity not in choices
+                    for entity in automatic
+                )
+                or len(automatic) != len(set(automatic))
+            ):
+                errors["base"] = "invalid_automatic_heat"
+        # These synchronous checks run AFTER every awaited read. A switch or
+        # competing controller changing during backend checks cannot slip by.
+        if self._data.get("native_control"):
+            from .native import conflicting_controller
+
+            enable = self._data.get("control_enable")
+            if enable and (
+                not self._control_enable_valid(enable)
+                or (state := self.hass.states.get(enable)) is None
+                or state.state != "on"
+            ):
+                errors["base"] = "control_enable_off"
+            self._conflict = conflicting_controller(self.hass, climates)
+            if self._conflict is not None:
+                errors["base"] = "native_controller_conflict"
+        return errors
+
+    async def async_step_control_mode(self, user_input=None) -> FlowResult:
+        """Switch the whole installation without revisiting any room forms."""
+        if not self._existing or not self._quick_control or not self._units:
+            return self.async_abort(reason="no_units")
+        choices = await self._automatic_heat_choices()
+        errors = {}
+        if user_input is not None:
+            mode = user_input.get("mode")
+            # An offline planner or an unavailable device must never trap an
+            # installation in native mode. Revoke all start permissions here.
+            if (
+                mode == "shadow"
+                and self._existing.data.get("native_control")
+                and user_input.get("confirm_mode_change") is True
+                and not self._existing.data.get("controller_status")
+            ):
+                return self.async_update_reload_and_abort(
+                    self._existing,
+                    data={
+                        **self._existing.data,
+                        "native_control": False,
+                        "shadow_control": True,
+                        "automatic_heat": [],
+                    },
+                )
+            automatic = user_input.get(
+                "automatic_heat", self._data.get("automatic_heat", [])
+            )
+            enable = user_input.get("control_enable", self._data.get("control_enable"))
+            if enable is not None and not self._control_enable_valid(enable):
+                errors["control_enable"] = "invalid_control_enable"
+            if mode not in ("native", "shadow"):
+                errors["mode"] = "invalid_control_mode"
+            if (
+                not isinstance(automatic, list)
+                or any(
+                    not isinstance(entity, str) or entity not in choices
+                    for entity in automatic
+                )
+                or len(automatic) != len(set(automatic))
+            ):
+                errors["automatic_heat"] = "invalid_automatic_heat"
+            if user_input.get("confirm_mode_change") is not True:
+                errors["confirm_mode_change"] = "mode_confirmation_required"
+            climates = [unit["climate"] for unit in self._units]
+            if (
+                len(set(climates)) != len(climates)
+                or set(climates) & self._used_climates()
+            ):
+                errors["base"] = "duplicate_climate"
+            if not errors:
+                self._data.update(
+                    native_control=mode == "native",
+                    shadow_control=mode == "shadow",
+                    automatic_heat=list(automatic),
+                )
+                if enable is not None:
+                    self._data["control_enable"] = enable
+                if mode == "native":
+                    try:
+                        if automatic:
+                            await check_backend(
+                                self.hass, self._data["url"], require_heat_start=True
+                            )
+                        else:
+                            await check_backend(self.hass, self._data["url"])
+                    except BackendError:
+                        errors["base"] = (
+                            "heat_start_not_supported"
+                            if automatic
+                            else "cannot_connect"
+                        )
+                    else:
+                        return await self.async_step_native_confirm()
+                else:
+                    errors.update(await self._control_preflight())
+                    if not errors:
+                        if self._existing.data.get("controller_status"):
+                            return await self.async_step_control_release_confirm()
+                        return self._async_finish()
+        previous = self._existing.data.get("automatic_heat", [])
+        return self.async_show_form(
+            step_id="control_mode",
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema(
+                    {
+                        vol.Required("mode"): selector.SelectSelector(
+                            selector.SelectSelectorConfig(
+                                options=["shadow", "native"],
+                                translation_key="control_mode",
+                                mode=selector.SelectSelectorMode.DROPDOWN,
+                            )
+                        ),
+                        vol.Optional("automatic_heat"): selector.EntitySelector(
+                            selector.EntitySelectorConfig(
+                                domain="climate",
+                                multiple=True,
+                                include_entities=choices,
+                            )
+                        ),
+                        vol.Optional("control_enable"): selector.EntitySelector(
+                            selector.EntitySelectorConfig(
+                                domain=["input_boolean", "binary_sensor"]
+                            )
+                        ),
+                        vol.Required(
+                            "confirm_mode_change", default=False
+                        ): selector.BooleanSelector(),
+                    }
+                ),
+                user_input
+                if user_input is not None
+                else {
+                    "mode": "native"
+                    if self._existing.data.get("native_control")
+                    else "shadow",
+                    "automatic_heat": [
+                        entity for entity in previous if entity in choices
+                    ]
+                    if isinstance(previous, list)
+                    else [],
+                    **(
+                        {"control_enable": self._data["control_enable"]}
+                        if self._data.get("control_enable")
+                        else {}
+                    ),
+                },
+            ),
+            errors=errors,
         )
 
     async def async_step_room(
@@ -557,6 +828,11 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Commit once, after all rooms and a final cross-entry duplicate check."""
         if self._room_index < len(self._templates):
             return await self.async_step_room()
+        if "automatic_heat" in self._data:
+            climates = {unit["climate"] for unit in self._units}
+            self._data["automatic_heat"] = [
+                entity for entity in self._data["automatic_heat"] if entity in climates
+            ]
         if any(unit["climate"] in self._used_climates() for unit in self._units):
             return self.async_abort(reason="duplicate_climate")
         if self._data.get("native_control", False):
@@ -575,12 +851,15 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="control_release_required")
         errors = {}
         if user_input is not None:
+            errors.update(await self._control_preflight())
             if user_input.get("confirm_other_controllers_disabled") is True:
-                self._control_release_confirmed = True
-                return self._async_finish()
-            errors["confirm_other_controllers_disabled"] = (
-                "native_confirmation_required"
-            )
+                if not errors:
+                    self._control_release_confirmed = True
+                    return self._async_finish()
+            else:
+                errors["confirm_other_controllers_disabled"] = (
+                    "native_confirmation_required"
+                )
         return self.async_show_form(
             step_id="control_release_confirm",
             data_schema=vol.Schema(
@@ -684,7 +963,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         climates = [unit["climate"] for unit in self._units]
         if len(climates) != len(set(climates)) or set(climates) & self._used_climates():
             return self.async_abort(reason="duplicate_climate")
-        errors: dict[str, str] = {}
+        errors: dict[str, str] = await self._control_preflight()
         if self.hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS:
             errors["base"] = "native_celsius_required"
         else:
@@ -711,7 +990,12 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             ),
             errors=errors,
-            description_placeholders={"climates": ", ".join(climates)},
+            description_placeholders={
+                "climates": ", ".join(climates),
+                "controller": getattr(self, "_conflict", None) or "",
+                "starts": ", ".join(self._data.get("automatic_heat", [])) or "—",
+                "enable": self._data.get("control_enable") or "—",
+            },
         )
 
     def _async_finish(self) -> FlowResult:
@@ -728,6 +1012,11 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if any(not self._valid_control_grid(unit) for unit in self._units):
                 return self.async_abort(reason="invalid_control_grid")
         data = {**self._data, "units": self._units}
+        if "automatic_heat" in data:
+            climates = {unit["climate"] for unit in self._units}
+            data["automatic_heat"] = [
+                entity for entity in data["automatic_heat"] if entity in climates
+            ]
         if self._existing:
             return self.async_update_reload_and_abort(
                 self._existing, title=self._data["name"], data=data
