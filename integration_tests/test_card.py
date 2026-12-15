@@ -233,6 +233,73 @@ def test_feedback_without_controller(page, language):
 
 
 @pytest.mark.parametrize("language", ["de", "en"])
+@pytest.mark.parametrize("age,minutes", [(301, 5), (359, 5), (600, 10), (1800, 30)])
+def test_automation_active_last_known_room_reading(page, language, age, minutes):
+    page.evaluate(
+        """([language, age]) => {
+        hass.locale={language};
+        hass.states['sensor.room'].attributes.room_sensor_quality={status:'last_known',age_s:age};
+    }""",
+        [language, age],
+    )
+    automation(page, "active")
+    page.locator(".summary").click()
+    expected = (
+        f"Automatik: Aktiv · letzter Messwert vor {minutes} min"
+        if language == "de"
+        else f"Automation: Active · last reading {minutes} min ago"
+    )
+    expect(page.locator("#automation")).to_have_text(expected)
+    assert not page.locator("#resume").is_visible()
+    assert page.evaluate("calls") == []
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+@pytest.mark.parametrize("language", ["de", "en"])
+@pytest.mark.parametrize("state", ["paused", "blocked", "holding", "disconnected"])
+def test_automation_carried_reading_preserves_other_states(page, language, state):
+    page.evaluate("language => {hass.locale={language}}", language)
+    automation(page, state)
+    page.locator(".summary").click()
+    original = page.locator("#automation").inner_text()
+    page.evaluate("""() => {
+        hass.states['sensor.room'].attributes.room_sensor_quality={status:'last_known',age_s:600};
+        card.hass={...hass,states:{...hass.states}};
+    }""")
+    expect(page.locator("#automation")).to_have_text(original)
+    assert page.evaluate("calls") == []
+
+
+@pytest.mark.parametrize(
+    "quality",
+    [
+        None,
+        {},
+        {"status": "stable", "age_s": 600},
+        {"status": "stale", "age_s": 600},
+        *(
+            {"status": "last_known", "age_s": age}
+            for age in [None, True, "600", -1, 300, 1801]
+        ),
+    ],
+)
+@pytest.mark.parametrize("language", ["de", "en"])
+def test_automation_active_without_valid_carried_age(page, language, quality):
+    page.evaluate(
+        """([language, quality]) => {
+        hass.locale={language};
+        hass.states['sensor.room'].attributes.room_sensor_quality=quality;
+    }""",
+        [language, quality],
+    )
+    automation(page, "active")
+    page.locator(".summary").click()
+    expect(page.locator("#automation")).to_have_text(
+        "Automatik: Aktiv" if language == "de" else "Automation: Active"
+    )
+
+
+@pytest.mark.parametrize("language", ["de", "en"])
 def test_automation_states_and_resume(page, language):
     page.evaluate("language => {hass.locale={language};card.hass={...hass}}", language)
     page.locator(".summary").click()
