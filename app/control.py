@@ -174,6 +174,66 @@ def _rollback_command(index, unit):
     return {"index": index, "from_c": float(current), "to_c": float(target)}
 
 
+def _economic_command(index, unit):
+    """Relay one attested half-degree move; never infer ownership or prices.
+
+    HA must attest fresh external samples and, for return, that current-0.5
+    is the owned pre-advance baseline. A stateless string cannot prove either.
+    """
+    action = unit.get("economic_step")
+    if (
+        action not in ("advance", "return")
+        or unit["blocked"]
+        or unit["mode"] != "heat"
+        or unit["step_c"] != 0.5
+        or "setpoint_margin_c" in unit
+        or "rollback_c" in unit
+        or unit.get("allow_heat_start", False)
+        or not 16 <= unit["min_c"] < unit["max_c"] <= 28
+    ):
+        return None
+    low, high, current = (
+        unit[key] for key in ("device_min_c", "device_max_c", "setpoint_c")
+    )
+    if None in (low, high, current):
+        return None
+    low, high, current = (Decimal(str(value)) for value in (low, high, current))
+    step = Decimal("0.5")
+    target = current + (step if action == "advance" else -step)
+    if (
+        (current - low) % step
+        or not max(Decimal(16), low) <= min(current, target)
+        or not max(current, target) <= min(Decimal(30), high)
+        or not Decimal(str(unit["min_c"])) <= min(current, target)
+        or not max(current, target) <= Decimal(str(unit["max_c"]))
+    ):
+        return None
+    samples = [
+        point
+        for point, age in zip(unit["samples"], unit["sample_ages"], strict=True)
+        if age <= 600
+    ]
+    if (
+        len(samples) < 2
+        or unit["sample_ages"][-1] > 300
+        or samples[-1][1] < unit["min_c"]
+    ):
+        return None
+    if action == "advance":
+        values = [value for _, value in samples]
+        slope = trend_k_per_min(tuple(samples), NOW, 10)
+        if (
+            (samples[-1][0] - samples[0][0]).total_seconds() < 60
+            or any(not unit["min_c"] <= value <= unit["max_c"] for value in values)
+            or values[-1] > (unit["min_c"] + unit["max_c"]) / 2
+            or values[-1] > values[-2]
+            or slope is None
+            or slope > 0
+        ):
+            return None
+    return {"index": index, "from_c": float(current), "to_c": float(target)}
+
+
 def control(data):
     """Validate the whole plant before selecting at most one checked command.
 
@@ -184,6 +244,9 @@ def control(data):
     unchanged heat/setpoint feedback with fresh external room evidence, never
     during startup or unknown/failed readback. Room thresholds and the response
     schema stay unchanged; the container does not track actuator history.
+    Optional economic_step='advance'|'return' attests prior economy approval
+    and HA ownership. It never precedes rollback/regular comfort control and
+    cannot switch a device on. Return ownership/baseline is checked by HA.
     """
     if type(data) is not dict or set(data) != {"request_id", "outdoor_c", "units"}:
         raise ValueError
@@ -206,6 +269,13 @@ def control(data):
             type(raw) is not dict
             or type(raw.get("blocked")) is not bool
             or ("allow_heat_start" in raw and type(raw["allow_heat_start"]) is not bool)
+            or (
+                "economic_step" in raw
+                and (
+                    type(raw["economic_step"]) is not str
+                    or raw["economic_step"] not in ("advance", "return")
+                )
+            )
         ):
             raise ValueError
         try:
@@ -224,6 +294,7 @@ def control(data):
                         "setpoint_margin_c",
                         "allow_heat_start",
                         "rollback_c",
+                        "economic_step",
                     )
                 }
             )
@@ -248,6 +319,8 @@ def control(data):
             units[-1]["rollback_c"] = raw["rollback_c"]
         if "setpoint_margin_c" in raw:
             units[-1]["setpoint_margin_c"] = margin
+        if "economic_step" in raw:
+            units[-1]["economic_step"] = raw["economic_step"]
     result = {"request_id": request_id, "command": None}
     if any(unit["mode"] not in ("heat", "off") for unit in units):
         return result
@@ -283,4 +356,37 @@ def control(data):
         if command is not None:
             result["command"] = command
             break
+    if result["command"] is not None:
+        return result
+    if not any("economic_step" in unit for unit in units):
+        return result
+    # A missing/stale active-room observation or unresolved cold demand is
+    # not permission for an economic move elsewhere, even if a normal command
+    # cannot currently be issued (trend, limit, pause or insufficient evidence).
+    if any(
+        unit["mode"] == "heat"
+        and (
+            not unit["samples"]
+            or unit["sample_ages"][-1] > 300
+            or unit["samples"][-1][1] < unit["min_c"]
+        )
+        for unit in units
+    ):
+        return result
+    # Release an attested economic advance before considering a new one.
+    for action in ("return", "advance"):
+        for index, unit in enumerate(units):
+            if unit.get("economic_step") != action:
+                continue
+            if action == "advance" and any(
+                other["mode"] == "heat"
+                and other["samples"]
+                and other["samples"][-1][1] > other["max_c"]
+                for other in units
+            ):
+                continue
+            command = _economic_command(index, unit)
+            if command is not None:
+                result["command"] = command
+                return result
     return result
