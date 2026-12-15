@@ -48,6 +48,111 @@ def _room_c(value, unit):
     return value - 273.15 if unit == "K" else None
 
 
+class SiblingEvidence:
+    """Observed sibling activity only: never a temperature reading or timestamp.
+
+    One tracker per room. Caller verifies that both entities belong to device_id
+    and owns temperature age limits. Two distinct humidity reports after the
+    unchanged temperature report must span >=120 s, with no report/poll gap
+    >600 s. Identical polls cannot create evidence. Invalid input discards the
+    sequence; no HA access, persistence, inferred reports or sample generation.
+    """
+
+    def __init__(self):
+        self._source = None
+        self._now = None
+        self._first = None
+        self._last = None
+        self._humidity = None
+
+    @staticmethod
+    def _read(state, now, humidity=False):
+        attrs = getattr(state, "attributes", None)
+        entity = getattr(state, "entity_id", None)
+        if (
+            not isinstance(attrs, Mapping)
+            or not isinstance(entity, str)
+            or not entity.startswith("sensor.")
+            or entity == "sensor."
+            or attrs.get("restored")
+            or attrs.get("assumed_state")
+        ):
+            return None
+        value = _number(getattr(state, "state", None))
+        reported = _stamp(getattr(state, "last_reported", None))
+        changed = _stamp(getattr(state, "last_changed", None))
+        unit = attrs.get("unit_of_measurement")
+        if (
+            value is None
+            or reported is None
+            or changed is None
+            or changed > reported
+            or reported > now
+            or (
+                humidity
+                and (unit != "%" or not 0 <= value <= 100 or now - reported > 600)
+            )
+            or (not humidity and unit not in ("°C", "°F", "K"))
+        ):
+            return None
+        return entity, unit, reported, changed, value
+
+    def observe(self, temperature, humidity, device_id, now):
+        """Return bool evidence; invalid caller clock raises ValueError and resets."""
+        stamp = _stamp(now)
+        if stamp is None:
+            self.__init__()
+            raise ValueError("now must be timezone aware")
+        if self._now is not None and stamp < self._now:
+            self.__init__()
+            return False
+        temp = self._read(temperature, stamp)
+        wet = self._read(humidity, stamp, humidity=True)
+        if (
+            not isinstance(device_id, str)
+            or not device_id.strip()
+            or temp is None
+            or wet is None
+            or temp[0] == wet[0]
+        ):
+            self.__init__()
+            return False
+        source = (device_id, temp, wet[:2])
+        if (
+            self._source is not None
+            and self._source[0] == device_id
+            and self._source[1][0] == temp[0]
+        ):
+            previous = self._source[1]
+            if temp[2] < previous[2] or (temp[2] == previous[2] and temp != previous):
+                self.__init__()
+                return False
+        if source != self._source or (
+            self._now is not None and stamp - self._now > 600
+        ):
+            self.__init__()
+            self._source = source
+        self._now = stamp
+        reported = wet[2]
+        if reported <= temp[2]:
+            self._first = self._last = self._humidity = None
+            return False
+        if self._last is not None:
+            if (
+                reported < self._last
+                or wet[3] < self._humidity[3]
+                or (reported == self._last and wet != self._humidity)
+            ):
+                self.__init__()
+                return False
+            if reported - self._last > 600:
+                self._first = None
+        if self._first is None:
+            self._first = reported
+        self._last, self._humidity = reported, wet
+        return reported - self._first >= 120
+
+
 class QualityTracker:
     """Use one instance per source; source/unit changes discard learned context."""
 
