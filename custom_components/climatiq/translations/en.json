@@ -77,13 +77,15 @@
           "energy_sensor": "System electricity consumption counter (optional)",
           "power_sensor": "System electrical power sensor (optional)",
           "reference_c": "Heating degree reference temperature (°C)",
-          "control_only": "Switch control mode only (keep every assignment)"
+          "control_only": "Switch control mode only (keep every assignment)",
+          "learning_only": "Edit learning options only (preserve control permissions)"
         },
         "data_description": {
           "energy_sensor": "Cumulative counter with the energy device class and total or total_increasing state class in Wh, kWh or MWh. Leave empty or clear the selection to skip energy-dependent metrics. Do not select ClimatIQ-derived sensors.",
           "power_sensor": "Power of this entire AC system in W, kW or MW. Enables activity estimates without a compressor sensor. Use a dedicated system meter.",
           "reference_c": "Heating degree reference: 5–35 °C, default 20 °C. Supports 22 °C and fractional values. Does not change device or room setpoints.",
-          "control_only": "Opens the quick switch. Other edits on this page are ignored. Rooms, sensors and comfort limits are preserved."
+          "control_only": "Opens the quick switch. Other edits on this page are ignored. Rooms, sensors and comfort limits are preserved.",
+          "learning_only": "Opens optional context sources and recommendations. Other edits on this page are ignored. Does not grant control again."
         },
         "sections": {
           "observations": {
@@ -135,6 +137,23 @@
           "automatic_heat": "Empty means no automatic starts. Only selected devices may change from Off to Heat after sustained confirmed heating demand. Switching off manually blocks restart until hand-back. Paused or excluded devices stay blocked. Requires a supporting App version.",
           "control_enable": "Optional input_boolean or binary_sensor. Must be On for final Native approval. It may be Off in Shadow. A saved signal is preserved during reconfiguration. Other controllers must still be safely disabled."
         }
+      },
+      "learning_options": {
+        "title": "Optional learning inputs and recommendations",
+        "description": "All sources are optional. Clear a field to remove its assignment. Missing or stale readings must not support recommendations. Adaptive recommendations are opt-in and must use verified stable data only. Each room’s existing comfort maximum remains the ceiling; no control permission is granted.",
+        "data": {
+          "weather_entity": "Weather (optional)",
+          "price_entity": "Electricity price (optional)",
+          "pv_entity": "PV generation (optional)",
+          "surplus_entity": "PV surplus (optional)",
+          "optional_max_age_s": "Maximum age of optional readings (seconds)",
+          "adaptive_range": "Allow adaptive comfort recommendations (off by default)",
+          "pv_tomorrow_entity": "PV forecast tomorrow (optional)"
+        },
+        "data_description": {
+          "adaptive_range": "Recommendations from verified stable data within current room limits only. No increase of existing maxima and no changes to start permissions or manual pauses.",
+          "optional_max_age_s": "Default 600 seconds; allowed range 60–3600 seconds."
+        }
       }
     },
     "error": {
@@ -169,7 +188,10 @@
       "invalid_automatic_heat": "Select each existing, available device at most once. Heat and Off modes are required. Open pauses, exclusions and unconfirmed devices prevent selection.",
       "heat_start_not_supported": "Automatic heating start is unsupported by this App or the App is unreachable. Clear the list or check the App.",
       "invalid_control_enable": "Select an existing input_boolean or binary_sensor.",
-      "control_enable_off": "The saved enable signal is Off, unknown or unavailable. Turn it On and confirm again. Existing settings remain unchanged."
+      "control_enable_off": "The saved enable signal is Off, unknown or unavailable. Turn it On and confirm again. Existing settings remain unchanged.",
+      "invalid_learning_entity": "Select an existing entity of the matching domain, or clear the field.",
+      "invalid_optional_max_age": "Enter a whole number between 60 and 3600 seconds.",
+      "invalid_adaptive_range": "Explicitly enable or disable adaptive recommendations."
     },
     "abort": {
       "duplicate_climate": "An indoor unit was assigned to another ClimatIQ entry during setup. Start setup again.",
@@ -178,7 +200,8 @@
       "shadow_controller_conflict": "Shadow control and native control cannot be enabled together.",
       "invalid_control_grid": "The device grid is no longer valid. Check its limits and step, then restart setup. Changes have not been saved.",
       "legacy_entry": "This entry belongs to the earlier device integration. Disable it and add a new ClimatIQ system. Your previous settings are preserved.",
-      "control_release_required": "Reconfigure and explicitly confirm safe release of the previous controller."
+      "control_release_required": "Reconfigure and explicitly confirm safe release of the previous controller.",
+      "learning_reconfigure_required": "Open learning options by reconfiguring an existing system."
     }
   },
   "entity": {

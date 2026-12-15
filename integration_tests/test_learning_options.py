@@ -1,0 +1,280 @@
+"""Optional learning settings through the real HA reconfiguration lifecycle."""
+
+from copy import deepcopy
+from unittest.mock import patch
+
+import pytest
+from homeassistant import config_entries
+from homeassistant.data_entry_flow import InvalidData
+from homeassistant.helpers import entity_registry as er
+
+from app import server
+from custom_components.climatiq import api
+from integration_tests.test_integration import native_states, plant, suggested, unit
+
+INPUTS = {
+    "weather_entity": "weather.context",
+    "price_entity": "sensor.price",
+    "pv_entity": "sensor.pv",
+    "pv_tomorrow_entity": "sensor.pv_tomorrow",
+    "surplus_entity": "sensor.surplus",
+}
+OPTIONS = {**INPUTS, "optional_max_age_s": 900, "adaptive_range": True}
+
+
+@pytest.fixture
+async def learning_plant(hass, enable_custom_integrations, aioclient_mock, request):
+    mode = getattr(request, "param", "native")
+    native_states(hass, hvac_modes=["heat", "off"])
+    hass.states.async_set("input_boolean.enable", "on")
+    for entity in INPUTS.values():
+        hass.states.async_set(entity, "sunny" if entity.startswith("weather.") else "1")
+    entry, result = await plant(
+        hass,
+        aioclient_mock,
+        [unit("climate.one", temperature="sensor.room", slot=7, setpoint_margin_c=0.5)],
+        native_control=mode == "native",
+        shadow_control=mode == "shadow",
+        automatic_heat=["climate.one"],
+        control_enable="input_boolean.enable",
+        retained_setting={"preserve": True},
+        **({"controller_status": "sensor.retired"} if mode == "legacy" else {}),
+    )
+    writes = []
+
+    async def record(call):
+        writes.append((call.service, dict(call.data)))
+
+    for service in ("set_temperature", "set_hvac_mode", "turn_on", "turn_off"):
+        hass.services.async_register("climate", service, record)
+
+    async def backend(hass, url, path, payload=None, *, headers=None):
+        if path == "health":
+            return {
+                "service": "climatiq",
+                "api": 1,
+                "setpoint_margin": True,
+                "heat_start": True,
+            }
+        return {
+            "assess": server.assess,
+            "control": server.control,
+            "preview": server.preview,
+        }[path](payload)
+
+    with patch.object(api, "_request", side_effect=backend):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        yield entry, result, writes
+
+
+async def open_learning(hass, result):
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"url": "http://ignored", "name": "Ignored", "learning_only": True},
+    )
+    assert result["step_id"] == "learning_options"
+    return result
+
+
+async def reopen(hass, entry):
+    return await hass.config_entries.flow.async_init(
+        "climatiq",
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "entry_id": entry.entry_id,
+        },
+    )
+
+
+async def save(hass, result, values):
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], values)
+    assert result["reason"] == "reconfigure_successful", result
+    await hass.async_block_till_done()
+    return result
+
+
+async def test_defaults_selectors_and_no_implicit_opt_in(hass, learning_plant):
+    entry, result, writes = learning_plant
+    before = deepcopy(dict(entry.data))
+    assert "learning_only" in result["data_schema"].schema
+    result = await open_learning(hass, result)
+    schema = result["data_schema"].schema
+    for field in INPUTS:
+        assert schema[field].config["domain"] == [
+            "weather" if field == "weather_entity" else "sensor"
+        ]
+    assert schema["pv_entity"].config == schema["pv_tomorrow_entity"].config
+    age = next(key for key in schema if key == "optional_max_age_s")
+    adaptive = next(key for key in schema if key == "adaptive_range")
+    assert age.default() == 600
+    assert adaptive.default() is False
+    assert entry.data == before
+    await save(hass, result, {})
+    assert dict(entry.data) == {
+        **before,
+        "optional_max_age_s": 600,
+        "adaptive_range": False,
+    }
+    assert writes == []
+
+
+@pytest.mark.parametrize(
+    "learning_plant", ["native", "shadow", "monitor", "legacy"], indirect=True
+)
+async def test_save_preserves_permissions_units_and_existing_veto(hass, learning_plant):
+    entry, result, writes = learning_plant
+    before = deepcopy(dict(entry.data))
+    result = await open_learning(hass, result)
+    await save(hass, result, OPTIONS)
+    assert dict(entry.data) == {**before, **OPTIONS}
+    assert entry.state is config_entries.ConfigEntryState.LOADED
+    assert writes == []
+    result = await open_learning(hass, await reopen(hass, entry))
+    assert suggested(result) == OPTIONS
+    hass.config_entries.flow.async_abort(result["flow_id"])
+
+
+@pytest.mark.parametrize("manual_off", [False, True])
+async def test_learning_changes_do_not_rearm_manual_pause(
+    hass, learning_plant, manual_off
+):
+    entry, result, writes = learning_plant
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    state = hass.states.get("climate.one")
+    hass.states.async_set(
+        "climate.one",
+        "off" if manual_off else "heat",
+        {**state.attributes, "temperature": 22.5},
+    )
+    await hass.async_block_till_done()
+    controller = entry.runtime_data.native
+    before = deepcopy(await controller.store.async_load())
+    until = before["paused"]["climate.one"]
+    result = await open_learning(hass, result)
+    await save(hass, result, OPTIONS)
+    assert await entry.runtime_data.native.store.async_load() == before
+    assert entry.runtime_data.native.data["paused"]["climate.one"] == until
+    if manual_off:
+        assert entry.runtime_data.native.data["held"]["climate.one"] is True
+    assert writes == []
+
+
+async def test_clear_sources_and_restore_age_and_adaptive_defaults(
+    hass, learning_plant
+):
+    entry, result, _ = learning_plant
+    before = deepcopy(dict(entry.data))
+    await save(hass, await open_learning(hass, result), OPTIONS)
+    result = await open_learning(hass, await reopen(hass, entry))
+    await save(hass, result, {})
+    assert dict(entry.data) == {
+        **before,
+        "optional_max_age_s": 600,
+        "adaptive_range": False,
+    }
+    assert not set(INPUTS).intersection(entry.data)
+
+
+@pytest.mark.parametrize("age", [60, 3600])
+async def test_age_bounds_are_accepted(hass, learning_plant, age):
+    entry, result, _ = learning_plant
+    await save(hass, await open_learning(hass, result), {"optional_max_age_s": age})
+    assert entry.data["optional_max_age_s"] == age
+    assert type(entry.data["optional_max_age_s"]) is int
+
+
+@pytest.mark.parametrize("age", [59, 3601, 600.5, True, float("inf"), float("nan")])
+async def test_bad_age_never_changes_existing_entry(hass, learning_plant, age):
+    entry, result, _ = learning_plant
+    before = deepcopy(dict(entry.data))
+    result = await open_learning(hass, result)
+    try:
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"optional_max_age_s": age}
+        )
+    except InvalidData:
+        pass
+    else:
+        assert result["errors"] == {"optional_max_age_s": "invalid_optional_max_age"}
+    assert entry.data == before
+
+
+@pytest.mark.parametrize("field", list(INPUTS))
+async def test_missing_new_entity_is_rejected(hass, learning_plant, field):
+    entry, result, _ = learning_plant
+    before = deepcopy(dict(entry.data))
+    result = await open_learning(hass, result)
+    domain = "weather" if field == "weather_entity" else "sensor"
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {field: f"{domain}.missing"}
+    )
+    assert result["errors"] == {field: "invalid_learning_entity"}
+    assert entry.data == before
+
+
+async def test_unavailable_registry_and_missing_saved_sources_can_be_kept_or_cleared(
+    hass, learning_plant
+):
+    entry, result, _ = learning_plant
+    registry = er.async_get(hass)
+    item = registry.async_get_or_create("sensor", "test", "registered_price")
+    hass.states.async_set(INPUTS["weather_entity"], "unavailable")
+    await save(
+        hass,
+        await open_learning(hass, result),
+        {"price_entity": item.entity_id, "weather_entity": INPUTS["weather_entity"]},
+    )
+    registry.async_remove(item.entity_id)
+    result = await open_learning(hass, await reopen(hass, entry))
+    assert suggested(result)["price_entity"] == item.entity_id
+    await save(hass, result, {"price_entity": item.entity_id})
+    assert entry.data["price_entity"] == item.entity_id
+    await save(hass, await open_learning(hass, await reopen(hass, entry)), {})
+    assert "price_entity" not in entry.data
+
+
+async def test_derived_inputs_are_rejected(hass, learning_plant):
+    entry, result, _ = learning_plant
+    sensor = next(
+        item for item in hass.data["climatiq"] if item.coordinator.config_entry is entry
+    )
+    result = await open_learning(hass, result)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"pv_entity": sensor.entity_id}
+    )
+    assert result["errors"] == {"pv_entity": "derived_metric_input"}
+
+
+async def test_mode_only_switch_retains_learning_values(hass, learning_plant):
+    entry, result, writes = learning_plant
+    await save(hass, await open_learning(hass, result), OPTIONS)
+    result = await hass.config_entries.flow.async_configure(
+        (await reopen(hass, entry))["flow_id"],
+        {"url": "http://ignored", "name": "Ignored", "control_only": True},
+    )
+    assert result["step_id"] == "control_mode"
+    await save(hass, result, {"mode": "shadow", "confirm_mode_change": True})
+    assert {key: entry.data[key] for key in OPTIONS} == OPTIONS
+    result = await hass.config_entries.flow.async_configure(
+        (await reopen(hass, entry))["flow_id"],
+        {"url": "http://ignored", "name": "Ignored", "control_only": True},
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"mode": "native", "confirm_mode_change": True}
+    )
+    assert result["step_id"] == "native_confirm"
+    await save(hass, result, {"confirm_other_controllers_disabled": True})
+    assert {key: entry.data[key] for key in OPTIONS} == OPTIONS
+    assert writes == []
+
+
+async def test_initial_setup_does_not_offer_learning_reconfiguration(
+    hass, enable_custom_integrations
+):
+    result = await hass.config_entries.flow.async_init(
+        "climatiq", context={"source": config_entries.SOURCE_USER}
+    )
+    assert "learning_only" not in result["data_schema"].schema
+    hass.config_entries.flow.async_abort(result["flow_id"])
