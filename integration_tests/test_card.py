@@ -1271,3 +1271,267 @@ def test_retired_controller_veto_blocks_card_writes_until_confirmed(page, native
             {"entity_id": "sensor.room", "feedback": "comfortable"},
         ]
     ]
+
+
+def energy_flow_card(page, *, second_room=False, config=None):
+    """Use the existing synthetic HA fixture; never a live instance or service."""
+    page.evaluate(
+        """({second,config}) => {
+          if(!customElements.get('climatiq-flow-card'))
+            throw new Error('ClimatIQ energy flow card implementation is not loaded');
+          const room=hass.states['sensor.room'];
+          const climate=hass.states['climate.living'];
+          hass.states['climate.living']={...climate,
+            attributes:{...climate.attributes,hvac_action:'heating'}};
+          if(second){
+            hass.states['sensor.bed']={...room,entity_id:'sensor.bed',attributes:{
+              ...room.attributes,climate_entity:'climate.bed',room_c:21.8}};
+            hass.states['climate.bed']={...climate,state:'heat',attributes:{
+              ...climate.attributes,friendly_name:'Bedroom',hvac_action:'idle'}};
+          }
+          hass.states['sensor.flow_power']={entity_id:'sensor.flow_power',state:'700',
+            attributes:{climatiq_plant:'abc',climatiq_metric:'power',unit_of_measurement:'W'}};
+          window.flow=document.createElement('climatiq-flow-card');
+          flow.id='energy-flow-under-test';
+          flow.setConfig({entity:'sensor.room',...config});
+          flow.hass={...hass,states:{...hass.states}};
+          card.after(flow);
+        }""",
+        {"second": second_room, "config": config or {}},
+    )
+    return page.locator("#energy-flow-under-test")
+
+
+def update_energy_flow(page, mode, action):
+    page.evaluate(
+        """({mode,action}) => {
+          const climate=hass.states['climate.living'];
+          const attributes={...climate.attributes};
+          if(action===null) delete attributes.hvac_action;
+          else attributes.hvac_action=action;
+          hass.states['climate.living']={...climate,state:mode,attributes};
+          flow.hass={...hass,states:{...hass.states}};
+        }""",
+        {"mode": mode, "action": action},
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "action", "moving"),
+    [
+        ("heat", "heating", True),
+        ("cool", "cooling", True),
+        ("heat", None, False),
+        ("cool", None, False),
+        ("heat", "idle", False),
+        ("heat", "off", False),
+        ("off", "heating", False),
+        ("unavailable", "heating", False),
+        ("unknown", "cooling", False),
+        ("heat", "cooling", False),
+        ("cool", "heating", False),
+    ],
+)
+def test_energy_flow_requires_matching_real_hvac_action(page, mode, action, moving):
+    flow = energy_flow_card(page)
+    update_energy_flow(page, mode, action)
+    indoor = flow.locator('button.indoor[data-entity="sensor.room"]')
+    expect(indoor).to_be_visible()
+    assert indoor.get_attribute("data-action")
+    if moving:
+        expect(indoor).to_have_attribute("data-action", action)
+        assert flow.locator(".moving").count() > 0
+    else:
+        assert flow.locator(".moving").count() == 0
+    assert page.evaluate("calls") == []
+
+
+def test_energy_flow_updates_animation_without_replacing_focused_room(page):
+    flow = energy_flow_card(page)
+    indoor = flow.locator('button.indoor[data-entity="sensor.room"]')
+    indoor.focus()
+    for mode, action in (("heat", "idle"), ("cool", "cooling"), ("off", "off")):
+        update_energy_flow(page, mode, action)
+        expect(indoor).to_be_focused()
+        assert bool(flow.locator(".moving").count()) == (action == "cooling")
+    expect(indoor).to_have_attribute("data-action", "off")
+    assert page.evaluate("calls") == []
+
+
+def test_energy_flow_animate_option_and_reduced_motion(page):
+    flow = energy_flow_card(page)
+    assert flow.locator(".moving").count() > 0  # animate defaults to true.
+    page.evaluate("flow.setConfig({entity:'sensor.room',animate:false})")
+    assert flow.locator(".moving").count() == 0
+    page.evaluate("flow.setConfig({entity:'sensor.room',animate:true})")
+    assert flow.locator(".moving").count() > 0
+    page.emulate_media(reduced_motion="reduce")
+    assert flow.locator(".moving").evaluate_all(
+        "nodes => nodes.every(node=>getComputedStyle(node).animationName==='none' || "
+        "getComputedStyle(node).animationDuration==='0s')"
+    )
+    assert page.evaluate("calls") == []
+
+
+def test_energy_flow_outdoor_opens_system_dialog_and_restores_focus(page):
+    flow = energy_flow_card(page, config={"show_metrics": False})
+    outdoor = flow.locator("button#outdoor")
+    outdoor.focus()
+    page.keyboard.press("Enter")
+    dialog = flow.locator("dialog#plantDetails")
+    expect(dialog).to_be_visible()
+    assert dialog.evaluate("node=>node.matches(':modal')")
+    expect(dialog.locator("climatiq-system-card")).to_be_visible()
+    expect(dialog.locator("climatiq-system-card #metrics")).not_to_be_visible()
+    expect(dialog.locator("button#closePlant")).to_be_focused()
+    for key in ("Tab", "Shift+Tab"):
+        for _ in range(5):
+            page.keyboard.press(key)
+            assert dialog.evaluate(
+                # Chromium permits the browser-chrome Tab stop (BODY) in native
+                # dialogs. No control in the inert page may receive focus.
+                "node=>node.matches(':modal') && ("
+                "node.contains(node.getRootNode().activeElement) || "
+                "document.activeElement===document.body)"
+            )
+            expect(outdoor).not_to_be_focused()
+    page.keyboard.press("Escape")
+    expect(dialog).not_to_be_visible()
+    expect(outdoor).to_be_focused()
+    assert page.evaluate("calls") == []
+
+
+def test_energy_flow_room_dialog_preserves_shadow_lock_and_updates(page):
+    flow = energy_flow_card(page, second_room=True)
+    page.evaluate("""() => {
+      const room=hass.states['sensor.bed'];
+      hass.states['sensor.bed']={...room,attributes:{...room.attributes,
+        shadow_control:true,shadow_state:'hold',shadow_setpoint_c:22,
+        automation_state:'paused',pause_until:'2099-01-01T10:00:00+00:00'}};
+      flow.hass={...hass,states:{...hass.states}};
+    }""")
+    indoor = flow.locator('button.indoor[data-entity="sensor.bed"]')
+    indoor.focus()
+    page.keyboard.press("Space")
+    dialog = flow.locator("climatiq-card dialog#details[open]")
+    expect(dialog).to_be_visible()
+    expect(dialog.locator("#roomTitle")).to_have_text("Bedroom")
+    expect(dialog.locator("#plus")).to_be_disabled()
+    expect(dialog.locator("#minus")).to_be_disabled()
+    expect(dialog.locator("#resume")).not_to_be_visible()
+    page.evaluate("""() => {
+      const room=hass.states['sensor.bed'];
+      hass.states['sensor.bed']={...room,attributes:{...room.attributes,room_c:22.6}};
+      flow.hass={...hass,states:{...hass.states}};
+    }""")
+    expect(dialog).to_be_visible()
+    expect(dialog.locator("#comfort")).to_contain_text("22,6 °C")
+    page.keyboard.press("Escape")
+    expect(dialog).not_to_be_visible()
+    expect(indoor).to_be_focused()
+    assert page.evaluate("calls") == []
+
+
+def test_energy_flow_systems_and_room_power_are_not_mixed(page):
+    flow = energy_flow_card(page, second_room=True)
+    page.evaluate("""() => {
+      const room=hass.states['sensor.room'];
+      hass.states['sensor.other_flow']={...room,entity_id:'sensor.other_flow',attributes:{
+        ...room.attributes,climatiq_system:'other',climate_entity:'climate.other_flow',
+        system_name:'Other system'}};
+      hass.states['climate.other_flow']={state:'cool',attributes:{
+        friendly_name:'Other room',temperature:24,hvac_action:'cooling',
+        min_temp:16,max_temp:30,target_temp_step:0.5,supported_features:1}};
+      window.otherFlow=document.createElement('climatiq-flow-card');
+      otherFlow.id='second-energy-flow';
+      otherFlow.setConfig({entity:'sensor.other_flow'});
+      otherFlow.hass={...hass,states:{...hass.states}};
+      flow.after(otherFlow);
+      flow.hass={...hass,states:{...hass.states}};
+    }""")
+    other = page.locator("#second-energy-flow")
+    assert flow.locator("button.indoor").count() == 2
+    assert other.locator("button.indoor").count() == 1
+    assert flow.locator('[data-entity="sensor.other_flow"]').count() == 0
+    assert other.locator('[data-entity="sensor.room"]').count() == 0
+    for room in flow.locator("button.indoor").all():
+        assert not re.search(r"\d\s*(?:kW|W)\b", room.inner_text())
+    flow.locator('button.indoor[data-entity="sensor.bed"]').click()
+    expect(flow.locator("climatiq-card dialog#details[open]")).to_be_visible()
+    assert other.locator("dialog[open]").count() == 0
+    page.keyboard.press("Escape")
+    assert page.evaluate("calls") == []
+
+
+@pytest.mark.parametrize("language", ["de", "en"])
+def test_energy_flow_narrow_layout_long_names_and_dialog(page, language):
+    page.set_viewport_size({"width": 280, "height": 700})
+    flow = energy_flow_card(page, second_room=True)
+    page.evaluate(
+        """language => {
+      hass.locale={language};
+      const state=hass.states['climate.living'];
+      hass.states['climate.living']={...state,attributes:{...state.attributes,
+        friendly_name:'Living room with very long descriptive name'}};
+      flow.hass={...hass,states:{...hass.states}};
+    }""",
+        language,
+    )
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert flow.evaluate("node=>node.scrollWidth<=node.clientWidth")
+    for button in flow.locator("button#outdoor,button.indoor").all():
+        expect(button).to_be_visible()
+        box = button.bounding_box()
+        assert box["x"] >= 0 and box["x"] + box["width"] <= 280
+        assert box["height"] >= 44
+    flow.locator("button#outdoor").click()
+    dialog = flow.locator("dialog#plantDetails")
+    expect(dialog).to_be_visible()
+    assert dialog.evaluate("node=>node.scrollWidth<=node.clientWidth")
+    page.keyboard.press("Escape")
+    assert page.evaluate("calls") == []
+
+
+def test_energy_flow_editor_matches_system_grouping_and_preserves_options(page):
+    editor = create_config_editor(
+        page,
+        "climatiq-flow-card",
+        {
+            "type": "custom:climatiq-flow-card",
+            "entity": "sensor.second_room",
+            "show_metrics": False,
+            "foreign_option": "keep",
+        },
+        multiple_rooms=True,
+    )
+    expect(editor.locator("select#entity")).to_have_value("sensor.second_room")
+    values = editor.locator("select#entity option").evaluate_all(
+        "nodes=>nodes.map(node=>node.value).filter(Boolean)"
+    )
+    assert set(values) == {"sensor.second_room", "sensor.other_plant"}
+    expect(editor.locator("input#animate")).to_be_checked()
+    assert page.evaluate("editorEvents") == []
+    editor.locator("input#animate").uncheck()
+    expected = {**page.evaluate("editorOriginal"), "animate": False}
+    assert page.evaluate("editorEvents.at(-1).config") == expected
+    assert page.evaluate("editorEvents.at(-1).bubbles") is True
+    assert page.evaluate("editorEvents.at(-1).composed") is True
+    editor.locator("select#entity").select_option("sensor.other_plant")
+    expected["entity"] = "sensor.other_plant"
+    assert page.evaluate("editorEvents.at(-1).config") == expected
+    assert page.evaluate("calls") == []
+
+
+def test_energy_flow_unavailable_comfort_sensor_stops_motion(page):
+    flow = energy_flow_card(page)
+    assert flow.locator(".moving").count() > 0
+    page.evaluate("""() => {
+      const sensor=hass.states['sensor.room'];
+      hass.states['sensor.room']={...sensor,state:'unavailable'};
+      flow.hass={...hass,states:{...hass.states}};
+    }""")
+    assert flow.locator(".moving").count() == 0
+    expect(flow.locator('button.indoor[data-entity="sensor.room"]')).to_have_attribute(
+        "data-action", "unknown"
+    )
+    assert page.evaluate("calls") == []
