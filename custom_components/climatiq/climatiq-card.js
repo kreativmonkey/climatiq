@@ -113,6 +113,7 @@
           button:hover { background:var(--secondary-background-color); }
           button:disabled { cursor:default; opacity:.45; }
           button[aria-disabled="true"] { cursor:default; opacity:.55; }
+          :host([details-only]) .summary { display:none }
           .summary { border:0; background:transparent; width:100%; padding:14px 16px 12px; text-align:start;
             display:grid; grid-template-columns:40px minmax(0,1fr) auto 14px; gap:4px 10px; align-items:center; }
           .climate-icon { grid-column:1; grid-row:1/3; display:grid; place-items:center;
@@ -317,6 +318,8 @@
           previous.states[attrs.temperature_entity] === value.states[attrs.temperature_entity]) return;
       this._render();
     }
+    openDetails() { this._summary.click(); }
+    closeDetails() { this._el.details.close(); }
     get hass() { return this._hass; }
     getCardSize() { return 2; }
     getGridOptions() { return { columns:12, rows:"auto", min_columns:6 }; }
@@ -775,6 +778,298 @@
     }
   }
 
+  // Geometry is shared by all installations. Only reported HVAC actions drive
+  // the directional markers. Plant electricity is never split between rooms.
+  class ClimatIQFlowCard extends HTMLElement {
+    static getConfigElement() { return document.createElement("climatiq-flow-card-editor"); }
+    static getStubConfig(hass) { return ClimatIQCard.getStubConfig(hass); }
+    getGridOptions() { return {columns:12, rows:"auto", min_columns:6}; }
+    getCardSize() { return 2 + Math.ceil(Math.max(2, this._nodes.size) * 1.55); }
+
+    constructor() {
+      super();
+      this.attachShadow({mode:"open"});
+      this._nodes = new Map();
+      this.shadowRoot.innerHTML = `
+        <style>
+          :host {display:block;color:var(--primary-text-color,#202936);font-family:var(--ha-font-family,inherit);
+            --muted:var(--secondary-text-color,#59636e);--ink:var(--primary-text-color,#202936);
+            --line:var(--divider-color,#d7dfe5);font-variant-numeric:tabular-nums}
+          ha-card {display:block;padding:16px;container-type:inline-size}
+          [hidden] {display:none!important}
+          header,.numbers {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+          h3 {font-size:1.04rem;line-height:1.35;margin:0;font-weight:600;overflow-wrap:anywhere}
+          small,#outside,#empty {font-size:.81rem;line-height:1.45;color:var(--muted)}
+          button {font:inherit;color:inherit;background:none;border:0;border-radius:12px;padding:0;
+            cursor:pointer;touch-action:manipulation;min-height:44px}
+          button:hover {background:var(--secondary-background-color,#f0f4f7)}
+          button:focus-visible {outline:2px solid var(--primary-color,#007fc1);outline-offset:1px}
+          #diagram {display:grid;grid-template-columns:30% 16% 54%;align-items:center;margin-block:12px;min-height:140px}
+          #outdoor {display:grid;justify-items:center;gap:4px;padding-block:9px;min-width:0}
+          #outdoor svg {width:min(95%,116px);display:block;color:var(--ink)}
+          #outdoor b {font-weight:550;font-size:.81rem;overflow-wrap:anywhere}
+          #outdoor small {max-width:100%;overflow-wrap:anywhere}
+          #pipes {width:100%;height:100%;align-self:stretch;overflow:visible}
+          path.pipe {stroke:var(--line);stroke-width:3;vector-effect:non-scaling-stroke;fill:none;stroke-linecap:round}
+          path.lit {stroke:currentColor;opacity:.38}
+          path.moving {stroke:currentColor;stroke-width:4;stroke-dasharray:1 17;animation:travel 1.45s linear infinite}
+          path.moving[data-action=cooling] {animation-direction:reverse}
+          [data-action=heating] {--activity:var(--state-climate-heat-color,#e97a21)}
+          [data-action=cooling] {--activity:var(--state-climate-cool-color,#2198e0)}
+          [data-action=drying],[data-action=fan] {--activity:var(--primary-color,#008c95)}
+          #pipes path, .vents {color:var(--activity,var(--muted))}
+          .turbine {transform-origin:38px 35px}
+          .running .turbine {animation:spin 4s linear infinite}
+          #rooms {display:grid;min-width:0}
+          .indoor {height:76px;display:grid;grid-template-columns:42px minmax(0,1fr);
+            gap:9px;align-items:center;text-align:start;padding-inline:3px;min-width:0}
+          .indoor svg {width:100%;display:block}
+          .name {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:.87rem;font-weight:550}
+          .readout {display:grid;min-width:0;gap:2px}
+          .temperature {font-size:1.03rem;font-weight:550;line-height:1.2}
+          .state {display:flex;align-items:center;gap:6px;line-height:1.15;font-size:.77rem}
+          .state::before {content:"";height:7px;width:7px;border-radius:50%;background:var(--activity,var(--line));flex:none}
+          .wind {opacity:0}
+          .indoor[data-action=heating] .wind,.indoor[data-action=cooling] .wind,
+          .indoor[data-action=fan] .wind,.indoor[data-action=drying] .wind {opacity:.85}
+          .numbers {border-top:1px solid var(--line);padding-top:12px}
+          .numbers div {display:grid;gap:2px}
+          .numbers div:last-child {text-align:end}
+          strong {font-weight:550;font-size:1.05rem}
+          #empty {padding-block:12px}
+          dialog {padding:0;margin:auto;border:0;border-radius:var(--ha-card-border-radius,16px);
+            width:min(440px,calc(100vw - 24px));max-width:none;max-height:90dvh;
+            color:inherit;background:var(--card-background-color,#fff);overscroll-behavior:contain}
+          dialog::backdrop {background:rgba(12,21,32,.48)}
+          dialog header {padding:10px 12px 0 16px}
+          dialog button {font-size:24px;width:44px}
+          dialog climatiq-system-card {--ha-card-border-width:0;--ha-card-box-shadow:none}
+          dialog p {padding:0 16px 16px;margin:0;font-size:.82rem;color:var(--muted);line-height:1.5}
+          @keyframes travel {to {stroke-dashoffset:-18}}
+          @keyframes spin {to {transform:rotate(360deg)}}
+          @media (prefers-reduced-motion: reduce) { .running .turbine,path.moving {animation:none} }
+          @container (max-width:285px) {
+            .indoor {grid-template-columns:30px minmax(0,1fr);gap:5px}
+            #diagram {grid-template-columns:29% 12% 59%}
+            .state,#outdoor small,#outdoor b {font-size:.72rem}
+          }
+        </style>
+        <ha-card>
+          <header><h3 id="title"></h3><span id="outside"></span></header>
+          <div id="empty" hidden></div>
+          <div id="diagram">
+            <button type="button" id="outdoor" aria-haspopup="dialog">
+              <svg aria-hidden="true" viewBox="0 0 112 78" fill="none" stroke="currentColor" stroke-width="1.7">
+                <path d="M15 66v6h13v-6m55 0v6h13v-6"/>
+                <rect x="3" y="5" width="106" height="61" rx="6" fill="currentColor" fill-opacity=".045"/>
+                <path d="M75 5v61M81 16h21M81 21h21M81 26h21M81 31h21M81 36h21M81 41h21M81 46h21" opacity=".52"/>
+                <circle cx="38" cy="35" r="25"/><circle cx="38" cy="35" r="21" opacity=".3"/>
+                <g class="turbine" fill="currentColor" stroke="none" fill-opacity=".62">
+                  <path d="M38 31Q25 23 37 15Q55 13 42 32Z"/>
+                  <path transform="rotate(120 38 35)" d="M38 31Q25 23 37 15Q55 13 42 32Z"/>
+                  <path transform="rotate(240 38 35)" d="M38 31Q25 23 37 15Q55 13 42 32Z"/>
+                  <circle cx="38" cy="35" r="4"/>
+                </g>
+                <rect x="85" y="55" width="12" height="3" rx="1" stroke="none" fill="var(--primary-color,#139d96)"/>
+              </svg>
+              <b id="outLabel"></b><small id="status"></small>
+            </button>
+            <svg id="pipes" aria-hidden="true" preserveAspectRatio="none"></svg>
+            <div id="rooms"></div>
+          </div>
+          <div class="numbers" id="numbers">
+            <div id="powerCell"><small id="powerLabel"></small><strong id="power"></strong></div>
+            <div id="energyCell"><small id="energyLabel"></small><strong id="energy"></strong></div>
+          </div>
+        </ha-card>
+        <dialog id="plantDetails" aria-labelledby="outTitle">
+          <header><h3 id="outTitle"></h3><button type="button" id="closePlant">×</button></header>
+          <climatiq-system-card></climatiq-system-card>
+          <p id="note"></p>
+        </dialog>
+        <climatiq-card details-only></climatiq-card>`;
+      const el = this.ui = Object.fromEntries([...this.shadowRoot.querySelectorAll("[id]")].map(e => [e.id,e]));
+      this._plant = this.shadowRoot.querySelector("climatiq-system-card");
+      this._room = this.shadowRoot.querySelector("climatiq-card");
+      el.outdoor.onclick = () => {
+        this._plant.hass = this._hass;
+        el.plantDetails.showModal();
+        el.plantDetails.scrollTop = 0;
+      };
+      el.closePlant.onclick = () => el.plantDetails.close();
+      el.plantDetails.onclose = () => el.outdoor.focus({preventScroll:true});
+      el.plantDetails.onclick = event => {
+        if (event.target !== el.plantDetails) return;
+        const b = el.plantDetails.getBoundingClientRect();
+        if (event.clientX < b.left || event.clientX > b.right || event.clientY < b.top || event.clientY > b.bottom) el.plantDetails.close();
+      };
+    }
+
+    setConfig(config) {
+      if (!entityId(config?.entity, "sensor")) throw new Error("ClimatIQ: entity must be sensor.xxx");
+      if (this._config?.entity !== config.entity) {
+        this.ui.plantDetails.close();
+        this._room.closeDetails();
+        this._selected = null;
+      }
+      this._config = {...config};
+      this._plant.setConfig({...config, type:"custom:climatiq-system-card"});
+      this._render();
+    }
+    set hass(value) { this._hass = value; this._render(); }
+
+    _makeRoom(id) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "indoor";
+      button.dataset.entity = id;
+      button.setAttribute("aria-haspopup","dialog");
+      button.innerHTML = `
+        <svg viewBox="0 0 52 48" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <rect x="2" y="7" width="48" height="22" rx="4" fill="currentColor" fill-opacity=".04"/>
+          <path d="M7 28v-5h38v5M36 13h7" opacity=".65"/>
+          <g class="vents"><path d="M10 26h32"/><path class="wind" d="M16 34q0 4-4 6M26 34v9M36 34q0 4 4 6"/></g>
+        </svg>
+        <span class="readout"><span class="name"></span><span class="temperature"></span><small class="state"></small></span>`;
+      button.onclick = () => {
+        this._selected = id;
+        this._room.setConfig({entity:id, show_defrost:false});
+        this._room.hass = this._hass;
+        this._room.openDetails();
+      };
+      this.ui.rooms.append(button);
+      this._nodes.set(id,button);
+      return button;
+    }
+
+    _render() {
+      if (!this._hass || !this._config) return;
+      const {states,config} = this._hass;
+      const lang = languageOf(this._hass);
+      const de = lang.toLowerCase().startsWith("de");
+      const labels = de ? {
+        heating:"Heizt", cooling:"Kühlt", heat:"Heizmodus", cool:"Kühlmodus", fan:"Lüftet", drying:"Entfeuchtet",
+        off:"Aus", idle:"Bereit", unknown:"Unbekannt", other:"Betrieb", running:"Verdichter läuft", inferred:"Läuft vermutlich",
+        defrost:"Taut ab", possible:"Abtauen möglich", unavailable:"Anlage nicht verfügbar",
+        outdoor:"Außengerät", outdoorTemp:"Außen", power:"Leistung", energy:"Heute", close:"Schließen",
+        note:"Die Punkte zeigen gemeldetes Heizen oder Kühlen. Die Geschwindigkeit sagt nichts über die Wärmemenge aus. Der Stromverbrauch gilt für die gesamte Anlage."
+      } : {
+        heating:"Heating", cooling:"Cooling", heat:"Heat mode", cool:"Cool mode", fan:"Fan", drying:"Drying",
+        off:"Off", idle:"Idle", unknown:"Unknown", other:"On", running:"Compressor on", inferred:"Likely running",
+        defrost:"Defrosting", possible:"Possible defrost", unavailable:"System unavailable",
+        outdoor:"Outdoor unit", outdoorTemp:"Outside", power:"Power", energy:"Today", close:"Close",
+        note:"Moving dots indicate reported heating or cooling. Speed does not represent heat output. Electricity use covers the entire system."
+      };
+      const el = this.ui;
+      const anchor = states?.[this._config.entity];
+      const system = anchor?.attributes?.climatiq_system;
+      const rooms = systemsOf(states).get(system) || [];
+      const available = !!rooms.length && rooms.some(s => s.entity_id === this._config.entity);
+      el.title.textContent = anchor?.attributes?.system_name || "ClimatIQ";
+      el.empty.textContent = labels.unavailable;
+      el.empty.hidden = available;
+      el.diagram.hidden = !available;
+      if (!available || !rooms.some(r => r.entity_id === this._selected)) {
+        this._room.closeDetails();
+        this._selected = null;
+      }
+      if (!available) {
+        el.plantDetails.close();
+        el.outside.textContent = "";
+        el.numbers.hidden = true;
+        return;
+      }
+      if (this._selected) this._room.hass = this._hass;
+      if (el.plantDetails.open) this._plant.hass = this._hass;
+      const formatter = new Intl.NumberFormat(lang,{maximumFractionDigits:1});
+      const fahrenheit = config?.unit_system?.temperature === "°F";
+      const temperature = c => finite(c) ? formatter.format(fahrenheit ? c * 1.8 + 32 : c) + (fahrenheit ? " °F" : " °C") : "—";
+      const metrics = Object.values(states).filter(s => entityId(s.entity_id,"sensor") && s.attributes?.climatiq_plant === system);
+      const metric = key => {
+        const matches = metrics.filter(m => m.attributes.climatiq_metric === key);
+        return matches.length === 1 ? matches[0] : null;
+      };
+      const display = (source, unit, digits) => {
+        const raw = source?.state;
+        return typeof raw === "string" && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw.trim()) &&
+          source.attributes.unit_of_measurement === unit && finite(Number(raw))
+          ? new Intl.NumberFormat(lang,{maximumFractionDigits:digits}).format(Number(raw)) + " " + unit : "—";
+      };
+      const power = metric("power"), energy = metric("energy_today");
+      el.numbers.hidden = this._config.show_metrics === false || !(power || energy);
+      el.powerCell.hidden = !power;
+      el.energyCell.hidden = !energy;
+      el.powerLabel.textContent = labels.power;
+      el.energyLabel.textContent = labels.energy;
+      el.power.textContent = display(power,"W",0);
+      el.energy.textContent = display(energy,"kWh",2);
+      const outside = rooms.find(s => s.state !== "unavailable" && finite(s.attributes.outdoor_c));
+      el.outside.textContent = outside ? labels.outdoorTemp + " " + temperature(outside.attributes.outdoor_c) : "";
+      el.outLabel.textContent = el.outTitle.textContent = labels.outdoor;
+      el.closePlant.setAttribute("aria-label", labels.close);
+      el.note.textContent = labels.note;
+      const monitor = metric("plant_activity");
+      const data = monitor && !["unknown","unavailable"].includes(monitor.state) ? monitor.attributes : {};
+      const defrost = data.defrost_state === "active";
+      const running = data.compressor_state === "running";
+      const motion = this._config.animate !== false;
+      el.outdoor.classList.toggle("running", motion && running);
+      el.status.textContent = defrost ? labels.defrost : data.defrost_state === "possible" ? labels.possible
+        : running ? (data.compressor_source === "sensor" ? labels.running : labels.inferred)
+        : data.compressor_state === "idle" ? labels.idle : monitor ? labels.unknown : "";
+
+      const ids = rooms.map(s => s.entity_id);
+      for (const [id,node] of this._nodes) {
+        if (!ids.includes(id)) { node.remove(); this._nodes.delete(id); }
+      }
+      const actions = rooms.map((sensor,index) => {
+        const attrs = sensor.attributes;
+        const unit = states[attrs.climate_entity];
+        const mode = unit?.state;
+        const action = unit?.attributes?.hvac_action;
+        const valid = sensor.state !== "unavailable" && mode && !["unavailable","unknown"].includes(mode);
+        let state = "unknown";
+        if (valid) {
+          if (mode === "off") state = "off";
+          else if (action === "heating" && ["heat","auto","heat_cool"].includes(mode)) state = "heating";
+          else if (action === "cooling" && ["cool","auto","heat_cool"].includes(mode)) state = "cooling";
+          else if (["idle","fan","drying","off"].includes(action)) state = action;
+          else if (["heat","cool"].includes(mode)) state = mode;
+          else state = "other";
+        }
+        const id = sensor.entity_id;
+        const button = this._nodes.get(id) || this._makeRoom(id);
+        if (el.rooms.children[index] !== button) el.rooms.insertBefore(button, el.rooms.children[index]);
+        button.dataset.action = state;
+        const name = unit?.attributes?.friendly_name || attrs.friendly_name || attrs.climate_entity;
+        button.title = name;
+        button.querySelector(".name").textContent = name;
+        button.querySelector(".temperature").textContent = temperature(sensor.state === "unavailable" ? null : attrs.room_c);
+        button.querySelector(".state").textContent = labels[state];
+        return state;
+      });
+
+      // Rebuild only on topology or action changes so polling cannot restart motion.
+      const key = JSON.stringify([actions,defrost,motion,data.compressor_state]);
+      if (this._pipesKey === key) return;
+      this._pipesKey = key;
+      const height = actions.length * 76;
+      el.pipes.setAttribute("viewBox", `0 0 56 ${height}`);
+      const paths = [], active = [];
+      for (const [i,action] of actions.entries()) {
+        const y = i * 76 + 38;
+        const d = `M0 ${height/2} C34 ${height/2} 22 ${y} 56 ${y}`;
+        paths.push(`<path class="pipe" d="${d}"/>`);
+        if (["heating","cooling"].includes(action) && !defrost && data.compressor_state !== "idle") {
+          active.push(`<path data-action="${action}" class="pipe lit" d="${d}"/>`);
+          if (motion) active.push(`<path data-action="${action}" class="pipe moving" d="${d}"/>`);
+        }
+      }
+      el.pipes.innerHTML = paths.concat(active).join("");
+    }
+  }
+
+
   class ClimatIQEditor extends HTMLElement {
     constructor() {
       super();
@@ -791,6 +1086,7 @@
         </style>
         <div><label for="entity" id="label"></label><select required id="entity"></select></div>
         <label><input id="show_defrost" type="checkbox"><span></span></label>
+        <label><input id="animate" type="checkbox"><span></span></label>
         <label><input id="show_metrics" type="checkbox"><span></span></label>`;
       this.shadowRoot.addEventListener("change", ({target}) => {
         const value = target.type === "checkbox" ? target.checked : target.value;
@@ -810,7 +1106,8 @@
       if (!this._config || !this._hass) return;
       const {states} = this._hass;
       const selected = this._config.entity;
-      const system = this.localName === "climatiq-system-card-editor";
+      const flow = this.localName === "climatiq-flow-card-editor";
+      const system = flow || this.localName === "climatiq-system-card-editor";
       const de = languageOf(this._hass).startsWith("de");
       const element = id => this.shadowRoot.getElementById(id);
       element("label").textContent = system ? (de ? "Anlage" : "System") : (de ? "Raum" : "Room");
@@ -841,6 +1138,10 @@
       }
       select.value = selected || "";
       const defrost = element("show_defrost");
+      const animate = element("animate");
+      animate.parentElement.hidden = !flow;
+      animate.checked = this._config.animate !== false;
+      animate.nextElementSibling.textContent = de ? "Wärmefluss animieren" : "Animate heat flow";
       defrost.parentElement.hidden = !system && isMulti(this._hass, selected);
       defrost.checked = this._config.show_defrost !== false;
       defrost.nextElementSibling.textContent = de ? "Abtauschätzung anzeigen" : "Show defrost estimate";
@@ -878,6 +1179,7 @@
     }
   }
 
+  if (!customElements.get("climatiq-flow-card-editor")) customElements.define("climatiq-flow-card-editor", class extends ClimatIQEditor {});
   if (!customElements.get("climatiq-card-editor")) customElements.define("climatiq-card-editor", ClimatIQEditor);
   if (!customElements.get("climatiq-system-card-editor")) customElements.define("climatiq-system-card-editor", class extends ClimatIQEditor {});
   if (!customElements.get("ll-strategy-dashboard-climatiq")) {
@@ -885,7 +1187,11 @@
   }
   if (!customElements.get("climatiq-card")) customElements.define("climatiq-card", ClimatIQCard);
   if (!customElements.get("climatiq-system-card")) customElements.define("climatiq-system-card", ClimatIQSystemCard);
+  if (!customElements.get("climatiq-flow-card")) customElements.define("climatiq-flow-card", ClimatIQFlowCard);
   window.customCards = window.customCards || [];
+  if (!window.customCards.some(card => card.type === "climatiq-flow-card")) {
+    window.customCards.push({type:"climatiq-flow-card",name:"ClimatIQ · Flow",description:"Heat flow and equipment / Wärmefluss und Geräte",preview:true});
+  }
   if (!window.customCards.some(card => card.type === "climatiq-system-card")) {
     window.customCards.push({ type:"climatiq-system-card", name:"ClimatIQ · Anlage", description:"Outdoor conditions and comfort / Außenwerte und Komfort", preview:true });
   }
