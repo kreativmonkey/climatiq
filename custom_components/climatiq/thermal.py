@@ -42,7 +42,10 @@ def unavailable_forecast(status="missing_temperature"):
 
 
 def _number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _scaled(value, scale):
@@ -113,6 +116,7 @@ class _Origin:
     optional: tuple
     baseline_prediction: float | None
     optional_prediction: float | None
+    available: tuple
 
 
 class ThermalModel:
@@ -127,6 +131,8 @@ class ThermalModel:
         self.cached = None
         self.issued_at = None
         self.reported_at = None
+        self.input_signature = None
+        self.cached_predictions = {}
 
     def _features(self, temperature, inputs, trend):
         setpoint = inputs.get("setpoint_c")
@@ -172,7 +178,6 @@ class ThermalModel:
                 continue
             if (
                 origin.baseline_prediction is not None
-                and origin.optional_prediction is not None
                 and origin.at - self.last_scored[horizon] >= horizon * 60
             ):
                 self.validation[horizon].append(
@@ -180,7 +185,10 @@ class ThermalModel:
                         origin.at,
                         abs(temperature - origin.temperature),
                         abs(temperature - origin.baseline_prediction),
-                        abs(temperature - origin.optional_prediction),
+                        abs(temperature - origin.optional_prediction)
+                        if origin.optional_prediction is not None
+                        else None,
+                        origin.available,
                     )
                 )
                 self.last_scored[horizon] = origin.at
@@ -193,18 +201,33 @@ class ThermalModel:
     def _quality(self, horizon, base_prediction, optional_prediction, available):
         rows = self.validation[horizon]
         count = len(rows)
-        errors = [
-            sum(row[i] for row in rows) / count if count else None for i in (1, 2, 3)
+        persistence, baseline = (
+            sum(row[i] for row in rows) / count if count else None for i in (1, 2)
+        )
+        paired = [
+            row for row in rows if row[3] is not None and row[4] == tuple(available)
         ]
-        persistence, baseline, optional = errors
+        optional_count = len(paired)
+        optional_persistence, optional_baseline, optional = (
+            sum(row[i] for row in paired) / optional_count if optional_count else None
+            for i in (1, 2, 3)
+        )
         selected = "persistence"
         if count >= MIN_VALIDATION:
             if base_prediction is not None and baseline < persistence * 0.98:
                 selected = "baseline"
             if (
                 available
+                and optional_count >= MIN_VALIDATION
                 and optional_prediction is not None
-                and optional < min(persistence, baseline) * 0.98
+                and optional
+                < min(
+                    optional_persistence,
+                    optional_baseline
+                    if base_prediction is not None
+                    else optional_persistence,
+                )
+                * 0.98
             ):
                 selected = "optional"
         return {
@@ -212,28 +235,71 @@ class ThermalModel:
             "status": "warming_up" if count < MIN_VALIDATION else "validated",
             "training_samples": len(self.models[horizon][0].rows),
             "validation_samples": count,
+            "optional_validation_samples": optional_count,
             "mae_persistence_c": persistence,
             "mae_baseline_c": baseline,
             "mae_optional_c": optional,
+            "mae_optional_persistence_c": optional_persistence,
+            "mae_optional_baseline_c": optional_baseline,
             "skill_baseline_vs_persistence": (
                 1 - baseline / persistence
                 if persistence and baseline is not None
                 else None
             ),
             "skill_optional_vs_persistence": (
-                1 - optional / persistence
-                if persistence and optional is not None
+                1 - optional / optional_persistence
+                if optional_persistence and optional is not None
                 else None
             ),
             "optional_gain_vs_baseline": (
-                1 - optional / baseline if baseline and optional is not None else None
+                1 - optional / optional_baseline
+                if optional_baseline and optional is not None
+                else None
             ),
             "validation_origin_start": rows[0][0] if rows else None,
             "validation_origin_end": rows[-1][0] if rows else None,
         }
 
+    def _held(self, inputs, signature):
+        """Keep the old forecast origin, not predictions using changed inputs."""
+        available = [name for name in OPTIONAL_INPUTS if _number(inputs.get(name))]
+        result = {
+            **self.cached,
+            "thermal_status": "held",
+            "thermal_optional_inputs": available,
+            "thermal_quality": {},
+        }
+        for horizon, (
+            temperature,
+            baseline,
+            optional,
+        ) in self.cached_predictions.items():
+            if signature[:2] != self.input_signature[:2]:
+                baseline = None
+            if signature != self.input_signature:
+                optional = None
+            # Returning to the old value cannot erase an intervening outage or
+            # mode change. Only a fresh room observation renews these forecasts.
+            self.cached_predictions[horizon] = (temperature, baseline, optional)
+            quality = self._quality(horizon, baseline, optional, available)
+            forecast = {
+                "persistence": temperature,
+                "baseline": baseline,
+                "optional": optional,
+            }[quality["selected_model"]]
+            result[f"thermal_forecast_{horizon}_c"] = round(forecast, 3)
+            result["thermal_quality"][str(horizon)] = quality
+        return result
+
     def observe(self, at, temperature, inputs):
         """Observe an UTC epoch timestamp and return serializable room attributes."""
+        signature = (
+            inputs.get("mode"),
+            *(
+                inputs.get(name) if _number(inputs.get(name)) else None
+                for name in ("setpoint_c", *OPTIONAL_INPUTS)
+            ),
+        )
         if not _number(at) or not _number(temperature):
             # Missing polls are not observations. Keep history and pending origins;
             # only a missing target bin expires that particular validation label.
@@ -244,7 +310,7 @@ class ThermalModel:
                 and self.cached is not None
                 and 0 <= at - self.issued_at <= INTERVAL
             ):
-                return {**self.cached, "thermal_status": "held"}
+                return self._held(inputs, signature)
             return unavailable_forecast()
         bin_at = at // INTERVAL * INTERVAL
         trend = 0.0
@@ -257,7 +323,9 @@ class ThermalModel:
             if bin_at == previous_bin:
                 new_bin = False
                 report = inputs.get("room_reported_at")
-                if not _number(report) or report == self.reported_at:
+                if (
+                    not _number(report) or report == self.reported_at
+                ) and signature == self.input_signature:
                     return self.cached
             if elapsed > 0 and bin_at - previous_bin <= INTERVAL:
                 trend = (temperature - self.previous[1]) * 3600 / elapsed
@@ -268,6 +336,7 @@ class ThermalModel:
             "thermal_optional_inputs": available,
             "thermal_quality": {},
         }
+        cached_predictions = {}
         for horizon in HORIZONS:
             if new_bin:
                 self._mature(at, bin_at, temperature, horizon)
@@ -278,6 +347,7 @@ class ThermalModel:
                 delta = model.predict(features)
                 predictions.append(temperature + delta if delta is not None else None)
             quality = self._quality(horizon, *predictions, available)
+            cached_predictions[horizon] = (temperature, *predictions)
             forecast = {
                 "persistence": temperature,
                 "baseline": predictions[0],
@@ -287,11 +357,21 @@ class ThermalModel:
             result["thermal_quality"][str(horizon)] = quality
             if new_bin:
                 self.pending[horizon].append(
-                    _Origin(at, bin_at, temperature, base, optional, *predictions)
+                    _Origin(
+                        at,
+                        bin_at,
+                        temperature,
+                        base,
+                        optional,
+                        *predictions,
+                        tuple(available),
+                    )
                 )
         if new_bin:
             self.previous = (at, temperature)
         self.issued_at = at
         self.reported_at = inputs.get("room_reported_at")
+        self.input_signature = signature
+        self.cached_predictions = cached_predictions
         self.cached = result
         return result

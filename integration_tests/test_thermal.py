@@ -20,9 +20,168 @@ from custom_components.climatiq.thermal import (
     MAX_TRAIN,
     MAX_VALIDATION,
     MIN_TRAIN,
+    MIN_VALIDATION,
     OPTIONAL_INPUTS,
     ThermalModel,
 )
+
+
+def optional_model():
+    rng = random.Random(7)
+    disturbances = [rng.uniform(-1, 1) for _ in range(800)]
+    model = ThermalModel()
+    for index in range(780):
+        model.observe(
+            index * INTERVAL,
+            20 + 2 * disturbances[max(0, index - 12)],
+            {
+                "supply_c": 20 + 20 * disturbances[index],
+                "room_reported_at": index * INTERVAL,
+            },
+        )
+    assert model.cached["thermal_quality"]["60"]["selected_model"] == "optional"
+    return model
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_optional_outage_invalidates_cached_selection_without_training(held):
+    model = optional_model()
+    original = deepcopy(model.cached)
+    pending = list(model.pending[60])
+    trained = len(model.models[60][0].rows)
+    at = 779 * INTERVAL + (90 if held else 30)
+    result = model.observe(
+        at,
+        None if held else 20,
+        {
+            "supply_c": None,
+            "room_reported_at": 779 * INTERVAL,
+            "hold_last_forecast": held,
+        },
+    )
+    assert result["thermal_optional_inputs"] == []
+    assert result["thermal_quality"]["60"]["selected_model"] != "optional"
+    assert list(model.pending[60]) == pending
+    assert len(model.models[60][0].rows) == trained
+    if held:
+        assert result["thermal_observed_at"] == original["thermal_observed_at"]
+        assert model.cached == original
+
+
+def test_optional_quality_cannot_transfer_to_a_different_signal_mix():
+    model = optional_model()
+    result = model.observe(780 * INTERVAL, 20, {"outdoor_c": 5})
+    quality = result["thermal_quality"]["60"]
+    assert result["thermal_optional_inputs"] == ["outdoor_c"]
+    assert quality["selected_model"] != "optional"
+    assert quality["validation_samples"] >= MIN_VALIDATION
+    assert quality["optional_validation_samples"] == 0
+    assert quality["mae_optional_c"] is None
+
+
+def test_optional_return_during_hold_cannot_resurrect_invalidated_forecast():
+    model = optional_model()
+    restored_inputs = dict(
+        zip(
+            ("mode", "setpoint_c", *OPTIONAL_INPUTS), model.input_signature, strict=True
+        )
+    )
+    origin = model.pending[60][0]
+    issued = model.issued_at
+    model.observe(issued + 90, None, {"hold_last_forecast": True})
+    restored_inputs["hold_last_forecast"] = True
+    result = model.observe(issued + 120, None, restored_inputs)
+    assert result["thermal_quality"]["60"]["selected_model"] != "optional"
+    assert model.pending[60][0] is origin
+    assert model.issued_at == issued
+
+
+def test_optional_failure_does_not_prevent_baseline_validation():
+    model = ThermalModel()
+    for _, optional in model.models.values():
+        optional.predict = lambda features: None
+    for index in range(360):
+        result = model.observe(index * INTERVAL, 20 + index * 0.002, {})
+    for quality in result["thermal_quality"].values():
+        assert quality["selected_model"] == "baseline"
+        assert quality["validation_samples"] >= MIN_VALIDATION
+        assert quality["optional_validation_samples"] == 0
+
+
+def test_selection_compares_only_currently_usable_predictions():
+    model = optional_model()
+    # Optional is useful against persistence, even when today's baseline cannot predict.
+    model.validation[60].clear()
+    for index in range(MIN_VALIDATION):
+        model.validation[60].append((index * 3600, 3.0, 0.5, 1.0, ("supply_c",)))
+    quality = model._quality(60, None, 21, ["supply_c"])
+    assert quality["selected_model"] == "optional"
+
+
+def test_changed_device_inputs_refresh_display_but_keep_the_frozen_origin():
+    model = ThermalModel()
+    model.observe(17, 20, {"mode": "heat", "setpoint_c": 23, "room_reported_at": 17})
+    origin = model.pending[30][0]
+    result = model.observe(
+        47, 20, {"mode": "off", "setpoint_c": 21, "room_reported_at": 17}
+    )
+    assert result["thermal_observed_at"] == "1970-01-01T00:00:47+00:00"
+    assert model.pending[30][0] is origin
+
+
+def test_optional_selection_uses_paired_errors_from_the_current_signal_mix():
+    model = ThermalModel()
+    for index in range(MIN_VALIDATION):
+        model.validation[30].append((index * 1800, 3.0, 0.1, 0.01, ("supply_c",)))
+    for index in range(MIN_VALIDATION - 1):
+        model.validation[30].append(
+            ((index + MIN_VALIDATION) * 1800, 3.0, 2.0, 1.5, ("outdoor_c",))
+        )
+    assert model._quality(30, 21, 21, ["outdoor_c"])["selected_model"] != "optional"
+    model.validation[30].append((24 * 1800, 3.0, 2.0, 1.5, ("outdoor_c",)))
+    quality = model._quality(30, 21, 21, ["outdoor_c"])
+    assert quality["selected_model"] == "optional"
+    assert quality["optional_validation_samples"] == MIN_VALIDATION
+    assert quality["mae_optional_baseline_c"] == 2
+    assert quality["mae_optional_persistence_c"] == 3
+    assert quality["optional_gain_vs_baseline"] == 0.25
+
+
+def test_changed_device_mode_during_missing_room_falls_back_without_extending_hold():
+    model = ThermalModel()
+    for index in range(360):
+        model.observe(index * INTERVAL, 20 + index * 0.002, {"mode": "heat"})
+    assert model.cached["thermal_quality"]["60"]["selected_model"] == "baseline"
+    issued = model.issued_at
+    pending = list(model.pending[60])
+    result = model.observe(
+        issued + 90, None, {"mode": "off", "hold_last_forecast": True}
+    )
+    assert result["thermal_quality"]["60"]["selected_model"] == "persistence"
+    assert result["thermal_forecast_60_c"] == round(20 + 359 * 0.002, 3)
+    assert model.issued_at == issued
+    assert list(model.pending[60]) == pending
+    assert (
+        model.observe(issued + 301, None, {"mode": "off", "hold_last_forecast": True})[
+            "thermal_forecast_60_c"
+        ]
+        is None
+    )
+
+
+def test_oversized_optional_number_does_not_break_other_inputs():
+    result = ThermalModel().observe(0, 21, {"power_w": 10**400, "humidity_pct": 45})
+    assert result["thermal_optional_inputs"] == ["humidity_pct"]
+    assert result["thermal_forecast_60_c"] == 21
+
+
+@pytest.mark.parametrize("delay", [60, 61])
+def test_late_target_observation_never_fills_an_unobserved_label(delay):
+    model = ThermalModel()
+    model.observe(0, 20, {})
+    model.observe(1800 + delay, 21, {})
+    assert len(model.models[30][0].rows) == (1 if delay == 60 else 0)
+    assert model.pending[30][0].at == 1800 + delay
 
 
 def test_cold_start_and_constant_temperature_use_persistence():
