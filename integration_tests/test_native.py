@@ -221,24 +221,25 @@ async def test_restart_partial_settings_do_not_create_manual_pause(
     expected_paused = {CLIMATE: until} if paused else {}
     phases = [
         (5, "off", None, "auto"),
-        (10, "off", 23, "auto"),
-        (15, "heat", 23, "auto"),
-        (20, "heat", 23, "20%"),
+        (10, "off", saved[1], "auto"),
+        (15, saved[0], saved[1], "auto"),
+        (20, *saved),
     ]
     observations = [(copy.deepcopy(controller.data), list(writes))]
     for phase in phases:
         await report(*phase)
+        if phase[0] < 20:
+            assert CLIMATE not in controller.allowed
         observations.append((copy.deepcopy(controller.data), list(writes)))
-    # Also poll after the grace period: the recovered snapshot is the baseline,
-    # even when the saved baseline was off at a different target.
-    await report(61, "heat", 23, "20%")
+    # Check that the exact original settings survive the full grace period.
+    await report(66, *saved)
     observations.append((copy.deepcopy(controller.data), list(writes)))
     for data, sent in observations:
         assert data["paused"] == expected_paused
         assert not data.get("held", {}).get(CLIMATE)
         assert data["pending"] is None
         assert sent == []
-    assert controller.data["observed"][CLIMATE] == ["heat", 23, "20%"]
+    assert controller.data["observed"][CLIMATE] == saved
 
 
 @pytest.mark.parametrize("saved", [["heat", 23, "20%"], ["off", 20, "20%"]])
@@ -251,13 +252,24 @@ async def test_restart_persistent_real_change_still_gets_manual_pause(
     # A complete, stable but genuinely different setting must not be ignored
     # indefinitely. It is not manual-off, so no indefinite hold is appropriate.
     await report(5, "heat", 24, "20%")
-    await report(61, "heat", 24, "20%")
+    await report(66, "heat", 24, "20%")
     until = controller.data["paused"].get(CLIMATE)
     assert until is not None
     assert dt_util.parse_datetime(until) > dt_util.utcnow()
     assert not controller.data.get("held", {}).get(CLIMATE)
     assert controller.data["pending"] is None
     assert writes == []
+
+
+async def test_real_off_during_restore_keeps_hold(restart_native):
+    restart, writes = restart_native
+    controller, _, report = await restart(["heat", 23, "20%"], "unavailable", False)
+    await report(5, "off", None, "auto")
+    await report(10, "off", 23, "20%")
+    await report(66, "off", 23, "20%")
+    assert controller.data["held"][CLIMATE]
+    assert controller.data["paused"][CLIMATE]
+    assert not writes
 
 
 async def test_missing_readback_pauses_after_deadline(hass, plant):

@@ -24,6 +24,7 @@ _LOGGER = logging.getLogger(__name__)
 INTERVAL = timedelta(minutes=15)
 HANDOVER = timedelta(minutes=30)
 READBACK = timedelta(seconds=90)
+RESTORE_SETTLE = timedelta(seconds=60)
 
 
 def _climate_id(value):
@@ -505,6 +506,7 @@ class NativeControl:
         self.online = False
         self.allowed = set()
         self.suspect = set()
+        self.restoring = {}
         # A new controller instance has no continuous proof of ownership.
         self.boosts = {}
         self.failed_since = {}
@@ -537,6 +539,20 @@ class NativeControl:
         if pending and pending["entity"] not in self.devices:
             self.data["pending"] = None
         now = dt_util.utcnow()
+        # Climate integrations can publish partial state during startup. Only
+        # defer comparison after a missing target, never a complete change or
+        # a pending command. Existing handovers and holds stay in the store.
+        self.restoring = {}
+        for entity in self.devices:
+            old = self.data["observed"].get(entity)
+            current = _settings(self.hass.states.get(entity))
+            if (
+                old
+                and old[1] is not None
+                and (not pending or pending["entity"] != entity)
+                and (current is None or current[1] is None)
+            ):
+                self.restoring[entity] = None
         changes = [
             self._observe(entity, self.hass.states.get(entity), now)
             for entity in self.devices
@@ -596,6 +612,17 @@ class NativeControl:
         old = self.data["observed"].get(entity)
         pending = self.data["pending"]
         expected = pending and pending["entity"] == entity
+        if entity in self.restoring:
+            if settings is None:
+                return False
+            if settings != old and not expected:
+                if self.restoring[entity] is None:
+                    self.restoring[entity] = now + RESTORE_SETTLE
+                if now < self.restoring[entity]:
+                    return False
+            # A matching report needs no transition. A sustained difference
+            # falls through to the normal manual-change and off-hold logic.
+            self.restoring.pop(entity)
         if expected and _timestamp(pending["expires"]) is None:
             self.persistence_ok = self.online = False
             raise HomeAssistantError("Invalid pending readback state")
@@ -833,7 +860,8 @@ class NativeControl:
             self.allowed = {
                 entity
                 for i, entity in enumerate(self.devices)
-                if self._fresh(i)
+                if entity not in self.restoring
+                and self._fresh(i)
                 and _eligible(profiles[i], self.hass.states.get(entity))
             }
             if any(profile["mode"] == "other" for profile in profiles):

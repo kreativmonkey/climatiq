@@ -10,7 +10,7 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 - **You're in control.** Setpoint and fan changes pause heating control for 30 minutes. Switching a unit off manually prevents automatic restarts until you return control.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.11.0 · App 0.6.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.11.1 · App 0.6.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 [Feature overview](#feature-overview) · [Get started](#get-started) · [Try heating control](#try-heating-control)
 
@@ -158,6 +158,10 @@ An indoor unit near the ceiling can read warmer than a room sensor. A room below
 Update the app first. Under **Reconfigure**, choose a separate room sensor and set the optional range per indoor unit in 0.5 K increments from 0 to 3 K. Zero keeps the original limits. Start with **Shadow control** and review the room history before enabling any device commands. This setting also applies if you later switch to native control.
 
 ClimatIQ requires 15 minutes of stable device settings and at least five minutes of readings outside the same comfort limit with no recovery trend. It checks the device grid, hardware limits and the 16–30 °C envelope on every step. An older app keeps the original behavior. The room sensor exposes the configured range, the range used for that decision and the reason as `configured_setpoint_margin_c`, `effective_setpoint_margin_c` and `setpoint_margin_status`.
+
+### What happens on restart?
+
+If an indoor unit initially reports no target during setup, ClimatIQ blocks commands to that unit while Home Assistant restores its settings. The previous mode, target and fan setting must match exactly to resume immediately. After a minute of differing reports, the usual manual pause applies. Existing pauses, manual off holds and outstanding commands retain their protections.
 
 ### What if the room sensor stops reporting?
 

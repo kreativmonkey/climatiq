@@ -1,4 +1,4 @@
-# ClimatIQ für Home Assistant · Integration 0.11.0 · App 0.6.0
+# ClimatIQ für Home Assistant · Integration 0.11.1 · App 0.6.0
 
 Die Einrichtung aktiviert zunächst nur die Komfortbewertung. Optional gibt es eine schaltfreie Heizvorschau und eine separat freizugebende Heizregelung. Die App berechnet und validiert Heizschritte. Ausschließlich die HA-Integration sendet Stellbefehle. Ein HA-Token wird nicht benötigt. Mit der Raumkarte kannst du außerdem eine Empfindung melden, den Gerätesollwert ändern oder eine Handpause beenden.
 
