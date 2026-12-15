@@ -267,6 +267,14 @@
           "partial": "Partially available",
           "no_data": "No current readings"
         }
+      },
+      "energy_outlook": {
+        "name": "Energy outlook",
+        "state": {
+          "ready": "Tariff available",
+          "partial": "Partial data",
+          "unavailable": "No data"
+        }
       }
     }
   },

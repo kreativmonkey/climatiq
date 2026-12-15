@@ -264,7 +264,7 @@ def control(data):
     # Pick the largest confirmed deviation. Use configuration order only for ties.
     candidates = []
     for index, unit in enumerate(units):
-        if unit["blocked"] or not unit["samples"]:
+        if "rollback_c" in unit or unit["blocked"] or not unit["samples"]:
             continue
         latest = unit["samples"][-1][1]
         if latest < unit["min_c"]:

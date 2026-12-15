@@ -24,6 +24,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
         sensors.append(PlantActivity(entry.runtime_data))
     if any(entry.data.get(role) for role in VENTILATION_INPUTS):
         sensors.append(VentilationInputs(entry.runtime_data))
+    if entry.runtime_data.planning.configured:
+        sensors.append(EnergyOutlook(entry.runtime_data))
     current = {sensor.unique_id for sensor in sensors}
     registry = er.async_get(hass)
     for existing in er.async_entries_for_config_entry(registry, entry.entry_id):
@@ -78,6 +80,38 @@ class VentilationInputs(CoordinatorEntity, SensorEntity):
             "climatiq_metric": "ventilation_inputs",
             "sources": self.sources,
             **(self.coordinator.ventilation if self.available else {}),
+        }
+
+
+class EnergyOutlook(CoordinatorEntity, SensorEntity):
+    """Report one compact set of price and weather observations per system."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["ready", "partial", "unavailable"]
+    _attr_translation_key = "energy_outlook"
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:calendar-clock"
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        entry = coordinator.config_entry
+        self._attr_unique_id = f"{entry.entry_id}_monitor_energy_outlook"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry.entry_id)})
+
+    @property
+    def native_value(self):
+        return self.coordinator.planning.summary.get("status", "unavailable")
+
+    @property
+    def extra_state_attributes(self):
+        return {
+            "climatiq_plant": self.coordinator.config_entry.entry_id,
+            "climatiq_metric": "energy_outlook",
+            **{
+                k: v
+                for k, v in self.coordinator.planning.summary.items()
+                if k != "status"
+            },
         }
 
 

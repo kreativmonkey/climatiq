@@ -5,7 +5,7 @@ from pathlib import Path
 
 from homeassistant.components import frontend
 from homeassistant.components.http import StaticPathConfig
-from homeassistant.const import Platform
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.exceptions import ConfigEntryError
 
 DOMAIN = "climatiq"
@@ -45,7 +45,15 @@ async def async_setup_entry(hass, entry):
     coordinator = ClimatIQCoordinator(hass, entry)
     if coordinator.native:
         await coordinator.native.load()
+    await coordinator.learning.load()
     await coordinator.async_config_entry_first_refresh()
+
+    async def checkpoint(_):
+        await coordinator.learning.save(force=True)
+
+    entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, checkpoint)
+    )
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     if coordinator.native:
@@ -60,12 +68,16 @@ async def async_unload_entry(hass, entry):
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if native and not unloaded:
         native.running = True
+    if unloaded:
+        await entry.runtime_data.learning.save(force=True)
     return unloaded
 
 
 async def async_remove_entry(hass, entry):
     from .actions import history
     from .native import controller_store
+    from .thermal_store import store
 
+    await store(hass, entry.entry_id).async_remove()
     await history(hass, entry.entry_id).async_remove()
     await controller_store(hass, entry.entry_id).async_remove()

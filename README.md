@@ -10,7 +10,7 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 - **You're in control.** Setpoint and fan changes pause heating control for 30 minutes. Switching a unit off manually prevents automatic restarts until you return control.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.10.0 · App 0.5.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.11.0 · App 0.6.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 [Feature overview](#feature-overview) · [Get started](#get-started) · [Try heating control](#try-heating-control)
 
@@ -82,18 +82,22 @@ strategy:
 | Compressor activity and defrost | Shows measured signals or estimates per outdoor unit. | No |
 | Comfort feedback | Suggests a preferred temperature by time of day. | No |
 | Room temperature forecasts | Evaluates 30- and 60-minute predictions against actual readings. | No |
+| Sensor quality | Tracks typical reporting intervals and separates unchanged readings from late, missing and suspicious ones. | A suspected frozen room reading can block heating adjustments. |
+| External sensor failure | Can undo a confirmed increase above the room band in single steps. | Only with native control and continued ownership |
+| Learned device range | Suggests separate limits for raising and lowering the target from stable observations on at least three days. | Opt-in, can only narrow an authorized range |
+| Weather, tariffs and PV | Shows current conditions, forecast lows, low-price periods and peak solar production per installation. | No |
+
+### Energy outlook
+
+Choose **Reconfigure → Edit learning options only**. Each input is optional. Select a weather entity with an hourly forecast, a tariff in EUR/kWh, daily PV forecasts with time-stamped production (Solcast detailed forecasts) or a measured surplus sensor. The **Energy outlook** sensor reports coverage and missing sources. Times in its attributes use UTC.
+
+The lowest price is a comparison point. A solar production peak alone tells us little about spare electricity once household loads are covered. This version keeps the outlook separate from device commands.
 
 ### Planned features
 
-These features are **not available yet**. A weather entity, tariff sensor or solar forecast on your Home Assistant dashboard does not currently change ClimatIQ's decisions.
-
 | Feature | Intended use |
 | --- | --- |
-| Current weather and weather forecasts | Anticipate heat loss, changes in heating efficiency and defrost risk. |
-| Electricity prices | Compare the cost of heating now with heating later, including the cost of extra heat loss. |
-| Solar PV forecast and available surplus | Schedule heating when local generation can cover more of the load. |
-| Sensor quality | Learn reporting intervals, support configurable age limits and give uncertain readings less weight in forecasts. |
-| Room sensor fallback | Detect a possible stuck reading and bring an elevated device setpoint back to a safe fallback when the external sensor fails. |
+| Heating schedules | Compare heating now and later using expected losses, efficiency, weather, local generation and prices. |
 | Adaptive comfort and schedules | Learn time-of-day preferences and plan recovery after night setbacks or holidays within user limits. |
 | Equipment control | Coordinate fan speeds, automatic shutoff and indoor unit selection. |
 
@@ -119,7 +123,7 @@ Daily values use Home Assistant Recorder's five-minute statistics and local midn
 Open a room and expand **Comfort learning and forecast**. Suggestions stay inside the limits you set. Neither the comfort suggestions nor the temperature forecasts adjust the air conditioner.
 
 - **Time of day.** Explicit comfort reports count once per local day in each three-hour period. The last confirmed temperature report for that room and period wins. After at least three days with the same comfort band in the past 60 days, a 75% majority can shift the suggested target up or down by up to 0.5 °C from the midpoint. Noise and draft reports have no temperature vote. Remove a mistaken report in the dialog. The Home Assistant action `climatiq.reset_comfort` permanently clears the selected room's feedback.
-- **Temperature forecast.** Each room learns from five-minute observations. The integration checks predictions 30 and 60 minutes later. It compares the error of holding the current reading with a basic model and a model that can also use outdoor temperature, system power, room humidity and ventilation. It displays a learned forecast only after validation on at least 12 separate windows. View `thermal_quality` on the comfort sensor for mean absolute errors in °C and the selected model. Training starts over after a reload or restart. Confirmed comfort reports are saved locally.
+- **Temperature forecast.** Each room learns from five-minute observations. The integration checks predictions 30 and 60 minutes later. It compares the error of holding the current reading with a basic model and a model that can also use outdoor temperature, system power, room humidity and ventilation. It displays a learned forecast only after validation on at least 12 separate windows. View `thermal_quality` on the comfort sensor for mean absolute errors in °C and the selected model. Home Assistant saves the training observations and validation errors every 30 minutes and on orderly shutdown or reload. Changes to sensor assignments or equipment can invalidate the saved model. Confirmed comfort reports are saved separately. See [local history import](docs/history.md).
 - **Optional measurements.** Under **Ventilation and compressor**, add any available airflow, supply and extract temperature sensors. Use the actual outdoor unit's running and defrost signals for starts, runtime and defrost duration. A frequency sensor in Hz adds a separate measurement. Indoor unit heating mode alone cannot establish that the compressor is running.
 
 Compressor counters cover the current integration session. A short cycle requires both a measured start and stop within the configured threshold (default 10 minutes). Runtime beyond the threshold counts only the excess minutes of each observed interval. Unknown periods add no time or starts. A reload or restart resets these counters.
@@ -143,7 +147,7 @@ The activity sensor exposes the data sources, observation time, duty fraction an
 
 If you use mechanical ventilation, choose airflow, supply air **to the rooms** and extract air **from the rooms before heat recovery** on the same ventilation system. Exhaust air after heat recovery and sensors on a water heater measure a different air stream. Each input is optional.
 
-Open the installation’s **Ventilation inputs** diagnostic sensor to check the selected entities, their status and the supply-minus-extract difference in kelvin. The sensor appears when at least one source is configured. Measurements more than ten minutes old are excluded. Partial data can still contribute individual features. The combined airflow term requires all three readings. ClimatIQ evaluates an enhanced forecast only against earlier predictions with the same set of available inputs. Changing a sensor assignment starts a new validation period.
+Open the installation’s **Ventilation inputs** diagnostic sensor to check the selected entities, their status and the supply-minus-extract difference in kelvin. The sensor appears when at least one source is configured. The default age limit is ten minutes. Set a limit from 60 to 3600 seconds in the learning options. Late and expired optional readings are omitted from the forecast. Partial data can still contribute individual features. The combined airflow term requires all three readings. ClimatIQ evaluates an enhanced forecast only against earlier predictions with the same set of available inputs. Changing a sensor assignment starts a new validation period.
 
 ## When the unit and the room disagree
 
@@ -157,9 +161,11 @@ ClimatIQ requires 15 minutes of stable device settings and at least five minutes
 
 ### What if the room sensor stops reporting?
 
-Native heating requires a separate room sensor. A missing or invalid reading blocks new automatic commands for that room. A reading older than five minutes does the same. **The indoor unit can keep heating at its last setting.** ClimatIQ does not automatically switch to the indoor sensor or restore a lower setpoint.
+Native heating needs a separate room sensor. An invalid, missing or more than five-minute-old reading blocks ordinary adjustments. Repeated identical reports are normal in a steady room. ClimatIQ only flags a possible freeze with sustained heating demand and a sustained rise in the indoor unit’s own reading. Without independent evidence a frozen reading may go undetected.
 
-Home Assistant can receive a new report with the same temperature. ClimatIQ currently accepts that report as fresh. A steady room and a sensor repeatedly sending a stuck value can therefore look identical.
+After five more minutes of failure, the controller can reverse its own confirmed increases above the room band one step at a time. This requires an unchanged device, a working app and permission to control the unit. It stops at the original target or the room band. Manual changes, loss of device availability or a restart invalidate ownership of the increase. **The device can continue heating at its last setting.** The internal sensor never silently replaces the external one.
+
+In the learning options, **adaptive range** can restrict the additional range further. Each direction requires independent evidence from at least three days. A direction without evidence gets zero extra range. Historical observations show how settings and temperatures coincided. They cannot establish optimal settings or grant control.
 
 ## Compare the planner with your current controller
 

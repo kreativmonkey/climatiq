@@ -504,6 +504,10 @@ class NativeControl:
         self.running = False
         self.online = False
         self.allowed = set()
+        self.suspect = set()
+        # A new controller instance has no continuous proof of ownership.
+        self.boosts = {}
+        self.failed_since = {}
         self.revision = 0
         self.prepared = None
         self.readback_event = None
@@ -569,6 +573,8 @@ class NativeControl:
         ):
             return
         self.revision += 1
+        if _settings(event.data["new_state"]) is None:
+            self.boosts.pop(event.data["entity_id"], None)
         self.entry.async_create_task(
             self.hass,
             self._observe_event(event.data["entity_id"], event.data["new_state"]),
@@ -595,6 +601,7 @@ class NativeControl:
             raise HomeAssistantError("Invalid pending readback state")
         expired = expected and now >= _timestamp(pending["expires"])
         if settings is None and not expired:
+            self.boosts.pop(entity, None)
             return False
         if expected and (expired or settings != old or settings == pending["settings"]):
             confirmed = not expired and settings == pending["settings"]
@@ -626,12 +633,30 @@ class NativeControl:
                 **{k: record[k] for k in ("result", "requested_c", "observed_c")},
             }
         if expected and not expired and settings == pending["settings"]:
+            # Only unwind acknowledged increases made in this session. A
+            # user's already elevated starting target is the immutable floor.
+            if (
+                self.running
+                and old
+                and settings[0] == old[0] == "heat"
+                and _finite(old[1])
+                and _finite(settings[1])
+                and old[2] == settings[2]
+            ):
+                floor = self.boosts.get(entity, (old[1], None))[0]
+                if settings[1] > floor:
+                    self.boosts[entity] = (floor, settings.copy())
+                else:
+                    self.boosts.pop(entity, None)
+            else:
+                self.boosts.pop(entity, None)
             # Some integrations ignore hvac_mode on set_temperature. Only
             # prepare a second call after the setpoint is echoed while off.
             if settings[0] == "off" and self.running:
                 self.prepared = (entity, settings, now + READBACK)
             self.data["pending"] = None
         elif expired or (old is not None and settings != old):
+            self.boosts.pop(entity, None)
             self.prepared = None
             self.data["paused"][entity] = (now + HANDOVER).isoformat()
             if entity in self.entry.data.get("automatic_heat", []):
@@ -732,7 +757,58 @@ class NativeControl:
         return conflicting_controller(self.hass, self.devices) is None
 
     def _fresh(self, index):
-        return fresh_temperature(self.hass, self.units[index])
+        return self.devices[index] not in self.suspect and fresh_temperature(
+            self.hass, self.units[index]
+        )
+
+    def _rollback(self, index, profile, now):
+        entity = self.devices[index]
+        device = self.hass.states.get(entity)
+        owned = self.boosts.get(entity)
+        if self._fresh(index):
+            self.failed_since.pop(entity, None)
+            return None
+        failed = self.failed_since.setdefault(entity, now)
+        # Allow a missing report to recover. Never start, switch modes,
+        # override a handoff, or use an unconfirmed target as a baseline.
+        if (
+            not owned
+            or now - failed < timedelta(minutes=5)
+            or self._paused(entity)
+            or not device
+            or _settings(device) != owned[1]
+            or device.state != "heat"
+            or profile["mode"] != "heat"
+            or profile["setpoint_c"] != owned[1][1]
+            or device.attributes.get("temperature_unit", "°C") != "°C"
+            or not isinstance(device.attributes.get("supported_features"), int)
+            or not device.attributes["supported_features"]
+            & ClimateEntityFeature.TARGET_TEMPERATURE
+        ):
+            return None
+        lo, hi, step = (
+            profile["device_min_c"],
+            profile["device_max_c"],
+            profile["step_c"],
+        )
+        current = profile["setpoint_c"]
+        unit = self.units[index]
+        if (
+            step not in (0.5, 1)
+            or not _finite(lo)
+            or not _finite(hi)
+            or not 16 <= unit["min_c"] < unit["max_c"] <= 28
+            or not unit["max_c"]
+            < current
+            <= unit["max_c"] + min(3, unit.get("setpoint_margin_c", 0))
+            or not max(16, lo, unit["min_c"], owned[0])
+            <= current - step
+            < current
+            <= min(30, hi)
+            or (current - lo) % step
+        ):
+            return None
+        return current - step
 
     async def cycle(self, profiles, outdoor, snapshot):
         if not self.running or not self._compatible() or snapshot != self.snapshot():
@@ -791,6 +867,26 @@ class NativeControl:
                 }
                 for entity, profile in zip(self.devices, profiles, strict=True)
             ]
+            rollbacks = {}
+            for index, (entity, profile) in enumerate(
+                zip(self.devices, profiles, strict=True)
+            ):
+                target = self._rollback(index, profile, now)
+                if (
+                    target is not None
+                    and not waiting
+                    and not continuation
+                    and all(item["mode"] in ("off", "heat") for item in profiles)
+                ):
+                    rollbacks[index] = target
+                    units[index] = {
+                        **profile,
+                        "blocked": False,
+                        "samples": [],
+                        "rollback_c": target,
+                    }
+                    for field in ("setpoint_margin_c", "allow_heat_start"):
+                        units[index].pop(field, None)
             try:
                 command = await control(
                     self.hass,
@@ -814,7 +910,17 @@ class NativeControl:
             if command is None:
                 return
             index = command["index"]
-            if not _safe_step(units[index], command):
+            rollback = index in rollbacks
+            if (
+                rollback
+                and (
+                    "hvac_mode" in command
+                    or command["from_c"] != profiles[index]["setpoint_c"]
+                    or command["to_c"] != rollbacks[index]
+                    or self._rollback(index, profiles[index], dt_util.utcnow())
+                    != rollbacks[index]
+                )
+            ) or (not rollback and not _safe_step(units[index], command)):
                 self.online = False
                 _LOGGER.warning(
                     "Rejected a heating command outside the configured profile"
@@ -844,7 +950,12 @@ class NativeControl:
             await self._save()
             if (
                 not self.running
-                or not self._fresh(index)
+                or (not rollback and not self._fresh(index))
+                or (
+                    rollback
+                    and self._rollback(index, profiles[index], dt_util.utcnow())
+                    != rollbacks[index]
+                )
                 or snapshot != self.snapshot()
                 or not self._compatible()
                 or self._paused(entity)

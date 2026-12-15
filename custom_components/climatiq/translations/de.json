@@ -267,6 +267,14 @@
           "partial": "Teilweise verfügbar",
           "no_data": "Keine aktuellen Werte"
         }
+      },
+      "energy_outlook": {
+        "name": "Energieausblick",
+        "state": {
+          "ready": "Tarif vorhanden",
+          "partial": "Teildaten",
+          "unavailable": "Keine Daten"
+        }
       }
     }
   },

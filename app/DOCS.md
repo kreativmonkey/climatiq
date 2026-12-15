@@ -1,8 +1,10 @@
-# ClimatIQ · 0.5.0
+# ClimatIQ · 0.6.0
 
 Follow heating proposals and device reports in the app log. Automatic heating starts require an explicit selection in the integration. Update the app before the integration. Existing clients can keep sending their original requests.
 
 The app provides comfort assessment, a separate heating preview, and an opt-in heating planner with command validation. It has no Home Assistant credentials, entity IDs or service access. Only the HA integration relays validated commands. No HA token is required.
+
+If a room sensor fails, the integration can ask the app to validate a one-step reduction of a previously confirmed increase above the room band. The integration checks ownership and readback again before sending a command. Weather, price and PV forecasts remain advisory.
 
 ## Installation
 

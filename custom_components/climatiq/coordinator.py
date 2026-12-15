@@ -22,6 +22,9 @@ from homeassistant.util import dt as dt_util
 
 from .api import BackendError, assess, check_backend, preview
 from .inference import PlantEstimator
+from .learning import Learning
+from .quality import QualityTracker
+from .planning import Planning
 from .native import NativeControl, SetpointGuard, input_snapshot, shadow_assessment
 from .thermal import ThermalModel, unavailable_forecast
 
@@ -65,13 +68,13 @@ VENTILATION_INPUTS = {
 OPTIONAL_MAX_AGE = 600
 
 
-def _thermal_reading(hass, entity_id, now, kind):
+def _thermal_reading(hass, entity_id, now, kind, max_age_s=OPTIONAL_MAX_AGE):
     """Snapshot fresh inputs locally; optional failures do not block forecasting."""
     if not entity_id or (state := hass.states.get(entity_id)) is None:
         return None
     age = (now - state.last_reported).total_seconds()
     # Labels must be close to the observation time, not carried-forward values.
-    maximum_age = 60 if kind in ("room", "climate") else OPTIONAL_MAX_AGE
+    maximum_age = 60 if kind in ("room", "climate") else max_age_s
     if not 0 <= age <= maximum_age or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
         return None
     if kind in ("temperature", "room", "climate", "humidity"):
@@ -124,6 +127,14 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         self.thermal_models = {
             unit["climate"]: ThermalModel() for unit in entry.data["units"]
         }
+        self.learning = Learning(hass, entry, self.thermal_models)
+        self.planning = Planning(hass, entry)
+        self.trackers = {}
+        self.room_quality = {}
+        self.input_quality = {}
+        self.suspect = set()
+        self.frozen_at = {}
+        self.optional_age = entry.data.get("optional_max_age_s", OPTIONAL_MAX_AGE)
         super().__init__(
             hass,
             _LOGGER,
@@ -132,6 +143,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             update_interval=timedelta(seconds=30),
             # Plant observations change even when every room reading is identical.
             always_update=self.estimator is not None
+            or self.planning.configured
             or any(entry.data.get(role) for role in VENTILATION_INPUTS),
         )
 
@@ -258,20 +270,69 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             ],
         }
 
+    def _quality(self, unit, now):
+        key = unit["climate"]
+        source = (
+            self.hass.states.get(unit["temperature"])
+            if unit.get("temperature")
+            else None
+        )
+        device = self.hass.states.get(key)
+        heating = bool(
+            device
+            and device.state == "heat"
+            and self.hass.config.units.temperature_unit == UnitOfTemperature.CELSIUS
+            and 0 <= (now - device.last_reported).total_seconds() <= 300
+        )
+        attrs = device.attributes if heating else {}
+        quality = self.trackers.setdefault(("room", key), QualityTracker()).observe(
+            source,
+            now,
+            room=True,
+            heating=heating,
+            setpoint_c=attrs.get("temperature"),
+            internal_c=attrs.get("current_temperature"),
+        )
+        self.room_quality[key] = quality
+        if quality["reason"] == "frozen_with_response":
+            self.suspect.add(key)
+        elif (
+            source
+            and quality["status"] in ("fresh", "stable")
+            and source.last_changed > self.frozen_at.get(key, now)
+        ):
+            self.suspect.discard(key)
+            self.frozen_at.pop(key, None)
+        if key in self.suspect:
+            self.frozen_at.setdefault(key, now)
+            quality.update(status="suspect", weight=0.0, reason="frozen_with_response")
+
+    def _optional(self, source, now, kind):
+        if not source:
+            return None
+        state = self.hass.states.get(source)
+        q = self.trackers.setdefault(("optional", source), QualityTracker()).observe(
+            state, now, max_age_s=self.optional_age
+        )
+        value = _thermal_reading(self.hass, source, now, kind, self.optional_age)
+        if value is None or q["weight"] < 1:
+            q["weight"] = 0.0
+            value = None
+        self.input_quality[source] = q
+        return value
+
     async def _async_thermal(self, config, now):
         """Keep optional ML inputs separate from all control and backend payloads."""
         common = {
-            "outdoor_c": _thermal_reading(
-                self.hass, config.get("outdoor_temperature"), now, "temperature"
+            "outdoor_c": self._optional(
+                config.get("outdoor_temperature"), now, "temperature"
             ),
-            "power_w": _thermal_reading(
-                self.hass, config.get("power_sensor"), now, "power"
-            ),
+            "power_w": self._optional(config.get("power_sensor"), now, "power"),
         }
         status = {}
         for role, (key, kind) in VENTILATION_INPUTS.items():
             source = config.get(role)
-            common[key] = value = _thermal_reading(self.hass, source, now, kind)
+            common[key] = value = self._optional(source, now, kind)
             if not source:
                 status[role] = "not_configured"
             elif value is not None:
@@ -281,12 +342,20 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 STATE_UNAVAILABLE,
             ):
                 status[role] = "missing"
-            elif (now - state.last_reported).total_seconds() > OPTIONAL_MAX_AGE:
+            elif self.input_quality[source]["status"] == "late":
+                status[role] = "late"
+            elif (now - state.last_reported).total_seconds() > self.optional_age:
                 status[role] = "stale"
             else:
                 status[role] = "invalid"
         self.ventilation = {
             "source_status": status,
+            "quality": {
+                role: self.input_quality[config[role]]
+                for role in VENTILATION_INPUTS
+                if config.get(role)
+            },
+            "max_age_s": self.optional_age,
             "supply_minus_extract_k": round(common["supply_c"] - common["extract_c"], 3)
             if common["supply_c"] is not None and common["extract_c"] is not None
             else None,
@@ -320,20 +389,39 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             )
             inputs = {
                 **common,
-                "humidity_pct": _thermal_reading(
-                    self.hass, unit.get("humidity"), now, "humidity"
-                ),
+                "humidity_pct": self._optional(unit.get("humidity"), now, "humidity"),
                 "mode": climate.state if climate else None,
                 "setpoint_c": setpoint,
                 "hold_last_forecast": hold,
+                "step_c": unit.get("step_override_c")
+                or (
+                    climate.attributes.get("target_temp_step")
+                    if climate
+                    and self.hass.config.units.temperature_unit
+                    == UnitOfTemperature.CELSIUS
+                    else None
+                ),
+                "hvac_action": climate.attributes.get("hvac_action", "heating")
+                if climate
+                else None,
+                "excluded": isinstance(self.native, NativeControl)
+                and self.native.status(unit["climate"])[0] != "active",
+                "defrost": bool(
+                    config.get("defrost_active")
+                    and self.hass.states.is_state(config["defrost_active"], "on")
+                ),
                 "room_reported_at": source.last_reported.timestamp()
                 if source
                 else None,
             }
+            if unit["climate"] in self.suspect:
+                temperature = None
+                inputs["hold_last_forecast"] = False
             observations.append((unit["climate"], temperature, inputs))
-        return await self.hass.async_add_executor_job(
-            self._observe_thermal, now.timestamp(), observations
-        )
+        async with self.learning.lock:
+            return await self.hass.async_add_executor_job(
+                self._observe_thermal, now.timestamp(), observations
+            )
 
     def _observe_thermal(self, at, observations):
         """Only CPU/memory work runs here; never access HA states from the worker."""
@@ -341,6 +429,9 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         for climate, temperature, inputs in observations:
             try:
                 forecast = self.thermal_models[climate].observe(at, temperature, inputs)
+                if forecast.get("thermal_status") == "observing":
+                    self.learning.record(climate, at, temperature, inputs)
+
             except Exception:  # Forecasting is optional, never fail a control update.
                 _LOGGER.exception(
                     "Room temperature forecasting failed; resetting model"
@@ -360,6 +451,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         rooms = []
         for unit in config["units"]:
             sensor = unit["temperature"]
+            if sensor:
+                self._quality(unit, now)
             rooms.append(
                 {
                     "min_c": unit["min_c"],
@@ -394,6 +487,13 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             }
             for room, state in zip(rooms, states, strict=True)
         ]
+        if self.shadow or self.native:
+            for unit, profile in zip(config["units"], profiles, strict=True):
+                if unit["climate"] in self.suspect:
+                    profile["samples"] = []
+                    self.samples[unit["climate"]].clear()
+            if isinstance(self.native, NativeControl):
+                self.native.suspect = self.suspect.copy()
         if self.guard and self.guard.sources:
             if self.guard.supported is None:
                 try:
@@ -412,9 +512,27 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 active = (
                     self.shadow or self.native.status(unit["climate"])[0] == "active"
                 )
+                original = unit
+                if config.get("adaptive_range") and profile["samples"]:
+                    direction = (
+                        "raise"
+                        if profile["samples"][-1][1] < unit["min_c"]
+                        else "reduce"
+                    )
+                    suggestion = self.learning.suggestions.get(unit["climate"], {})
+                    limit = suggestion.get("directional_margin_c", {}).get(direction)
+                    step = profile["step_c"]
+                    supported = (
+                        (limit // step) * step if limit and step in (0.5, 1) else 0
+                    )
+                    unit = {
+                        **unit,
+                        "setpoint_margin_c": min(supported, unit["setpoint_margin_c"]),
+                    }
                 result["setpoint_margin_status"] = self.guard.apply(
                     unit, profile, now, compatible and active
                 )
+                unit = original
                 result["configured_setpoint_margin_c"] = unit["setpoint_margin_c"]
                 result["effective_setpoint_margin_c"] = profile.get(
                     "setpoint_margin_c", 0
@@ -466,6 +584,13 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             _LOGGER.exception("Temperature forecast update failed")
             for result in results:
                 result.update(unavailable_forecast("error"))
+        for result, unit in zip(results, config["units"], strict=True):
+            key = unit["climate"]
+            if key in self.room_quality:
+                result["room_sensor_quality"] = self.room_quality[key]
+            result.update(self.learning.diagnostics(key, payload["outdoor_c"]))
+        await self.learning.save()
+        await self.planning.update(dt_util.utcnow())
         if self.estimator is not None:
             try:
                 self.activity = self._observe_plant(
