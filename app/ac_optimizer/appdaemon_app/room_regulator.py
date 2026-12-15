@@ -801,11 +801,22 @@ def regulate(
                 and dead_time_prediction >= comfort_target + cfg.deadband_k
                 else max(landing, next_step)
             )
+            # A warm raw spike or old landing evidence cannot replace recovery
+            # of the observed room. Unwind one grid step, then await its response.
+            room_recovering = temp < target.target_c
+            if room_recovering:
+                setpoint = max(setpoint, next_step)
             if not any(
                 float(key) == setpoint and room_c < target.floor_c
                 for key, room_c in observations.items()
             ):
-                if not _elapsed(inp.now, state.last_step_at, cfg.min_step_interval_min):
+                interval = max(
+                    cfg.min_step_interval_min,
+                    cfg.dead_time_min
+                    if room_recovering and previous.cold_unwinding
+                    else 0,
+                )
+                if not _elapsed(inp.now, state.last_step_at, interval):
                     return finish(
                         Decision(hvac, held, fan, "min_interval", dead_time_prediction)
                     )
