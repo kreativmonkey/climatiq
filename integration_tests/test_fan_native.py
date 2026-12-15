@@ -225,7 +225,8 @@ async def test_assist_returns_immediately_when_evidence_ends(
     await refresh(hass, entry)
     if reason == "stale":
         assert writes == [UP]
-        assert entry.runtime_data.native.status(CLIMATE) == ("holding", None)
+        assert entry.runtime_data.native.status(CLIMATE) == ("active", None)
+        assert entry.runtime_data.room_quality[CLIMATE]["status"] == "last_known"
         freezer.tick(timedelta(seconds=600))
         await refresh(hass, entry)
     assert writes == [UP, DOWN]
@@ -319,3 +320,27 @@ async def test_app_outage_does_not_change_fan_or_break_native_monitoring(
     await stalled(hass, fan_plant, freezer)
     assert requests
     assert writes == []
+
+
+@pytest.mark.parametrize(
+    "fan_plant", [{"config": {"fan_exploration": True}}], indirect=True
+)
+@pytest.mark.parametrize("age", [301, 1740, 1800])
+async def test_last_known_cannot_start_fan_assistance_or_probe(
+    hass, fan_plant, freezer, age
+):
+    entry, writes, requests, _ = fan_plant
+    await refresh(hass, entry)
+    original = hass.states.get(ROOM)
+    samples = tuple(entry.runtime_data.samples[CLIMATE])
+    requests.clear()
+    freezer.tick(timedelta(seconds=age))
+    hass.states.async_set(CLIMATE, "heat", ATTRS)
+    hass.states.async_set(GATE, "on")
+    await refresh(hass, entry)
+    assert entry.runtime_data.room_quality[CLIMATE]["status"] == "last_known"
+    assert entry.runtime_data.native.status(CLIMATE) == ("active", None)
+    assert all(not item["assist"] and not item["explore"] for item in requests)
+    assert writes == []
+    assert hass.states.get(ROOM) is original
+    assert tuple(entry.runtime_data.samples[CLIMATE]) == samples
