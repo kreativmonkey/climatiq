@@ -21,6 +21,7 @@ from homeassistant.util.unit_conversion import (
 from homeassistant.util import dt as dt_util
 
 from .api import BackendError, assess, preview
+from .inference import PlantEstimator
 from .native import NativeControl, input_snapshot, shadow_assessment
 from .thermal import ThermalModel, unavailable_forecast
 
@@ -84,6 +85,22 @@ def _thermal_reading(hass, entity_id, now, kind):
 
 class ClimatIQCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry):
+        self.activity = {}
+        self.estimator = (
+            PlantEstimator(
+                short_cycle_minutes=entry.data.get("short_cycle_minutes", 10)
+            )
+            if any(
+                entry.data.get(k)
+                for k in (
+                    "power_sensor",
+                    "compressor_running",
+                    "defrost_active",
+                    "compressor_frequency",
+                )
+            )
+            else None
+        )
         self.feedback_lock = asyncio.Lock()
         self.shadow = entry.data.get("shadow_control") is True
         self.native = (
@@ -103,8 +120,75 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             config_entry=entry,
             name=entry.title,
             update_interval=timedelta(seconds=30),
-            always_update=False,
+            # Plant observations change even when every room reading is identical.
+            always_update=self.estimator is not None,
         )
+
+    def _observe_plant(self, config, now, rate, payload):
+        """One observation per outdoor unit. No inferred value enters control."""
+
+        def source(key):
+            entity = config.get(key)
+            return self.hass.states.get(entity) if entity else None
+
+        def binary(key):
+            state = source(key)
+            return {"on": True, "off": False}.get(state.state) if state else None
+
+        devices = (self.hass.states.get(u["climate"]) for u in config["units"])
+        modes = {device.state if device else None for device in devices}
+        heating = "heat" in modes if modes and modes <= {"heat", "off"} else None
+        power = source("power_sensor")
+        watts = _thermal_reading(self.hass, config.get("power_sensor"), now, "power")
+        running = binary("compressor_running")
+        frequency = source("compressor_frequency")
+        by_frequency = False
+        if (
+            running is None
+            and frequency
+            and frequency.attributes.get("device_class") == "frequency"
+            and frequency.attributes.get(ATTR_UNIT_OF_MEASUREMENT) == "Hz"
+            and 0 <= (now - frequency.last_reported).total_seconds() <= 180
+        ):
+            try:
+                hz = float(frequency.state)
+            except (TypeError, ValueError):
+                hz = None
+            if hz is not None and math.isfinite(hz) and hz >= 0:
+                running = hz > 0
+                by_frequency = True
+        outdoor = _thermal_reading(
+            self.hass, config.get("outdoor_temperature"), now, "temperature"
+        )
+        humidity = _thermal_reading(
+            self.hass, config.get("outdoor_humidity"), now, "humidity"
+        )
+        # A stale reading or a change during the API request invalidates its rate.
+        if (
+            outdoor is None
+            or outdoor != payload["outdoor_c"]
+            or humidity != payload["humidity_pct"]
+        ):
+            rate = None
+        result = self.estimator.update(
+            now.timestamp(),
+            power_w=watts,
+            power_at=power.last_reported.timestamp()
+            if power and watts is not None
+            else None,
+            heating=heating,
+            running=running,
+            defrost=binary("defrost_active"),
+            rate=rate,
+            humidity_known=humidity is not None,
+        )
+        if by_frequency:
+            result["compressor_source"] = "frequency"
+        return {
+            **result,
+            "humidity_known": humidity is not None,
+            "defrost_per_hour": rate if heating is True else None,
+        }
 
     def _profile(self, unit, room, now):
         state = self.hass.states.get(unit["climate"])
@@ -321,4 +405,15 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             _LOGGER.exception("Temperature forecast update failed")
             for result in results:
                 result.update(unavailable_forecast("error"))
+        if self.estimator is not None:
+            try:
+                self.activity = self._observe_plant(
+                    config, dt_util.utcnow(), rate, payload
+                )
+            except Exception:
+                _LOGGER.exception("Plant observation failed")
+                self.activity = {}
+                self.estimator = PlantEstimator(
+                    short_cycle_minutes=config.get("short_cycle_minutes", 10)
+                )
         return results

@@ -15,6 +15,7 @@ ha-smoke: ha-package
     .analysis/ha-dec/bin/python -I integration_tests/smoke_ha.py
 
 ha-check: ha-package
+    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -c /dev/null -p no:cacheprovider -q integration_tests/test_inference.py
     ruff check --isolated custom_components app integration_tests scripts/package_ha.py
     ruff format --isolated --check custom_components app integration_tests scripts/package_ha.py
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -c /dev/null -p no:cacheprovider -q integration_tests/test_server.py integration_tests/test_control.py

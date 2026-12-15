@@ -20,7 +20,7 @@
         },
         "data_description": {
           "energy_sensor": "Kumulativer Energiezähler mit Geräteklasse Energie und Zustandsklasse total oder total_increasing in Wh, kWh oder MWh. Leer lassen oder die Auswahl löschen, um energieabhängige Kennzahlen auszulassen. Keine von ClimatIQ berechneten Sensoren verwenden.",
-          "power_sensor": "Leistungssensor mit Geräteklasse Leistung in W, kW oder MW. Ohne Auswahl werden leistungsabhängige Kennzahlen ausgelassen. Die Auswahl kann gelöscht werden.",
+          "power_sensor": "Leistung der gesamten Klimaanlage in W, kW oder MW. Ermöglicht auch ohne Verdichtersensor eine Schätzung. Keinen Hauszähler wählen.",
           "reference_c": "Bezugstemperatur für Heizgrade: 5 bis 35 °C, standardmäßig 20 °C. Auch 22 °C und Dezimalwerte sind möglich. Ändert keine Geräte- oder Raum-Sollwerte."
         },
         "sections": {
@@ -36,8 +36,9 @@
               "short_cycle_minutes": "Kurztakt unter (Minuten)"
             },
             "data_description": {
-              "compressor_running": "Echtes Betriebssignal des Außengeräts. Bei fehlendem Signal leer lassen.",
-              "short_cycle_minutes": "Nur zur Auswertung. Standardwert 10 Minuten."
+              "compressor_running": "Optional. Ohne direktes Signal nutzt ClimatIQ die Verdichterfrequenz oder schätzt den Betrieb aus der Anlagenleistung.",
+              "short_cycle_minutes": "Nur zur Auswertung. Standardwert 10 Minuten.",
+              "defrost_active": "Optional. Ein direktes Abtausignal hat Vorrang vor Hinweisen aus Leistung und Wetter."
             }
           }
         }
@@ -74,7 +75,7 @@
         },
         "data_description": {
           "energy_sensor": "Kumulativer Energiezähler mit Geräteklasse Energie und Zustandsklasse total oder total_increasing in Wh, kWh oder MWh. Leer lassen oder die Auswahl löschen, um energieabhängige Kennzahlen auszulassen. Keine von ClimatIQ berechneten Sensoren verwenden.",
-          "power_sensor": "Leistungssensor mit Geräteklasse Leistung in W, kW oder MW. Ohne Auswahl werden leistungsabhängige Kennzahlen ausgelassen. Die Auswahl kann gelöscht werden.",
+          "power_sensor": "Leistung der gesamten Klimaanlage in W, kW oder MW. Ermöglicht auch ohne Verdichtersensor eine Schätzung. Keinen Hauszähler wählen.",
           "reference_c": "Bezugstemperatur für Heizgrade: 5 bis 35 °C, standardmäßig 20 °C. Auch 22 °C und Dezimalwerte sind möglich. Ändert keine Geräte- oder Raum-Sollwerte."
         },
         "sections": {
@@ -90,8 +91,9 @@
               "short_cycle_minutes": "Kurztakt unter (Minuten)"
             },
             "data_description": {
-              "compressor_running": "Echtes Betriebssignal des Außengeräts. Bei fehlendem Signal leer lassen.",
-              "short_cycle_minutes": "Nur zur Auswertung. Standardwert 10 Minuten."
+              "compressor_running": "Optional. Ohne direktes Signal nutzt ClimatIQ die Verdichterfrequenz oder schätzt den Betrieb aus der Anlagenleistung.",
+              "short_cycle_minutes": "Nur zur Auswertung. Standardwert 10 Minuten.",
+              "defrost_active": "Optional. Ein direktes Abtausignal hat Vorrang vor Hinweisen aus Leistung und Wetter."
             }
           }
         }
@@ -187,6 +189,14 @@
       },
       "frequency_hz": {
         "name": "Verdichterfrequenz"
+      },
+      "plant_activity": {
+        "name": "Verdichteraktivität",
+        "state": {
+          "running": "Läuft",
+          "idle": "Ruht",
+          "uncertain": "Unklar"
+        }
       }
     }
   },

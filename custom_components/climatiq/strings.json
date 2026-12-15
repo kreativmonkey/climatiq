@@ -20,7 +20,7 @@
         },
         "data_description": {
           "energy_sensor": "Cumulative counter with the energy device class and total or total_increasing state class in Wh, kWh or MWh. Leave empty or clear the selection to skip energy-dependent metrics. Do not select ClimatIQ-derived sensors.",
-          "power_sensor": "Power device-class sensor in W, kW or MW. Leave empty to skip power-dependent metrics. The selection can be cleared.",
+          "power_sensor": "Power of this entire AC system in W, kW or MW. Enables activity estimates without a compressor sensor. Use a dedicated system meter.",
           "reference_c": "Heating degree reference: 5–35 °C, default 20 °C. Supports 22 °C and fractional values. Does not change device or room setpoints."
         },
         "sections": {
@@ -36,8 +36,9 @@
               "short_cycle_minutes": "Short cycles below (minutes)"
             },
             "data_description": {
-              "compressor_running": "Use the outdoor unit’s running signal. Leave empty if unavailable.",
-              "short_cycle_minutes": "Used for reporting only. Defaults to 10 minutes."
+              "compressor_running": "Optional. Without a running signal, ClimatIQ uses compressor frequency or estimates activity from system power.",
+              "short_cycle_minutes": "Used for reporting only. Defaults to 10 minutes.",
+              "defrost_active": "Optional. A defrost signal takes precedence over indications from power and weather."
             }
           }
         }
@@ -74,7 +75,7 @@
         },
         "data_description": {
           "energy_sensor": "Cumulative counter with the energy device class and total or total_increasing state class in Wh, kWh or MWh. Leave empty or clear the selection to skip energy-dependent metrics. Do not select ClimatIQ-derived sensors.",
-          "power_sensor": "Power device-class sensor in W, kW or MW. Leave empty to skip power-dependent metrics. The selection can be cleared.",
+          "power_sensor": "Power of this entire AC system in W, kW or MW. Enables activity estimates without a compressor sensor. Use a dedicated system meter.",
           "reference_c": "Heating degree reference: 5–35 °C, default 20 °C. Supports 22 °C and fractional values. Does not change device or room setpoints."
         },
         "sections": {
@@ -90,8 +91,9 @@
               "short_cycle_minutes": "Short cycles below (minutes)"
             },
             "data_description": {
-              "compressor_running": "Use the outdoor unit’s running signal. Leave empty if unavailable.",
-              "short_cycle_minutes": "Used for reporting only. Defaults to 10 minutes."
+              "compressor_running": "Optional. Without a running signal, ClimatIQ uses compressor frequency or estimates activity from system power.",
+              "short_cycle_minutes": "Used for reporting only. Defaults to 10 minutes.",
+              "defrost_active": "Optional. A defrost signal takes precedence over indications from power and weather."
             }
           }
         }
@@ -187,6 +189,14 @@
       },
       "frequency_hz": {
         "name": "Compressor frequency"
+      },
+      "plant_activity": {
+        "name": "Compressor activity",
+        "state": {
+          "running": "Running",
+          "idle": "Idle",
+          "uncertain": "Uncertain"
+        }
       }
     }
   },

@@ -1,5 +1,6 @@
 """ClimatIQ installation lifecycle."""
 
+from hashlib import sha256
 from pathlib import Path
 
 from homeassistant.components import frontend
@@ -18,7 +19,9 @@ async def async_setup(hass, config):
     await hass.http.async_register_static_paths(
         [StaticPathConfig(path, str(script), False)]
     )
-    frontend.add_extra_js_url(hass, path)
+    # A new module URL forces browsers to load changed card code on next load.
+    digest = sha256(await hass.async_add_executor_job(script.read_bytes)).hexdigest()
+    frontend.add_extra_js_url(hass, f"{path}?v={digest[:16]}")
     from .actions import register
 
     register(hass)

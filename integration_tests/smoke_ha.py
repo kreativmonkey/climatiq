@@ -1,6 +1,7 @@
 """Exercise both built archives in a temporary Home Assistant, without real devices."""
 
 import asyncio
+from hashlib import sha256
 from datetime import timedelta
 from pathlib import Path
 import sys
@@ -11,6 +12,7 @@ from zipfile import ZipFile
 import aiohttp
 
 from homeassistant import bootstrap, config_entries, core, loader
+from homeassistant.components.frontend import DATA_EXTRA_MODULE_URL
 from homeassistant.components.marketplace.repositories.integration import (
     _check_loadable_manifest,
 )
@@ -55,6 +57,7 @@ async def exercise(config_dir, backend):
             ("room", "temperature", "19", "°C"),
             ("outdoor", "temperature", "3", "°C"),
             ("relative", "humidity", "90", "%"),
+            ("power", "power", "345", "W"),
         ):
             hass.states.async_set(
                 f"sensor.{sensor}",
@@ -75,6 +78,7 @@ async def exercise(config_dir, backend):
                 "enable_preview": True,
                 "outdoor_temperature": "sensor.outdoor",
                 "outdoor_humidity": "sensor.relative",
+                "power_sensor": "sensor.power",
             },
         )
         assert result["step_id"] == "room", result.get("errors")
@@ -95,6 +99,13 @@ async def exercise(config_dir, backend):
         )
         assert sensor.attributes["preview_c"] is not None, sensor
         assert sensor.attributes["automation_state"] == "disconnected"
+        (activity,) = [
+            item
+            for item in hass.states.async_all("sensor")
+            if item.attributes.get("climatiq_metric") == "plant_activity"
+        ]
+        assert activity.state == "uncertain"
+        assert activity.attributes["expected_defrost_next_hour"] is None
         await hass.services.async_call(
             "climatiq",
             "feedback",
@@ -103,12 +114,19 @@ async def exercise(config_dir, backend):
         )
         assert hass.states.get("climate.test").attributes["temperature"] == 22
         async with aiohttp.ClientSession() as session:
-            async with session.get(
-                "http://127.0.0.1:18173/climatiq/climatiq-card.js"
-            ) as response:
+            (resource,) = [
+                path
+                for path in hass.data[DATA_EXTRA_MODULE_URL].urls
+                if path.startswith("/climatiq/")
+            ]
+            async with session.get(f"http://127.0.0.1:18173{resource}") as response:
+                body = await response.read()
                 assert (
-                    response.status == 200
-                    and "ll-strategy-dashboard-climatiq" in await response.text()
+                    response.status == 200 and b"ll-strategy-dashboard-climatiq" in body
+                )
+                assert (
+                    resource
+                    == f"/climatiq/climatiq-card.js?v={sha256(body).hexdigest()[:16]}"
                 )
         await exercise_control(hass, result["result"], backend, sensor.entity_id)
         assert await hass.config_entries.async_unload(result["result"].entry_id)

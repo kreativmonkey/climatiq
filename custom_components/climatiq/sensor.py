@@ -25,6 +25,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
         for index, unit in enumerate(entry.data["units"])
     ]
     sensors.extend(await plant_metrics(hass, entry))
+    if entry.runtime_data.estimator is not None:
+        sensors.append(PlantActivity(entry.runtime_data))
     current = {sensor.unique_id for sensor in sensors}
     registry = er.async_get(hass)
     for existing in er.async_entries_for_config_entry(registry, entry.entry_id):
@@ -41,6 +43,34 @@ async def async_setup_entry(hass, entry, async_add_entities):
         ):
             registry.async_remove(existing.entity_id)
     async_add_entities(sensors)
+
+
+class PlantActivity(CoordinatorEntity, SensorEntity):
+    """Keep estimated activity separate from measured runtime counters."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["running", "idle", "uncertain"]
+    _attr_translation_key = "plant_activity"
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:heat-pump-outline"
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        entry_id = coordinator.config_entry.entry_id
+        self._attr_unique_id = f"{entry_id}_monitor_plant_activity"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry_id)})
+
+    @property
+    def native_value(self):
+        return self.coordinator.activity.get("compressor_state", "uncertain")
+
+    @property
+    def extra_state_attributes(self):
+        return {
+            "climatiq_plant": self.coordinator.config_entry.entry_id,
+            "climatiq_metric": "plant_activity",
+            **(self.coordinator.activity if self.available else {}),
+        }
 
 
 class ComfortSensor(CoordinatorEntity, SensorEntity):
