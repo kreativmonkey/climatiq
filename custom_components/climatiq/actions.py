@@ -18,6 +18,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from . import DOMAIN
+from .comfort import DUPLICATE_WINDOW, load_records, timestamp
 
 KINDS = ("too_cold", "too_warm", "comfortable", "too_loud", "draft")
 ACK_TIMEOUT = 10
@@ -88,16 +89,67 @@ def automation(status, entity_id, climate):
     ), None
 
 
-async def _feedback(sensor, kind):
+def _publish_feedback(sensor, records):
+    for item in tuple(sensor.hass.data[DOMAIN]):
+        if item.coordinator.config_entry is sensor.coordinator.config_entry:
+            item.comfort_records = records
+            item.comfort_storage_valid = True
+            item.async_write_ha_state()
+
+
+def _storage_failed(sensor):
+    for item in tuple(sensor.hass.data[DOMAIN]):
+        if item.coordinator.config_entry is sensor.coordinator.config_entry:
+            item.comfort_storage_valid = False
+            item.async_write_ha_state()
+
+
+async def _load_feedback(sensor, store):
+    try:
+        return await load_records(store)
+    except (HomeAssistantError, OSError, ValueError):
+        _storage_failed(sensor)
+        raise
+
+
+async def _save_feedback(sensor, store, records):
+    try:
+        await store.async_save(records)
+        if await store.async_load() != records:
+            raise HomeAssistantError("Could not verify local feedback storage")
+    except (HomeAssistantError, OSError, ValueError):
+        _storage_failed(sensor)
+        raise
+    _publish_feedback(sensor, records)
+
+
+async def _feedback(sensor, kind, confirmed=False):
     entry = sensor.coordinator.config_entry
     store = history(sensor.hass, entry.entry_id)
     async with sensor.coordinator.feedback_lock:
         if sensor not in sensor.hass.data[DOMAIN]:
             raise ServiceValidationError("Room is no longer configured")
-        records = await store.async_load() or []
+        records = await _load_feedback(sensor, store)
+        now = dt_util.now()
+        duplicate = next(
+            (
+                item
+                for item in reversed(records)
+                if item.get("climate") == sensor.climate
+                and item.get("feedback") == kind
+                and item.get("confirmed", False) is confirmed
+                and (at := timestamp(item.get("at"))) is not None
+                and timedelta(0) <= now - at < DUPLICATE_WINDOW
+            ),
+            None,
+        )
+        if duplicate is not None:
+            _publish_feedback(sensor, records)
+            return
         record = {
             "id": uuid4().hex,
-            "at": dt_util.now().isoformat(),
+            "at": now.isoformat(),
+            "confirmed": confirmed,
             "climate": sensor.climate,
             "feedback": kind,
             "room_c": sensor.native_room_c,
@@ -105,9 +157,27 @@ async def _feedback(sensor, kind):
             "max_c": sensor.unit["max_c"],
         }
         updated = [*records[-(HISTORY_LIMIT - 1) :], record]
-        await store.async_save(updated)
-        if await store.async_load() != updated:
-            raise HomeAssistantError("Could not verify local feedback storage")
+        await _save_feedback(sensor, store, updated)
+
+
+async def _remove_feedback(sensor, record_id=None):
+    """Discard one report, or reset only this room, under the same write lock."""
+    store = history(sensor.hass, sensor.coordinator.config_entry.entry_id)
+    async with sensor.coordinator.feedback_lock:
+        if sensor not in sensor.hass.data[DOMAIN]:
+            raise ServiceValidationError("Room is no longer configured")
+        records = await _load_feedback(sensor, store)
+        matching = [
+            item
+            for item in records
+            if item.get("climate") == sensor.climate
+            and (record_id is None or item.get("id") == record_id)
+        ]
+        if record_id is not None and not matching:
+            raise ServiceValidationError("Feedback does not belong to this room")
+        await _save_feedback(
+            sensor, store, [item for item in records if item not in matching]
+        )
 
 
 async def _resume(sensor, until):
@@ -161,12 +231,24 @@ def register(hass):
         if sensor not in sensors or sensor.entity_id != entity_id:
             raise ServiceValidationError("Room configuration changed")
         if call.service == "feedback":
-            await _feedback(sensor, call.data["feedback"])
+            await _feedback(sensor, call.data["feedback"], call.data["confirmed"])
+        elif call.service == "discard_feedback":
+            await _remove_feedback(sensor, call.data["record_id"])
+        elif call.service == "reset_comfort":
+            await _remove_feedback(sensor)
         else:
             await _resume(sensor, call.data["pause_until"])
 
     for service, fields in (
-        ("feedback", {vol.Required("feedback"): vol.In(KINDS)}),
+        (
+            "feedback",
+            {
+                vol.Required("feedback"): vol.In(KINDS),
+                vol.Optional("confirmed", default=False): cv.boolean,
+            },
+        ),
+        ("discard_feedback", {vol.Required("record_id"): str}),
+        ("reset_comfort", {}),
         ("resume", {vol.Required("pause_until"): str}),
     ):
         hass.services.async_register(

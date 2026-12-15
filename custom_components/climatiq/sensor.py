@@ -2,6 +2,7 @@
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.event import (
@@ -13,7 +14,8 @@ from collections.abc import Mapping
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import DOMAIN
-from .actions import automation
+from .actions import automation, history
+from .comfort import load_records, suggestion
 from .performance import plant_metrics
 
 
@@ -53,6 +55,8 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
             None if coordinator.shadow else entry.data.get("controller_status")
         )
         self.request = self.confirmation = None
+        self.comfort_records = []
+        self.comfort_storage_valid = True
         self._attr_unique_id = f"{entry.entry_id}_comfort_{unit.get('slot', index)}"
         self._attr_name = f"ClimatIQ {unit['climate'].split('.')[1]} comfort"
         self._attr_device_info = DeviceInfo(
@@ -76,6 +80,13 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
         self.hass.data[DOMAIN].add(self)
+        async with self.coordinator.feedback_lock:
+            try:
+                self.comfort_records = await load_records(
+                    history(self.hass, self.coordinator.config_entry.entry_id)
+                )
+            except (HomeAssistantError, OSError, ValueError):
+                self.comfort_storage_valid = False
         if self.status_id:
             self.async_on_remove(
                 async_track_state_change_event(self.hass, self.status_id, self._changed)
@@ -124,6 +135,23 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
                 "readback", {}
             ).get(self.climate)
         state, until = self.automation
+        learning = suggestion(
+            self.comfort_records, self.climate, self.unit["min_c"], self.unit["max_c"]
+        )
+        if not self.comfort_storage_valid:
+            learning.update(
+                status="storage_error",
+                suggested_target_c=None,
+                shift_c=None,
+            )
+        last = next(
+            (
+                item
+                for item in reversed(self.comfort_records)
+                if item.get("climate") == self.climate
+            ),
+            {},
+        )
         return {
             **result,
             "climate_entity": self.climate,
@@ -134,4 +162,6 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
             **({"climatiq_resume": self.request} if self.request else {}),
             "system_name": self.coordinator.config_entry.title,
             "climatiq_system": self.coordinator.config_entry.entry_id,
+            "comfort_learning": learning,
+            "comfort_feedback_last_id": last.get("id"),
         }
