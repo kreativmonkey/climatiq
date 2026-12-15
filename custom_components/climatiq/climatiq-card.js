@@ -74,11 +74,30 @@
     }
   };
 
+  const languageOf = hass => hass?.locale?.language || hass?.language || "en";
+  function systemsOf(states) {
+    if (!states) return new Map();
+    const systems = new Map();
+    for (const sensor of Object.values(states)) {
+      const attrs = sensor.attributes;
+      if (!attrs?.climatiq_system || !entityId(sensor.entity_id, "sensor") ||
+          !entityId(attrs.climate_entity, "climate")) continue;
+      if (!systems.has(attrs.climatiq_system)) systems.set(attrs.climatiq_system, []);
+      systems.get(attrs.climatiq_system).push(sensor);
+    }
+    return systems;
+  }
+  function isMulti(hass, id) {
+    const device = hass?.entities?.[id]?.device_id;
+    const system = hass?.states?.[id]?.attributes?.climatiq_system;
+    return hass?.devices?.[device]?.model === "Multi-Split" ||
+      systemsOf(hass?.states).get(system)?.length > 1;
+  }
+
   class ClimatIQCard extends HTMLElement {
     constructor() {
       super();
       this.attachShadow({ mode: "open" });
-      this._expanded = false;
       this._pending = false;
       this._message = "";
       this._generation = 0;
@@ -97,17 +116,28 @@
           .name { font-weight:600; overflow-wrap:anywhere; }
           .reading { font-size:1.65rem; font-weight:500; letter-spacing:-.03em; font-variant-numeric:tabular-nums; white-space:nowrap; }
           .meta { color:var(--secondary-text-color); font-size:.875rem; line-height:1.5; overflow-wrap:anywhere; }
-          .status { grid-column:1 / -1; display:flex; align-items:center; gap:6px; font-size:.875rem; }
+          .status { display:flex; align-items:center; gap:6px; font-size:.84rem; overflow-wrap:anywhere; }
           .status::before { content:""; width:8px; height:8px; flex:none; border-radius:50%; background:var(--secondary-text-color); }
           .status[data-state="within"]::before { background:var(--success-color,#19a574); }
           .status[data-state="below"]::before { background:var(--info-color,var(--primary-color)); }
           .status[data-state="above"]::before { background:var(--warning-color,var(--primary-color)); }
-          .chevron { width:20px; height:20px; justify-self:end; transition:transform .15s ease; }
-          .summary[aria-expanded="true"] .chevron { transform:rotate(180deg); }
-          .scale { height:6px; border-radius:5px; background:var(--divider-color); position:relative; margin:18px 0 12px; }
+          #band { text-align:end; font-size:.82rem; }
+          .scale { grid-column:1/-1; height:6px; border-radius:5px; background:var(--divider-color); position:relative; margin:3px 0; }
           .scale::before { content:""; position:absolute; inset:0 20%; background:var(--success-color, #19a574); border-radius:5px; }
           .scale::after { content:""; position:absolute; left:var(--position); top:50%; transform:translate(-50%,-50%); width:10px; height:10px; border:2px solid var(--card-background-color, white); border-radius:50%; background:var(--primary-text-color); }
-          .details { border-top:1px solid var(--divider-color); padding:0 16px 16px; }
+          dialog { width:min(440px,calc(100vw - 24px)); max-width:none; max-height:90dvh; padding:0;
+            border:0; border-radius:24px; color:inherit; font:inherit; background:var(--card-background-color,#fff);
+            overscroll-behavior:contain; box-shadow:0 20px 70px #0003; }
+          dialog::backdrop { background:rgba(12,21,32,.48); }
+          header { display:flex; align-items:center; justify-content:space-between; gap:12px; position:sticky;
+            top:0; z-index:1; padding:16px 16px 12px 20px; background:inherit; border-bottom:1px solid var(--divider-color); }
+          h2 { font-size:1.2rem; margin:0 0 3px; overflow-wrap:anywhere; }
+          #close { border:0; border-radius:50%; flex:none; width:44px; height:44px; display:grid;
+            place-items:center; background:var(--secondary-background-color,#8881); }
+          .body { padding:0 20px 12px; }
+          #automation { padding-top:14px; border-top:1px solid var(--divider-color); color:inherit; }
+          #resume, #confirmReason { color:var(--primary-color); font-weight:500; width:100%; }
+          #feedbackNote, #separate, #manual, #limits, #source { font-size:.8rem; margin:4px 0 10px; }
           p { margin:12px 0; line-height:1.5; font-size:.875rem; overflow-wrap:anywhere; }
           h3 { font-size:1rem; margin:18px 0 4px; font-weight:600; }
           .controls { display:flex; align-items:center; gap:12px; margin:12px 0; flex-wrap:wrap; }
@@ -118,34 +148,50 @@
           .more { background:transparent; color:var(--primary-color); border:0; padding:10px 0; min-height:44px; text-align:start; }
           summary { cursor:pointer; padding:12px 0; font-size:.875rem; border-top:1px solid var(--divider-color); }
           .error { color:var(--error-color,var(--primary-text-color)); }
-          .feelings { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0; }
+          .feelings { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:8px; margin:12px 0 16px; }
+          .feelings button { grid-column:span 2; padding:8px 4px; font-size:.875rem; }
+          .feelings button:nth-child(n+4) { grid-column:span 3; }
+          .feelings button:first-child { background:color-mix(in srgb,var(--info-color,#1399ee) 10%,transparent); }
+          .feelings button:nth-child(2) { background:color-mix(in srgb,var(--success-color,#19a574) 10%,transparent); }
+          .feelings button:nth-child(3) { background:color-mix(in srgb,var(--warning-color,#ff8b38) 12%,transparent); }
+          .feelings button:hover { border-color:var(--primary-color); }
           .action { min-height:44px; max-width:100%; padding:8px 12px; border:1px solid var(--divider-color);
             border-radius:12px; background:transparent; overflow-wrap:anywhere; }
           [hidden] { display:none !important; }
-          @media (prefers-reduced-motion:reduce) { .chevron { transition:none; } }
+          @media (max-width:380px) {
+            .body { padding-inline:14px; }
+            .feelings { gap:5px; }
+            .feelings button { font-size:.8rem; padding-inline:1px; }
+          }
         </style>
         <ha-card>
-          <button type="button" class="summary" aria-expanded="false" aria-controls="details">
+          <button type="button" class="summary" aria-haspopup="dialog" aria-controls="details">
             <span class="name" id="name"></span><span class="reading" id="room"></span>
-            <span class="meta" id="band"></span>
-            <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2"/></svg>
             <span class="status" id="status"></span>
+            <span class="meta" id="band"></span>
+            <span class="scale" id="scale" aria-hidden="true"></span>
           </button>
-          <div class="details" id="details" hidden>
-            <div class="scale" id="scale" aria-hidden="true"></div>
+          <dialog id="details" aria-labelledby="roomTitle">
+            <header><div><h2 id="roomTitle"></h2><div class="meta" id="comfort"></div></div>
+              <button type="button" id="close" autofocus>
+                <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+              </button>
+            </header>
+            <div class="body">
             <p id="hint"></p><span class="meta" id="source"></span>
             <h3 id="feeling"></h3>
             <p class="meta" id="feedbackNote"></p>
             <div class="feelings" id="feelings" role="group" aria-labelledby="feeling" aria-describedby="feedbackNote">
               <button type="button" class="action" data-kind="too_cold"></button>
-              <button type="button" class="action" data-kind="too_warm"></button>
               <button type="button" class="action" data-kind="comfortable"></button>
+              <button type="button" class="action" data-kind="too_warm"></button>
               <button type="button" class="action" data-kind="too_loud"></button>
               <button type="button" class="action" data-kind="draft"></button>
             </div>
             <p class="meta" id="automation" role="status"></p>
             <button type="button" class="action" id="resume" hidden></button>
             <p id="feedback" role="status" aria-live="polite" aria-atomic="true" hidden></p>
+            <button type="button" class="action" id="confirmReason" hidden></button>
             <p class="meta" id="preview" hidden></p>
             <h3 id="targetLabel"></h3><p class="meta" id="separate"></p>
             <div class="controls" id="controls">
@@ -164,23 +210,44 @@
               <p class="meta" id="defrost"></p><p class="meta" id="humidity" hidden></p>
             </details>
             <button type="button" class="more" id="more"></button>
-          </div>
+            </div>
+          </dialog>
         </ha-card>`;
       this._el = Object.fromEntries([...this.shadowRoot.querySelectorAll("[id]")].map(el => [el.id, el]));
       this._summary = this.shadowRoot.querySelector(".summary");
+      const dialog = this._el.details;
       this._summary.addEventListener("click", () => {
-        this._expanded = !this._expanded;
+        if (dialog.open) return;
+        if (!this._pending) this._message = "";
+        dialog.showModal();
+        dialog.scrollTop = 0;
         this._render();
-        this.dispatchEvent(new Event("card-size-changed", { bubbles:true, composed:true }));
       });
-      this._el.details.addEventListener("keydown", event => {
-        if (event.key === "Escape") {
+      this._el.close.addEventListener("click", () => dialog.close());
+      dialog.addEventListener("keydown", event => {
+        if (event.key !== "Tab") return;
+        const [first, last] = [this._el.close, this._el.more];
+        if (this.shadowRoot.activeElement === (event.shiftKey ? first : last)) {
           event.preventDefault();
-          this._expanded = false;
-          this._render();
-          this._summary.focus();
-          this.dispatchEvent(new Event("card-size-changed", { bubbles:true, composed:true }));
+          (event.shiftKey ? last : first).focus();
         }
+      });
+      dialog.addEventListener("click", event => {
+        if (event.target !== dialog) return;
+        const bounds = dialog.getBoundingClientRect();
+        if (event.clientX < bounds.left || event.clientX > bounds.right ||
+            event.clientY < bounds.top || event.clientY > bounds.bottom) dialog.close();
+      });
+      dialog.addEventListener("close", () => {
+        if (dialog.open) return;
+        this._summary.setAttribute("aria-expanded", "false");
+        this._reason = null;
+        if (this.isConnected && this.ownerDocument.activeElement === this.ownerDocument.body)
+          this._summary.focus({preventScroll:true});
+      });
+      this._el.confirmReason.addEventListener("click", () => {
+        if (this._reason && this._message === "sent" && !this._model().attrs.shadow_control)
+          this._comfortAction("feedback", this._reason);
       });
       this._el.minus.addEventListener("click", () => this._adjust(-1));
       this._el.plus.addEventListener("click", () => this._adjust(1));
@@ -191,7 +258,9 @@
       this._el.resume.addEventListener("click", () => this._comfortAction("resume"));
       this._el.more.addEventListener("click", () => {
         const { climateId } = this._model();
-        if (climateId && this._hass?.states?.[climateId]) this.dispatchEvent(new CustomEvent("hass-more-info", {
+        if (!climateId || !this._hass?.states?.[climateId]) return;
+        dialog.close();
+        this.dispatchEvent(new CustomEvent("hass-more-info", {
           detail: { entityId:climateId }, bubbles:true, composed:true
         }));
       });
@@ -199,8 +268,8 @@
 
     setConfig(config) {
       if (!config || !entityId(config.entity, "sensor")) throw new Error("ClimatIQ: entity must be sensor.xxx");
-      if (config.language !== undefined && !["de", "en"].includes(config.language)) throw new Error("ClimatIQ: language must be de or en");
       if (config.show_defrost !== undefined && typeof config.show_defrost !== "boolean") throw new Error("ClimatIQ: show_defrost must be boolean");
+      if (this._config?.entity !== config.entity && this._el.details.open) this._el.details.close();
       this._config = { ...config };
       this._generation++;
       this._message = "";
@@ -213,15 +282,17 @@
       const sensor = value?.states?.[this._config?.entity];
       const attrs = sensor?.attributes;
       if (previous && sensor && previous.locale === value.locale && previous.config === value.config &&
+          (!this._el.details.open || this._multi === isMulti(value, this._config.entity)) &&
           previous.language === value.language && previous.states[this._config.entity] === sensor &&
           previous.states[attrs.climate_entity] === value.states[attrs.climate_entity] &&
           previous.states[attrs.temperature_entity] === value.states[attrs.temperature_entity]) return;
       this._render();
     }
     get hass() { return this._hass; }
-    getCardSize() { return this._expanded ? 15 : 2; }
+    getCardSize() { return 2; }
     getGridOptions() { return { columns:12, rows:"auto", min_columns:6 }; }
 
+    static getConfigElement() { return document.createElement("climatiq-card-editor"); }
     static getStubConfig(hass) {
       const sensor = Object.values(hass?.states || {}).find(s =>
         s.attributes?.climatiq_system && entityId(s.entity_id, "sensor") && entityId(s.attributes?.climate_entity, "climate"));
@@ -262,7 +333,7 @@
 
     _render() {
       if (!this._config) return;
-      const language = this._config.language || this._hass?.locale?.language || this._hass?.language || "en";
+      const language = languageOf(this._hass);
       const de = language.toLowerCase().startsWith("de");
       const labels = TEXT[de ? "de" : "en"];
       this.lang = de ? "de" : "en";
@@ -311,12 +382,14 @@
       set("room", comfort(model.state === "unavailable" ? null : model.attrs.room_c));
       this._el.room.setAttribute("aria-label", `${labels.room}: ${comfort(model.state === "unavailable" ? null : model.attrs.room_c)}`);
       const bandValid = finite(model.attrs.min_c) && finite(model.attrs.max_c) && model.attrs.min_c <= model.attrs.max_c;
-      set("band", `${labels.band}: ${bandValid ? `${comfort(model.attrs.min_c)} – ${comfort(model.attrs.max_c)}` : "—"}`);
+      set("band", bandValid ? `${comfort(model.attrs.min_c)} – ${comfort(model.attrs.max_c)}` : "—");
       set("status", labels[model.state]);
       this._el.status.dataset.state = model.state;
-      this._summary.setAttribute("aria-expanded", String(this._expanded));
-      this._summary.setAttribute("aria-label", `${this._el.name.textContent}. ${labels.room}: ${this._el.room.textContent}. ${this._el.band.textContent}. ${labels[model.state]}. ${this._expanded ? labels.collapse : labels.expand}`);
-      this._el.details.hidden = !this._expanded;
+      this._summary.setAttribute("aria-expanded", String(this._el.details.open));
+      this._summary.setAttribute("aria-label", `${this._el.name.textContent}. ${labels.room}: ${this._el.room.textContent}. ${labels.band}: ${this._el.band.textContent}. ${labels[model.state]}. ${labels.expand}`);
+      this._el.close.setAttribute("aria-label", labels.collapse);
+      set("roomTitle", this._el.name.textContent);
+      set("comfort", `${this._el.room.textContent} · ${labels.band} ${this._el.band.textContent}`);
       this._el.hint.hidden = model.state === "within";
       set("hint", !model.sensor ? labels.missing : (labels[`${model.state}Hint`] || labels.unknownHint));
       const range = model.attrs.max_c - model.attrs.min_c;
@@ -352,11 +425,17 @@
       this._el.more.setAttribute("aria-disabled", String(!model.climate));
       const rate = model.attrs.defrost_per_hour;
       set("forecast", labels.forecast);
-      this._el.estimate.hidden = this._config.show_defrost === false || model.state === "unavailable" || model.climate?.state !== "heat" || !finite(rate) || rate < 0;
+      this._multi = this._el.details.open && isMulti(this._hass, this._config.entity);
+      this._el.estimate.hidden = this._config.show_defrost === false || this._multi ||
+        model.state === "unavailable" || model.climate?.state !== "heat" || !finite(rate) || rate < 0;
       this._el.humidity.hidden = this._el.estimate.hidden || !model.attrs.humidity_missing;
       set("defrost", finite(rate) ? `${labels.defrost}: ${number(rate)}. ${labels.uncertain}` : "");
       set("feedback", this._message ? labels[this._message] : "");
       this._el.feedback.hidden = !this._message;
+      this._el.confirmReason.hidden = shadow || !this._reason || this._message !== "sent";
+      if (!this._el.confirmReason.hidden) set("confirmReason", de
+        ? `„${labels[this._reason]}“ als Feedback speichern`
+        : `Save “${labels[this._reason]}” as feedback`);
       this._el.feedback.classList.toggle("error", ["failed", "feedbackFailed", "resumeFailed"].includes(this._message));
       this._el.controls?.setAttribute("aria-busy", String(this._pending));
       this._el.feelings.setAttribute("aria-busy", String(this._pending));
@@ -402,7 +481,10 @@
       this._render();
       try {
         await this._hass.callService("climate", "set_temperature", { entity_id:model.climateId, temperature });
-        if (generation === this._generation) this._message = "sent";
+        if (generation === this._generation) {
+          this._message = "sent";
+          this._reason = direction > 0 ? "too_cold" : "too_warm";
+        }
       } catch (_) {
         if (generation === this._generation) this._message = "failed";
       } finally {
@@ -464,11 +546,13 @@
         </ha-card>`;
     }
 
+    static getConfigElement() { return document.createElement("climatiq-system-card-editor"); }
     static getStubConfig(hass) { return ClimatIQCard.getStubConfig(hass); }
     getCardSize() { return this.shadowRoot.getElementById("metrics").hidden ? 3 : 8; }
     setConfig(config) {
       if (!entityId(config?.entity, "sensor")) throw new Error("ClimatIQ: entity must be sensor.xxx");
       this._entity = config.entity;
+      this._config = { ...config };
       this._render();
     }
     set hass(value) {
@@ -477,8 +561,9 @@
     }
     _render() {
       if (!this._hass || !this._entity) return;
-      const {states, locale, language, config} = this._hass;
-      const de = (locale?.language || language || "en").startsWith("de");
+      const {states, config} = this._hass;
+      const languageCode = languageOf(this._hass);
+      const de = languageCode.startsWith("de");
       const sensor = states[this._entity];
       const attrs = sensor?.attributes;
       const element = id => this.shadowRoot.getElementById(id);
@@ -494,20 +579,19 @@
         write("summary", de ? "Anlagendaten nicht verfügbar" : "System data unavailable");
         return;
       }
-      const rooms = Object.values(states).filter(item =>
-        item.attributes.climatiq_system === attrs.climatiq_system);
+      const rooms = systemsOf(states).get(attrs.climatiq_system) || [];
       const within = rooms.filter(item => item.state === "within").length;
       const unknown = rooms.filter(item => ["unavailable", "unknown"].includes(item.state)).length;
       const summary = de ? `${within} von ${rooms.length} im Komfortbereich` : `${within} of ${rooms.length} in comfort band`;
       write("summary", summary + (unknown ? ` · ${unknown} ${de ? "unbekannt" : "unknown"}` : ""));
-      const number = (value, digits = 2) => new Intl.NumberFormat(locale?.language || language || "en", {maximumFractionDigits:digits}).format(value);
+      const number = (value, digits = 2) => new Intl.NumberFormat(languageCode, {maximumFractionDigits:digits}).format(value);
       const metricUnits = {power:"W", energy_today:"kWh", energy_yesterday:"kWh",
         degree_days_today:"Kd", degree_days_yesterday:"Kd", intensity_today:"kWh/Kd", intensity_yesterday:"kWh/Kd"};
       const metrics = Object.values(states).filter(item => entityId(item.entity_id, "sensor") &&
         item.attributes?.climatiq_plant === attrs.climatiq_system &&
         Object.hasOwn(metricUnits, item.attributes.climatiq_metric));
-      element("metrics").hidden = metrics.length === 0;
-      if (metrics.length) {
+      element("metrics").hidden = this._config.show_metrics === false || metrics.length === 0;
+      if (!element("metrics").hidden) {
         const labels = de ? {
           metricsTitle:"Strom & Wetter", powerLabel:"Leistung jetzt", metricLabel:"Kennzahl", today:"Heute", yesterday:"Gestern",
           partial:"bisher", complete:"ganzer Tag", energyLabel:"Verbrauch", intensityLabel:"Je Heizgradtag",
@@ -545,12 +629,88 @@
         ? number(attrs.outdoor_c * 9 / 5 + 32) + " °F" : number(attrs.outdoor_c) + " °C");
       write("humidity", finite(attrs.humidity_pct) ? number(attrs.humidity_pct) + " %" : "—");
       const heating = rooms.some(item => states[item.attributes.climate_entity]?.state === "heat");
-      if (heating && finite(attrs.defrost_per_hour)) {
+      if (this._config.show_defrost !== false && heating && finite(attrs.defrost_per_hour)) {
         const labels = TEXT[de ? "de" : "en"];
         element("estimate").hidden = false;
         write("estimate", `${labels.defrost}: ${number(attrs.defrost_per_hour)}. ` +
           (attrs.humidity_missing ? labels.humidity : labels.uncertain));
       }
+    }
+  }
+
+  class ClimatIQEditor extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({mode:"open"});
+      this.shadowRoot.innerHTML = `
+        <style>
+          :host {display:grid;gap:14px;padding-block:8px;color:var(--primary-text-color)}
+          label {display:flex;align-items:center;gap:10px;min-height:44px}
+          select {display:block;width:100%;margin-top:8px;min-height:48px;padding:10px;
+            border:1px solid var(--divider-color);border-radius:8px;font:inherit;color:inherit;
+            background:var(--card-background-color,#fff)}
+          input {width:20px;height:20px;accent-color:var(--primary-color)}
+          [hidden] {display:none!important}
+        </style>
+        <div><label for="entity" id="label"></label><select required id="entity"></select></div>
+        <label><input id="show_defrost" type="checkbox"><span></span></label>
+        <label><input id="show_metrics" type="checkbox"><span></span></label>`;
+      this.shadowRoot.addEventListener("change", ({target}) => {
+        const value = target.type === "checkbox" ? target.checked : target.value;
+        if (value === "") return;
+        this._config = {...this._config, [target.id]:value};
+        this._render();
+        this.dispatchEvent(new CustomEvent("config-changed", {
+          detail:{config:{...this._config}}, bubbles:true, composed:true
+        }));
+      });
+    }
+
+    setConfig(config) { this._config = {...config}; this._render(); }
+    set hass(value) { this._hass = value; this._render(); }
+
+    _render() {
+      if (!this._config || !this._hass) return;
+      const {states} = this._hass;
+      const selected = this._config.entity;
+      const system = this.localName === "climatiq-system-card-editor";
+      const de = languageOf(this._hass).startsWith("de");
+      const element = id => this.shadowRoot.getElementById(id);
+      element("label").textContent = system ? (de ? "Anlage" : "System") : (de ? "Raum" : "Room");
+      const select = element("entity");
+      const choices = new Map();
+      for (const rooms of systemsOf(states).values()) {
+        const title = rooms[0].attributes.system_name || "ClimatIQ";
+        if (system) {
+          const room = rooms.find(item => item.entity_id === selected) || rooms[0];
+          choices.set(room.entity_id, title);
+        } else {
+          for (const room of rooms) {
+            const climate = room.attributes.climate_entity;
+            const name = states[climate]?.attributes.friendly_name || room.attributes.friendly_name || climate;
+            choices.set(room.entity_id, `${title} · ${name}`);
+          }
+        }
+      }
+      if (selected && !choices.has(selected)) {
+        choices.set(selected, selected + (de ? " (nicht verfügbar)" : " (unavailable)"));
+      }
+      const items = [...choices];
+      if (!selected) items.unshift(["", de ? "Bitte auswählen" : "Select an option"]);
+      const key = JSON.stringify(items);
+      if (key !== this._options) {
+        this._options = key;
+        select.replaceChildren(...items.map(([id, name]) => new Option(name, id)));
+      }
+      select.value = selected || "";
+      const defrost = element("show_defrost");
+      defrost.parentElement.hidden = !system && isMulti(this._hass, selected);
+      defrost.checked = this._config.show_defrost !== false;
+      defrost.nextElementSibling.textContent = de ? "Abtauschätzung anzeigen" : "Show defrost estimate";
+      const metrics = element("show_metrics");
+      metrics.parentElement.hidden = !system;
+      metrics.checked = this._config.show_metrics !== false;
+      metrics.nextElementSibling.textContent = de ? "Strom und Heizgradtage anzeigen" : "Show electricity and heating degree days";
     }
   }
 
@@ -572,7 +732,7 @@
       }
       const views = [...systems.values()];
       if (!views.length) {
-        const de = hass.language?.startsWith("de");
+        const de = languageOf(hass).startsWith("de");
         views.push({title:"ClimatIQ", cards:[{type:"markdown", content:de
           ? "Keine Anlage gefunden. Prüfe die ClimatIQ-Integration unter **Einstellungen → Geräte & Dienste**."
           : "No system found. Check the ClimatIQ integration in **Settings → Devices & services**."}]});
@@ -581,6 +741,8 @@
     }
   }
 
+  if (!customElements.get("climatiq-card-editor")) customElements.define("climatiq-card-editor", ClimatIQEditor);
+  if (!customElements.get("climatiq-system-card-editor")) customElements.define("climatiq-system-card-editor", class extends ClimatIQEditor {});
   if (!customElements.get("ll-strategy-dashboard-climatiq")) {
     customElements.define("ll-strategy-dashboard-climatiq", ClimatIQDashboard);
   }

@@ -1,6 +1,6 @@
 # ClimatIQ
 
-<img align="right" width="270" src="docs/ac/room-card.png" alt="Living room at 22.3 °C with comfort feedback, a paused controller and a button to resume heating control">
+<img align="right" width="290" src="docs/ac/room-card.png" alt="Living room at 22.3 °C with an indicator inside the comfort range">
 
 **Room comfort and local heating control for single-split and multi-split air conditioners in Home Assistant.**
 
@@ -38,7 +38,18 @@ Download the custom integration and restart Home Assistant. If the repository is
 
 Create one entry per outdoor unit. Select its indoor units, check the suggested app URL and choose a comfort range for each room. If you have an external temperature sensor, use it to measure where you sit. Outdoor temperature and humidity improve the defrost estimate.
 
-For a new dashboard, paste this [template](custom_components/climatiq/dashboard.yaml) into its raw configuration editor. The integration loads the cards automatically.
+### 4. Add cards to your dashboard
+
+Refresh Home Assistant, edit a dashboard and choose **Add card**. Search for **ClimatIQ** and pick a room or system from the dropdown. Both cards follow your Home Assistant language. No YAML is needed.
+
+| Card | What it shows |
+| --- | --- |
+| Room | Temperature and a marker in the comfort band. Tap to open [feedback and controls](docs/ac/room-dialog.png). |
+| System | Shared outdoor conditions, optional defrost estimate and optional electricity readings. Each multi-split system appears once in the picker. |
+
+After you raise or lower the setpoint, you can confirm “Too cold” or “Too warm” as a separate feedback action. No reason is recorded automatically. Shadow mode keeps feedback available and disables device controls.
+
+To generate a whole dashboard automatically, paste this optional [template](custom_components/climatiq/dashboard.yaml) into the raw configuration editor of a new dashboard.
 
 ```yaml
 strategy:

@@ -1,7 +1,8 @@
 from pathlib import Path
+import re
 
 import pytest
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 SCRIPT = Path(__file__).with_name("climatiq-card.js")
 if not SCRIPT.is_file():
@@ -52,6 +53,8 @@ def test_room_control(page):
     page.locator(".summary").click()
     assert page.evaluate("calls") == []
     assert page.locator("#details").is_visible()
+    expect(page.locator("dialog#details")).to_have_attribute("open", "")
+    assert page.locator("#details").evaluate("dialog => dialog.matches(':modal')")
     page.locator("#forecast").click()
     assert page.locator("#humidity").is_visible()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -69,7 +72,28 @@ def test_room_control(page):
     page.locator("#more").click()
     assert page.evaluate("opened") == "climate.living"
     page.keyboard.press("Escape")
-    assert not page.locator("#details").is_visible()
+    expect(page.locator("#details")).not_to_be_visible()
+    expect(page.locator(".summary")).to_be_focused()
+
+
+@pytest.mark.parametrize("control,kind", [("plus", "too_cold"), ("minus", "too_warm")])
+def test_feedback_after_adjustment_requires_confirmation(page, control, kind):
+    page.locator(".summary").click()
+    page.locator("#" + control).click()
+    assert len(page.evaluate("calls")) == 1
+    assert page.evaluate("calls[0].slice(0,2)") == ["climate", "set_temperature"]
+    page.locator("#confirmReason").click()
+    assert page.evaluate("calls[1]") == [
+        "climatiq",
+        "feedback",
+        {"entity_id": "sensor.room", "feedback": kind},
+    ]
+    expect(page.locator("#confirmReason")).not_to_be_visible()
+    page.locator("#" + control).click()
+    page.keyboard.press("Escape")
+    page.locator(".summary").click()
+    expect(page.locator("#confirmReason")).not_to_be_visible()
+    assert len(page.evaluate("calls")) == 3
 
 
 def test_limits_errors_and_dashboard(page):
@@ -123,7 +147,42 @@ def test_system_card(page):
     assert "1 von 2" in overview.locator("#summary").inner_text()
     assert "0,29" in overview.locator("#estimate").inner_text()
     assert overview.locator("#humidity").inner_text() == "—"
+    page.evaluate("card.hass={...hass,states:{...hass.states}}")
+    page.locator("climatiq-card .summary").click()
+    expect(page.locator("climatiq-card #forecast")).not_to_be_visible()
+    page.keyboard.press("Escape")
+    page.evaluate("""() => {
+        const system=document.querySelector("climatiq-system-card");
+        system.setConfig({entity:"sensor.room",show_defrost:false});
+    }""")
+    expect(overview.locator("#estimate")).not_to_be_visible()
     assert page.evaluate("calls") == []
+
+
+def test_ha_language_wins_and_system_options_apply(page):
+    overview = system_metrics(page, metrics={"power": "340"})
+    page.evaluate("""() => {
+        for(const target of [card,overview]) {
+          target.setConfig({entity:"sensor.room",language:"de",show_metrics:false});
+          target.hass={...hass,locale:{language:"en-GB"}};
+        }
+    }""")
+    expect(overview.locator("#metrics")).not_to_be_visible()
+    expect(overview.locator("#summary")).to_contain_text("1 of 1")
+    expect(page.locator("climatiq-card #status")).to_have_text("Within comfort band")
+    page.locator("climatiq-card .summary").click()
+    expect(page.locator("#feeling")).to_have_text("How does it feel?")
+    page.evaluate("card.hass={...hass,locale:{language:'de-DE'}}")
+    expect(page.locator("#feeling")).to_have_text("Wie fühlt es sich an?")
+
+
+def test_multisplit_device_without_visible_siblings(page):
+    page.evaluate("""() => {
+        card.hass={...hass,entities:{'sensor.room':{device_id:'x'}},
+          devices:{x:{model:'Multi-Split'}}};
+    }""")
+    page.locator(".summary").click()
+    expect(page.locator("#forecast")).not_to_be_visible()
 
 
 def automation(page, state, pause="2026-12-15T18:30:00+01:00"):
@@ -143,7 +202,7 @@ def test_feedback_without_controller(page, language):
     page.evaluate(
         """language => {
         delete hass.states['climate.living'];
-        card.setConfig({entity:'sensor.room',language});
+        hass.locale={language};
         card.hass={...hass,states:{...hass.states}};
     }""",
         language,
@@ -175,9 +234,7 @@ def test_feedback_without_controller(page, language):
 
 @pytest.mark.parametrize("language", ["de", "en"])
 def test_automation_states_and_resume(page, language):
-    page.evaluate(
-        "language => card.setConfig({entity:'sensor.room',language})", language
-    )
+    page.evaluate("language => {hass.locale={language};card.hass={...hass}}", language)
     page.locator(".summary").click()
     for state in ["disconnected", "excluded", "blocked", "active", "unexpected"]:
         automation(page, state)
@@ -244,6 +301,9 @@ def test_pending_lock_and_reconfiguration(page, action, reject):
     assert len(page.evaluate("calls")) == 1
     page.evaluate("reject => reject ? fail(new Error('offline')) : finish()", reject)
     assert not page.locator("#feedback").is_visible()
+    # Reconfiguring the card may dismiss its dialog; reopen for the new room.
+    if not page.locator("#details").is_visible():
+        page.locator(".summary").click()
     page.locator('[data-kind="comfortable"]').click()
     assert page.evaluate("calls.at(-1)") == [
         "climatiq",
@@ -268,6 +328,12 @@ def test_feedback_keyboard_and_mobile(page):
     page.set_viewport_size({"width": 320, "height": 700})
     page.locator(".summary").focus()
     page.keyboard.press("Enter")
+    dialog = page.locator("dialog#details")
+    expect(dialog).to_be_visible()
+    box = dialog.bounding_box()
+    assert box is not None and box["x"] >= 0
+    assert box["x"] + box["width"] <= 320
+    assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
     button = page.locator('[data-kind="comfortable"]')
     button.focus()
     page.keyboard.press("Space")
@@ -283,7 +349,7 @@ def test_feedback_keyboard_and_mobile(page):
 def test_native_pause_explained_on_card(page):
     page.evaluate("""() => {
         hass.states['sensor.room'].attributes.native_control=true;
-        card.setConfig({entity:"sensor.room",language:"en"});
+        hass.locale={language:"en"};
     }""")
     automation(page, "active", None)
     page.locator(".summary").click()
@@ -319,9 +385,7 @@ def shadow(page, state="proposed", target=22.5, step=-0.5, **changes):
     ],
 )
 def test_shadow_states_and_target(page, language, state, de, en):
-    page.evaluate(
-        "language => card.setConfig({entity:'sensor.room',language})", language
-    )
+    page.evaluate("language => {hass.locale={language};card.hass={...hass}}", language)
     shadow(
         page, state, None if state in ("waiting", "blocked", "unavailable") else 22.5
     )
@@ -349,9 +413,7 @@ def test_shadow_states_and_target(page, language, state, de, en):
 
 @pytest.mark.parametrize("language", ["de", "en"])
 def test_shadow_service_bypass_and_feedback(page, language):
-    page.evaluate(
-        "language => card.setConfig({entity:'sensor.room',language})", language
-    )
+    page.evaluate("language => {hass.locale={language};card.hass={...hass}}", language)
     automation(page, "paused")
     shadow(page)
     page.locator(".summary").click()
@@ -384,7 +446,7 @@ def test_shadow_service_bypass_and_feedback(page, language):
 def test_shadow_fahrenheit_mobile_and_transition(page):
     page.set_viewport_size({"width": 320, "height": 700})
     page.evaluate(
-        "hass.config={unit_system:{temperature:'°F'}}; card.setConfig({entity:'sensor.room',language:'en'})"
+        "hass.config={unit_system:{temperature:'°F'}}; hass.locale={language:'en'}"
     )
     shadow(page, target=20, step=0.5, preview_reason="hold", preview_c=25)
     page.locator(".summary").click()
@@ -534,3 +596,314 @@ def test_metric_updates_zero_reference_and_invalid_units(page):
         overview.hass={...hass,states:{...hass.states}};
     }""")
     assert not overview.locator("#metrics").is_visible()
+
+
+def test_closed_room_card_is_compact(page):
+    expect(page.locator("dialog#details")).not_to_be_visible()
+    expect(page.locator("#name")).to_be_visible()
+    expect(page.locator("#room")).to_be_visible()
+    expect(page.locator("#scale")).to_be_visible()
+    expect(page.locator("#status")).to_be_visible()
+    for selector in ("#feelings", "#controls", "#targetLabel", "#more"):
+        expect(page.locator(selector)).not_to_be_visible()
+    assert page.evaluate("calls") == []
+
+
+@pytest.mark.parametrize("language", ["de", "en"])
+@pytest.mark.parametrize("method", ["close", "escape", "backdrop"])
+def test_room_dialog_close_and_focus_return(page, language, method):
+    page.set_viewport_size({"width": 640, "height": 900})
+    page.evaluate("language => {hass.locale={language};card.hass={...hass}}", language)
+    summary = page.locator(".summary")
+    dialog = page.locator("dialog#details")
+    summary.click()
+    expect(dialog).to_be_visible()
+    assert dialog.evaluate("node => node.matches(':modal')")
+    assert dialog.evaluate("node => node.contains(node.getRootNode().activeElement)")
+    expect(page.locator("#close")).to_have_accessible_name(re.compile(".+"))
+    assert page.evaluate("calls") == []
+    if method == "close":
+        page.locator("#close").click()
+    elif method == "escape":
+        page.keyboard.press("Escape")
+    else:
+        box = dialog.bounding_box()
+        assert box is not None
+        corners = [(1, 1), (638, 1), (1, 898), (638, 898)]
+        outside = next(
+            (
+                (x, y)
+                for x, y in corners
+                if not (
+                    box["x"] <= x <= box["x"] + box["width"]
+                    and box["y"] <= y <= box["y"] + box["height"]
+                )
+            ),
+            None,
+        )
+        assert outside is not None, "Dialog needs space for backdrop dismissal"
+        page.mouse.click(*outside)
+    expect(dialog).not_to_be_visible()
+    expect(summary).to_be_focused()
+    assert not dialog.evaluate("node => node.open")
+    assert page.evaluate("calls") == []
+    summary.click()
+    expect(dialog).to_be_visible()
+    page.locator("#close").click()
+    expect(summary).to_be_focused()
+
+
+@pytest.mark.parametrize("key", ["Enter", "Space"])
+def test_room_dialog_keyboard_focus_containment(page, key):
+    summary = page.locator(".summary")
+    summary.focus()
+    page.keyboard.press(key)
+    dialog = page.locator("dialog#details")
+    expect(dialog).to_be_visible()
+    # Both tab directions must stay inside the modal, including wraparound.
+    for direction in ("Tab", "Shift+Tab"):
+        for _ in range(16):
+            page.keyboard.press(direction)
+            assert dialog.evaluate(
+                "node => node.contains(node.getRootNode().activeElement)"
+            )
+    page.keyboard.press("Escape")
+    expect(summary).to_be_focused()
+    assert page.evaluate("calls") == []
+
+
+def test_room_dialog_survives_hass_updates_and_inside_clicks(page):
+    page.locator(".summary").click()
+    dialog = page.locator("dialog#details")
+    page.locator('[data-kind="comfortable"]').focus()
+    page.evaluate("update('heat',{temperature:23.5})")
+    page.evaluate("""() => {
+        const sensor=hass.states['sensor.room'];
+        hass.states['sensor.room']={...sensor,attributes:{...sensor.attributes,room_c:22.7}};
+        card.hass={...hass,states:{...hass.states}};
+    }""")
+    expect(dialog).to_be_visible()
+    assert dialog.evaluate("node => node.matches(':modal')")
+    expect(page.locator('[data-kind="comfortable"]')).to_be_focused()
+    expect(page.locator("#room")).to_contain_text("22,7 °C")
+    expect(page.locator("#target")).to_contain_text("23,5 °C")
+    assert page.evaluate("calls") == []
+    page.locator("#targetLabel").click()
+    expect(dialog).to_be_visible()
+    page.locator('[data-kind="comfortable"]').click()
+    expect(dialog).to_be_visible()
+    assert page.evaluate("calls") == [
+        [
+            "climatiq",
+            "feedback",
+            {"entity_id": "sensor.room", "feedback": "comfortable"},
+        ]
+    ]
+
+
+def test_room_dialog_instances_are_independent(page):
+    page.evaluate("""() => {
+        const original=hass.states['sensor.room'];
+        hass.states['sensor.bed']={...original,entity_id:'sensor.bed',attributes:{
+          ...original.attributes,climate_entity:'climate.bed',system_name:'Bedroom'}};
+        hass.states['climate.bed']={state:'heat',attributes:{
+          ...hass.states['climate.living'].attributes,friendly_name:'Bedroom'}};
+        window.bed=document.createElement('climatiq-card');
+        bed.setConfig({entity:'sensor.bed'});
+        bed.hass={...hass,states:{...hass.states}};
+        card.after(bed);
+    }""")
+    first, second = page.locator("climatiq-card").all()
+    first.locator(".summary").click()
+    expect(first.locator("dialog#details")).to_be_visible()
+    expect(second.locator("dialog#details")).not_to_be_visible()
+    first.locator("#close").click()
+    expect(first.locator(".summary")).to_be_focused()
+    second.locator(".summary").click()
+    expect(first.locator("dialog#details")).not_to_be_visible()
+    expect(second.locator("dialog#details")).to_be_visible()
+    assert page.evaluate("calls") == []
+    second.locator('[data-kind="too_warm"]').click()
+    assert page.evaluate("calls") == [
+        ["climatiq", "feedback", {"entity_id": "sensor.bed", "feedback": "too_warm"}]
+    ]
+    page.keyboard.press("Escape")
+    expect(second.locator(".summary")).to_be_focused()
+    expect(first.locator("dialog#details")).not_to_be_visible()
+
+
+def create_config_editor(page, kind, config=None, multiple_rooms=False):
+    """Use each card's public editor factory, with listeners before rendering."""
+    config = config or {
+        "type": f"custom:{kind}",
+        "entity": "sensor.room",
+        "foreign_option": {"keep": [1, "unchanged"]},
+    }
+    page.evaluate(
+        """async ({kind,config,multiple}) => {
+          const room=hass.states['sensor.room'];
+          if(multiple) hass.states['sensor.second_room']={...room,
+            entity_id:'sensor.second_room',attributes:{...room.attributes,
+              climate_entity:'climate.second_room',friendly_name:'Second room'}};
+          hass.states['sensor.other_plant']={...room,entity_id:'sensor.other_plant',
+            attributes:{...room.attributes,climatiq_system:'xyz',
+              system_name:'Other plant',climate_entity:'climate.other'}};
+          hass.states['sensor.unrelated']={entity_id:'sensor.unrelated',state:'21',
+            attributes:{friendly_name:'Not ClimatIQ',unit_of_measurement:'°C'}};
+          hass.states['sensor.plant_power']={entity_id:'sensor.plant_power',state:'500',
+            attributes:{climatiq_plant:'abc',climatiq_metric:'power',unit_of_measurement:'W'}};
+          window.editorEvents=[];
+          window.bubbledEditorEvents=[];
+          window.editorInput=JSON.parse(JSON.stringify(config));
+          window.editorOriginal=JSON.parse(JSON.stringify(config));
+          const Card=customElements.get(kind);
+          window.editor=await Card.getConfigElement();
+          editor.id='test-config-editor';
+          const host=document.createElement('div');
+          host.id='test-editor-container';
+          host.addEventListener('config-changed',event=>{
+            bubbledEditorEvents.push(JSON.parse(JSON.stringify(event.detail.config)));
+          });
+          editor.addEventListener('config-changed',event=>{
+            editorEvents.push({config:JSON.parse(JSON.stringify(event.detail.config)),
+              bubbles:event.bubbles,composed:event.composed});
+          });
+          host.append(editor);
+          document.body.append(host);
+          editor.setConfig(editorInput);
+          editor.hass={...hass,states:{...hass.states}};
+        }""",
+        {"kind": kind, "config": config, "multiple": multiple_rooms},
+    )
+    return page.locator("#test-config-editor")
+
+
+@pytest.mark.parametrize("kind", ["climatiq-card", "climatiq-system-card"])
+def test_config_editor_defaults_and_silent_render(page, kind):
+    editor = create_config_editor(page, kind)
+    expect(editor.locator("select#entity")).to_have_value("sensor.room")
+    assert editor.locator("#language").count() == 0
+    expect(editor.locator("input#show_defrost")).to_be_visible()
+    expect(editor.locator("input#show_defrost")).to_be_checked()
+    if kind == "climatiq-system-card":
+        expect(editor.locator("input#show_metrics")).to_be_checked()
+    else:
+        assert not editor.locator("#show_metrics").is_visible()
+    page.evaluate("""() => {
+        editor.setConfig({...editorOriginal});
+        editor.hass={...hass,language:'en',locale:{language:'en'},states:{...hass.states}};
+    }""")
+    assert page.evaluate("editorEvents") == []
+    assert page.evaluate("bubbledEditorEvents") == []
+    assert page.evaluate("calls") == []
+    assert page.evaluate("JSON.stringify(editorInput)===JSON.stringify(editorOriginal)")
+
+
+def test_room_editor_lists_only_comfort_entities_and_hides_shared_defrost(page):
+    editor = create_config_editor(page, "climatiq-card", multiple_rooms=True)
+    values = editor.locator("select#entity option").evaluate_all(
+        "options => options.map(option=>option.value).filter(Boolean)"
+    )
+    assert set(values) == {"sensor.room", "sensor.second_room", "sensor.other_plant"}
+    assert len(values) == 3
+    assert not editor.locator("#show_defrost").is_visible()
+    assert page.evaluate("editorEvents") == []
+    assert page.evaluate("calls") == []
+
+
+def test_system_editor_groups_plants_and_keeps_selected_room(page):
+    editor = create_config_editor(
+        page,
+        "climatiq-system-card",
+        {"type": "custom:climatiq-system-card", "entity": "sensor.second_room"},
+        multiple_rooms=True,
+    )
+    values = editor.locator("select#entity option").evaluate_all(
+        "options => options.map(option=>option.value).filter(Boolean)"
+    )
+    assert set(values) == {"sensor.second_room", "sensor.other_plant"}
+    assert len(values) == 2
+    expect(editor.locator("select#entity")).to_have_value("sensor.second_room")
+    expect(editor.locator("input#show_defrost")).to_be_visible()
+    expect(editor.locator("input#show_metrics")).to_be_visible()
+    page.evaluate("editor.hass={...hass,states:{...hass.states}}")
+    expect(editor.locator("select#entity")).to_have_value("sensor.second_room")
+    assert page.evaluate("editorEvents") == []
+
+
+@pytest.mark.parametrize("kind", ["climatiq-card", "climatiq-system-card"])
+def test_config_editor_preserves_missing_saved_entity(page, kind):
+    editor = create_config_editor(
+        page, kind, {"type": f"custom:{kind}", "entity": "sensor.removed_room"}
+    )
+    expect(editor.locator("select#entity")).to_have_value("sensor.removed_room")
+    option = editor.locator('select#entity option[value="sensor.removed_room"]')
+    assert option.count() == 1
+    assert option.inner_text().strip()
+    page.evaluate("editor.hass={...hass,states:{...hass.states}}")
+    expect(editor.locator("select#entity")).to_have_value("sensor.removed_room")
+    assert page.evaluate("editorEvents") == []
+    assert page.evaluate("calls") == []
+
+
+@pytest.mark.parametrize("kind", ["climatiq-card", "climatiq-system-card"])
+def test_config_editor_changes_emit_complete_preserved_config(page, kind):
+    editor = create_config_editor(page, kind)
+    editor.locator("select#entity").select_option("sensor.other_plant")
+    events = page.evaluate("editorEvents")
+    assert len(events) == 1
+    assert events[0]["bubbles"] is True
+    assert events[0]["composed"] is True
+    expected = {
+        **page.evaluate("editorOriginal"),
+        "entity": "sensor.other_plant",
+    }
+    assert events[0]["config"] == expected
+    assert page.evaluate("bubbledEditorEvents") == [expected]
+    editor.locator("input#show_defrost").uncheck()
+    expected["show_defrost"] = False
+    assert page.evaluate("editorEvents.at(-1).config") == expected
+    editor.locator("input#show_defrost").check()
+    expected["show_defrost"] = True
+    assert page.evaluate("editorEvents.at(-1).config") == expected
+    count = 3
+    if kind == "climatiq-system-card":
+        editor.locator("input#show_metrics").uncheck()
+        expected["show_metrics"] = False
+        assert page.evaluate("editorEvents.at(-1).config") == expected
+        editor.locator("input#show_metrics").check()
+        expected["show_metrics"] = True
+        count += 2
+    assert page.evaluate("editorEvents.at(-1).config") == expected
+    assert len(page.evaluate("editorEvents")) == count
+    assert len(page.evaluate("bubbledEditorEvents")) == count
+    assert all(
+        event["bubbles"] and event["composed"]
+        for event in page.evaluate("editorEvents")
+    )
+    assert page.evaluate("JSON.stringify(editorInput)===JSON.stringify(editorOriginal)")
+    assert page.evaluate("calls") == []
+
+
+@pytest.mark.parametrize("kind", ["climatiq-card", "climatiq-system-card"])
+def test_config_editor_explicit_false_survives_rerender(page, kind):
+    config = {
+        "type": f"custom:{kind}",
+        "entity": "sensor.room",
+        "show_defrost": False,
+        "show_metrics": False,
+        "foreign_option": "keep",
+    }
+    editor = create_config_editor(page, kind, config)
+    expect(editor.locator("input#show_defrost")).not_to_be_checked()
+    if kind == "climatiq-system-card":
+        expect(editor.locator("input#show_metrics")).not_to_be_checked()
+    page.evaluate("editor.hass={...hass,states:{...hass.states}}")
+    expect(editor.locator("input#show_defrost")).not_to_be_checked()
+    assert page.evaluate("editorEvents") == []
+    editor.locator("select#entity").select_option("sensor.other_plant")
+    assert page.evaluate("editorEvents.at(-1).config") == {
+        **config,
+        "entity": "sensor.other_plant",
+    }
+    assert page.evaluate("calls") == []

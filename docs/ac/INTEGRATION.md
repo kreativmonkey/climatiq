@@ -14,7 +14,9 @@ Die Einrichtung aktiviert zunächst nur die Komfortbewertung. Optional gibt es e
 
 ## Karten und Dashboard
 
-Nach der Einrichtung die Oberfläche neu laden. Die Integration lädt das Kartenmodul selbst. Kein zusätzlicher Eintrag unter Ressourcen erforderlich.
+Nach der Einrichtung die Oberfläche neu laden. Die Integration lädt das Kartenmodul selbst. Im bearbeitbaren Dashboard **Karte hinzufügen** wählen und nach **ClimatIQ** suchen. Im visuellen Editor der Raumkarte den Raum auswählen, bei der Anlagenkarte die Anlage. Die Auswahl erkennt die zugehörigen Komfortsensoren auch nach einer Umbenennung. Bei der Anlagenkarte lassen sich Abtauschätzung und Stromkennzahlen einzeln ausblenden. Die Sprache folgt dem Home-Assistant-Profil. Der frühere YAML-Schlüssel `language` wird ignoriert.
+
+Die Raumkarte zeigt Temperatur, Komfortstatus und die aktuelle Position im Komfortbereich. Antippen öffnet einen Dialog. Schließen per Kreuz, Escape oder Antippen des Hintergrunds. Nach erfolgreichem Versand einer Sollwertänderung lässt sich mit einem weiteren Tipp „Zu kühl“ bei Plus oder „Zu warm“ bei Minus bestätigen. Erst die Bestätigung speichert die Meldung. Lüfteränderungen werden nicht als Komfortwunsch interpretiert.
 
 Für ein **neues leeres** Dashboard folgende Vorlage im Rohkonfigurationseditor einsetzen. Keine bestehende Dashboard-Konfiguration überschreiben. Die Strategie erzeugt eine Ansicht je Anlage mit einer gemeinsamen Anlagenkarte für Außenwerte und Abtauschätzung sowie einer Raumkarte je Innengerät. Nach Änderungen neu laden.
 
@@ -38,7 +40,7 @@ Für eine einzelne Anlagenkarte stattdessen `type: custom:climatiq-system-card` 
 
 **Heizvorschau.** Die optionale Vorschau berechnet pro Abruf einen einzelnen Schritt des Raumreglers. Als Ziel dient die Mitte des Komfortbereichs. Sie nutzt aktuelle Messungen, Gerätegrenzen und das gemeldete Raster. Bei Kühlung oder unklarem Betriebsmodus eines Innengeräts wird die Heizvorschau der ganzen Anlage gesperrt. Die Vorschau schaltet nichts, hat keinen dauerhaften Lernstand und kann vom laufenden Regler mit Zeitplan, bestätigten Stellschritten und individuellen Grenzen abweichen.
 
-Die Abtauschätzung bezieht sich auf ein gemeinsames Außengerät. Sie kann auf mehreren Karten erscheinen und darf nicht addiert werden. Ohne Temperatur keine Schätzung, ohne Feuchtemessung konservative Annahme. Der Ansatz berücksichtigt keine tatsächliche Verdichterlaufzeit. `show_defrost: false` blendet den Hinweis aus.
+Die Abtauschätzung gilt für das Außengerät. Bei Multi-Split erscheint sie nur auf der Anlagenkarte. Eine einzelne Single-Split-Raumkarte kann die Schätzung ebenfalls anzeigen. Das automatisch erzeugte Dashboard zeigt sie einmal pro Anlage. Ohne Temperatur keine Schätzung, ohne Feuchtemessung konservative Annahme. Der Ansatz berücksichtigt keine tatsächliche Verdichterlaufzeit. `show_defrost: false` blendet den Hinweis aus, `show_metrics: false` den Verbrauchsbereich der Anlagenkarte.
 
 ## Verbrauch und Heizgradtage pro Anlage
 
