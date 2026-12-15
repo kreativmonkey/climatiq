@@ -11,6 +11,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.components.climate import ClimateEntityFeature
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, UnitOfTemperature
+from homeassistant.core import valid_entity_id
 from homeassistant.data_entry_flow import FlowResult, section
 from homeassistant.helpers import device_registry as dr, entity_registry as er, selector
 from homeassistant.util.unit_conversion import TemperatureConverter
@@ -44,6 +45,14 @@ _OBSERVATION_INPUTS = {
     "compressor_running": None,
     "compressor_frequency": "frequency",
     "defrost_active": None,
+}
+
+_LEARNING_INPUTS = {
+    "weather_entity": "weather",
+    "price_entity": "sensor",
+    "pv_entity": "sensor",
+    "pv_tomorrow_entity": "sensor",
+    "surplus_entity": "sensor",
 }
 
 
@@ -214,6 +223,8 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._quick_control = True
             self._control_release_confirmed = False
             return await self.async_step_control_mode()
+        if existing and user_input and user_input.get("learning_only") is True:
+            return await self.async_step_learning_options()
         previous = (
             {
                 key: value
@@ -358,6 +369,9 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         fields[vol.Optional("observations")] = _observation_section()
         if existing:
+            fields[vol.Optional("learning_only", default=False)] = (
+                selector.BooleanSelector()
+            )
             fields[vol.Optional("control_only", default=False)] = (
                 selector.BooleanSelector()
             )
@@ -385,6 +399,99 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="reconfigure" if existing else "user",
             data_schema=self.add_suggested_values_to_schema(
                 vol.Schema(fields), suggestions
+            ),
+            errors=errors,
+        )
+
+    async def async_step_learning_options(self, user_input=None) -> FlowResult:
+        """Change optional context only; preserve every existing control permission."""
+        if not self._existing:
+            return self.async_abort(reason="learning_reconfigure_required")
+        previous = self._existing.data
+        errors = {}
+        if user_input is not None:
+            registry = er.async_get(self.hass)
+            for field, domain in _LEARNING_INPUTS.items():
+                entity = user_input.get(field)
+                if entity is None:
+                    continue
+                if (
+                    not isinstance(entity, str)
+                    or not valid_entity_id(entity)
+                    or entity.split(".", 1)[0] != domain
+                ):
+                    errors[field] = "invalid_learning_entity"
+                    continue
+                state = self.hass.states.get(entity)
+                registered = registry.async_get(entity)
+                if (registered and registered.platform == DOMAIN) or (
+                    state
+                    and any(
+                        key in state.attributes
+                        for key in ("climatiq_system", "climatiq_metric")
+                    )
+                ):
+                    errors[field] = "derived_metric_input"
+                elif (
+                    state is None
+                    and registered is None
+                    and entity != previous.get(field)
+                ):
+                    errors[field] = "invalid_learning_entity"
+            age = user_input.get("optional_max_age_s", 600)
+            if (
+                type(age) not in (int, float)
+                or not math.isfinite(age)
+                or not 60 <= age <= 3600
+                or int(age) != age
+            ):
+                errors["optional_max_age_s"] = "invalid_optional_max_age"
+            adaptive = user_input.get("adaptive_range", False)
+            if type(adaptive) is not bool:
+                errors["adaptive_range"] = "invalid_adaptive_range"
+            if not errors:
+                data = dict(self._existing.data)
+                for field in _LEARNING_INPUTS:
+                    data.pop(field, None)
+                    if user_input.get(field) is not None:
+                        data[field] = user_input[field]
+                data.update(optional_max_age_s=int(age), adaptive_range=adaptive)
+                return self.async_update_reload_and_abort(self._existing, data=data)
+        fields = {
+            vol.Optional(field): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain=domain)
+            )
+            for field, domain in _LEARNING_INPUTS.items()
+        }
+        fields[vol.Optional("optional_max_age_s", default=600)] = (
+            selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=60,
+                    max=3600,
+                    step=1,
+                    unit_of_measurement="s",
+                    mode=selector.NumberSelectorMode.BOX,
+                )
+            )
+        )
+        fields[vol.Optional("adaptive_range", default=False)] = (
+            selector.BooleanSelector()
+        )
+        return self.async_show_form(
+            step_id="learning_options",
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema(fields),
+                user_input
+                if user_input is not None
+                else {
+                    **{
+                        field: previous[field]
+                        for field in _LEARNING_INPUTS
+                        if previous.get(field) is not None
+                    },
+                    "optional_max_age_s": previous.get("optional_max_age_s", 600),
+                    "adaptive_range": previous.get("adaptive_range", False),
+                },
             ),
             errors=errors,
         )
