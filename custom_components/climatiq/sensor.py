@@ -17,6 +17,8 @@ from . import DOMAIN
 from .actions import automation, history
 from .comfort import load_records, suggestion
 from .performance import plant_metrics
+from .coordinator import VENTILATION_INPUTS
+from homeassistant.const import EntityCategory
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -27,6 +29,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
     sensors.extend(await plant_metrics(hass, entry))
     if entry.runtime_data.estimator is not None:
         sensors.append(PlantActivity(entry.runtime_data))
+    if any(entry.data.get(role) for role in VENTILATION_INPUTS):
+        sensors.append(VentilationInputs(entry.runtime_data))
     current = {sensor.unique_id for sensor in sensors}
     registry = er.async_get(hass)
     for existing in er.async_entries_for_config_entry(registry, entry.entry_id):
@@ -43,6 +47,45 @@ async def async_setup_entry(hass, entry, async_add_entities):
         ):
             registry.async_remove(existing.entity_id)
     async_add_entities(sensors)
+
+
+class VentilationInputs(CoordinatorEntity, SensorEntity):
+    """Show which ventilation measurements can enter the local forecasts."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_options = ["complete", "partial", "no_data"]
+    _attr_translation_key = "ventilation_inputs"
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:home-thermometer-outline"
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        entry = coordinator.config_entry
+        self._attr_unique_id = f"{entry.entry_id}_monitor_ventilation_inputs"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry.entry_id)})
+        self.sources = {
+            role: entry.data[role]
+            for role in VENTILATION_INPUTS
+            if entry.data.get(role)
+        }
+
+    @property
+    def native_value(self):
+        statuses = self.coordinator.ventilation.get("source_status", {})
+        fresh = sum(status == "fresh" for status in statuses.values())
+        if fresh == len(VENTILATION_INPUTS):
+            return "complete"
+        return "partial" if fresh else "no_data"
+
+    @property
+    def extra_state_attributes(self):
+        return {
+            "climatiq_plant": self.coordinator.config_entry.entry_id,
+            "climatiq_metric": "ventilation_inputs",
+            "sources": self.sources,
+            **(self.coordinator.ventilation if self.available else {}),
+        }
 
 
 class PlantActivity(CoordinatorEntity, SensorEntity):

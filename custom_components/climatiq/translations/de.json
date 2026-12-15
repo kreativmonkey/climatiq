@@ -38,7 +38,10 @@
             "data_description": {
               "compressor_running": "Optional. Ohne direktes Signal nutzt ClimatIQ die Verdichterfrequenz oder schätzt den Betrieb aus der Anlagenleistung.",
               "short_cycle_minutes": "Nur zur Auswertung. Standardwert 10 Minuten.",
-              "defrost_active": "Optional. Ein direktes Abtausignal hat Vorrang vor Hinweisen aus Leistung und Wetter."
+              "defrost_active": "Optional. Ein direktes Abtausignal hat Vorrang vor Hinweisen aus Leistung und Wetter.",
+              "supply_temperature": "Zuluft der Wohnungslüftung auf dem Weg in die Räume.",
+              "extract_temperature": "Luft aus den Räumen vor der Wärmerückgewinnung. Fortluft nach dem Wärmetauscher und Abluft anderer Geräte sind ungeeignet.",
+              "ventilation_flow": "Volumenstrom derselben Lüftungsanlage wie Zu- und Abluft."
             }
           }
         }
@@ -97,7 +100,10 @@
             "data_description": {
               "compressor_running": "Optional. Ohne direktes Signal nutzt ClimatIQ die Verdichterfrequenz oder schätzt den Betrieb aus der Anlagenleistung.",
               "short_cycle_minutes": "Nur zur Auswertung. Standardwert 10 Minuten.",
-              "defrost_active": "Optional. Ein direktes Abtausignal hat Vorrang vor Hinweisen aus Leistung und Wetter."
+              "defrost_active": "Optional. Ein direktes Abtausignal hat Vorrang vor Hinweisen aus Leistung und Wetter.",
+              "supply_temperature": "Zuluft der Wohnungslüftung auf dem Weg in die Räume.",
+              "extract_temperature": "Luft aus den Räumen vor der Wärmerückgewinnung. Fortluft nach dem Wärmetauscher und Abluft anderer Geräte sind ungeeignet.",
+              "ventilation_flow": "Volumenstrom derselben Lüftungsanlage wie Zu- und Abluft."
             }
           }
         }
@@ -202,6 +208,14 @@
           "running": "Läuft",
           "idle": "Ruht",
           "uncertain": "Unklar"
+        }
+      },
+      "ventilation_inputs": {
+        "name": "Lüftungsmesswerte",
+        "state": {
+          "complete": "Vollständig",
+          "partial": "Teilweise verfügbar",
+          "no_data": "Keine aktuellen Werte"
         }
       }
     }

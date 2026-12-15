@@ -57,13 +57,21 @@ def _reading(hass, entity_id, *, climate=False, humidity=False):
         return None
 
 
+VENTILATION_INPUTS = {
+    "ventilation_flow": ("ventilation_flow_m3_h", "flow"),
+    "supply_temperature": ("supply_c", "temperature"),
+    "extract_temperature": ("extract_c", "temperature"),
+}
+OPTIONAL_MAX_AGE = 600
+
+
 def _thermal_reading(hass, entity_id, now, kind):
     """Snapshot fresh inputs locally; optional failures do not block forecasting."""
     if not entity_id or (state := hass.states.get(entity_id)) is None:
         return None
     age = (now - state.last_reported).total_seconds()
     # Labels must be close to the observation time, not carried-forward values.
-    maximum_age = 60 if kind in ("room", "climate") else 600
+    maximum_age = 60 if kind in ("room", "climate") else OPTIONAL_MAX_AGE
     if not 0 <= age <= maximum_age or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
         return None
     if kind in ("temperature", "room", "climate", "humidity"):
@@ -86,6 +94,7 @@ def _thermal_reading(hass, entity_id, now, kind):
 class ClimatIQCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry):
         self.activity = {}
+        self.ventilation = {}
         self.estimator = (
             PlantEstimator(
                 short_cycle_minutes=entry.data.get("short_cycle_minutes", 10)
@@ -122,7 +131,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             name=entry.title,
             update_interval=timedelta(seconds=30),
             # Plant observations change even when every room reading is identical.
-            always_update=self.estimator is not None,
+            always_update=self.estimator is not None
+            or any(entry.data.get(role) for role in VENTILATION_INPUTS),
         )
 
     def _observe_plant(self, config, now, rate, payload):
@@ -257,15 +267,29 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             "power_w": _thermal_reading(
                 self.hass, config.get("power_sensor"), now, "power"
             ),
-            "ventilation_flow_m3_h": _thermal_reading(
-                self.hass, config.get("ventilation_flow"), now, "flow"
-            ),
-            "supply_c": _thermal_reading(
-                self.hass, config.get("supply_temperature"), now, "temperature"
-            ),
-            "extract_c": _thermal_reading(
-                self.hass, config.get("extract_temperature"), now, "temperature"
-            ),
+        }
+        status = {}
+        for role, (key, kind) in VENTILATION_INPUTS.items():
+            source = config.get(role)
+            common[key] = value = _thermal_reading(self.hass, source, now, kind)
+            if not source:
+                status[role] = "not_configured"
+            elif value is not None:
+                status[role] = "fresh"
+            elif not (state := self.hass.states.get(source)) or state.state in (
+                STATE_UNKNOWN,
+                STATE_UNAVAILABLE,
+            ):
+                status[role] = "missing"
+            elif (now - state.last_reported).total_seconds() > OPTIONAL_MAX_AGE:
+                status[role] = "stale"
+            else:
+                status[role] = "invalid"
+        self.ventilation = {
+            "source_status": status,
+            "supply_minus_extract_k": round(common["supply_c"] - common["extract_c"], 3)
+            if common["supply_c"] is not None and common["extract_c"] is not None
+            else None,
         }
         observations = []
         for unit in config["units"]:
@@ -433,6 +457,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 room["automation_state"], room["pause_until"] = self.native.status(
                     unit["climate"]
                 )
+        self.ventilation = {}
         try:
             forecasts = await self._async_thermal(config, dt_util.utcnow())
             for result, forecast in zip(results, forecasts, strict=True):

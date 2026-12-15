@@ -181,3 +181,72 @@ async def test_monitoring_entities_are_registered_and_unknown_is_not_zero(
     )
     assert frequency.attributes["device_class"] == "frequency"
     assert frequency.attributes["state_class"] == "measurement"
+
+
+async def test_ventilation_sources_are_a_single_local_diagnostic(
+    hass, enable_custom_integrations, freezer
+):
+    """Report exactly the inputs accepted at collection time, even without a meter."""
+    freezer.move_to("2026-01-15T12:00:00+00:00")
+    config = MockConfigEntry(
+        domain="climatiq",
+        title="House",
+        data={
+            "name": "House",
+            "url": "http://backend",
+            "outdoor_temperature": None,
+            "outdoor_humidity": None,
+            "supply_temperature": "sensor.inlet",
+            "extract_temperature": "sensor.return_air",
+            "ventilation_flow": "sensor.flow",
+            "units": [
+                {
+                    "climate": f"climate.{room}",
+                    "temperature": None,
+                    "min_c": 20,
+                    "max_c": 23,
+                }
+                for room in ("one", "two")
+            ],
+        },
+    )
+    config.add_to_hass(hass)
+    hass.states.async_set("sensor.inlet", "68", {"unit_of_measurement": "°F"})
+    hass.states.async_set("sensor.return_air", "22", {"unit_of_measurement": "°C"})
+    hass.states.async_set("sensor.flow", "150", {"unit_of_measurement": "m³/h"})
+    with patch(
+        "custom_components.climatiq.coordinator.assess",
+        return_value=(["unknown"] * 2, None),
+    ) as backend:
+        assert await hass.config_entries.async_setup(config.entry_id)
+        await hass.async_block_till_done()
+
+        def diagnostic():
+            (state,) = [
+                s
+                for s in hass.states.async_all("sensor")
+                if s.attributes.get("climatiq_metric") == "ventilation_inputs"
+            ]
+            return state
+
+        first = diagnostic()
+        assert first.state == "complete"
+        assert first.attributes["supply_minus_extract_k"] == pytest.approx(-2)
+        assert first.attributes["sources"]["extract_temperature"] == "sensor.return_air"
+        assert "sensor.return_air" not in repr(backend.call_args.args[-1])
+        freezer.tick(timedelta(seconds=601))
+        hass.states.async_set("sensor.flow", "100", {"unit_of_measurement": "m³/h"})
+        hass.states.async_set("sensor.inlet", "unknown")
+        await config.runtime_data.async_refresh()
+        partial = diagnostic()
+        assert partial.state == "partial"
+        assert partial.attributes["source_status"] == {
+            "extract_temperature": "stale",
+            "supply_temperature": "missing",
+            "ventilation_flow": "fresh",
+        }
+        assert partial.attributes["supply_minus_extract_k"] is None
+        hass.states.async_set("sensor.flow", "3", {"unit_of_measurement": "W"})
+        await config.runtime_data.async_refresh()
+        assert diagnostic().state == "no_data"
+        assert diagnostic().attributes["source_status"]["ventilation_flow"] == "invalid"

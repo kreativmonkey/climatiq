@@ -38,7 +38,10 @@
             "data_description": {
               "compressor_running": "Optional. Without a running signal, ClimatIQ uses compressor frequency or estimates activity from system power.",
               "short_cycle_minutes": "Used for reporting only. Defaults to 10 minutes.",
-              "defrost_active": "Optional. A defrost signal takes precedence over indications from power and weather."
+              "defrost_active": "Optional. A defrost signal takes precedence over indications from power and weather.",
+              "supply_temperature": "Air supplied by the ventilation system to the rooms.",
+              "extract_temperature": "Air from the rooms before heat recovery. Avoid exhaust air downstream of the exchanger and air from other appliances.",
+              "ventilation_flow": "Use airflow from the same ventilation system as both temperature readings."
             }
           }
         }
@@ -97,7 +100,10 @@
             "data_description": {
               "compressor_running": "Optional. Without a running signal, ClimatIQ uses compressor frequency or estimates activity from system power.",
               "short_cycle_minutes": "Used for reporting only. Defaults to 10 minutes.",
-              "defrost_active": "Optional. A defrost signal takes precedence over indications from power and weather."
+              "defrost_active": "Optional. A defrost signal takes precedence over indications from power and weather.",
+              "supply_temperature": "Air supplied by the ventilation system to the rooms.",
+              "extract_temperature": "Air from the rooms before heat recovery. Avoid exhaust air downstream of the exchanger and air from other appliances.",
+              "ventilation_flow": "Use airflow from the same ventilation system as both temperature readings."
             }
           }
         }
@@ -202,6 +208,14 @@
           "running": "Running",
           "idle": "Idle",
           "uncertain": "Uncertain"
+        }
+      },
+      "ventilation_inputs": {
+        "name": "Ventilation inputs",
+        "state": {
+          "complete": "Complete",
+          "partial": "Partially available",
+          "no_data": "No current readings"
         }
       }
     }
