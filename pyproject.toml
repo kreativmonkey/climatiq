@@ -1,98 +1,12 @@
-[build-system]
-requires = ["setuptools>=61.0", "wheel"]
-build-backend = "setuptools.build_meta"
-
-[project]
-name = "climatiq-control"
-version = "0.1.0"
-description = "Intelligent HVAC control to prevent compressor short-cycling"
-readme = "README.md"
-license = {text = "MIT"}
-requires-python = ">=3.11"
-authors = [
-    {name = "ClimatIQ Contributors"}
-]
-keywords = ["home-assistant", "hvac", "heat-pump", "machine-learning", "appdaemon"]
-classifiers = [
-    "Development Status :: 3 - Alpha",
-    "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
-    "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-]
-
-dependencies = [
-    "pandas>=2.0.0",
-    "numpy>=1.24.0",
-    "influxdb-client>=1.36.0",
-    "joblib>=1.3.0",
-    "python-dotenv>=1.0.0",
-    "pyyaml>=6.0",
-    "pydantic>=2.0.0",
-    "pydantic-settings>=2.0.0",
-]
-
-[project.optional-dependencies]
-dev = [
-    "pytest>=7.4.0",
-    "pytest-cov>=4.1.0",
-    "pytest-asyncio>=0.21.0",
-    "black>=23.0.0",
-    "ruff>=0.1.0",
-    "mypy>=1.5.0",
-    "pre-commit>=3.4.0",
-    "pandas-stubs>=2.0.0",
-]
-rl = [
-    "stable-baselines3>=2.1.0",
-    "gymnasium>=0.29.0",
-]
-appdaemon = [
-    "appdaemon>=4.4.0",
-]
-
-[project.urls]
-Homepage = "https://github.com/YOUR_USERNAME/climatiq"
-Documentation = "https://github.com/YOUR_USERNAME/climatiq#readme"
-Repository = "https://github.com/YOUR_USERNAME/climatiq.git"
-Issues = "https://github.com/YOUR_USERNAME/climatiq/issues"
-
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["climatiq*"]
-
-[tool.black]
-line-length = 100
-target-version = ["py311", "py312", "py313"]
-
+# Home Assistant integration and app; distribution is handled by package_ha.py.
+# Runtime dependencies belong in the HA manifest / app image, not a legacy wheel.
 [tool.ruff]
-line-length = 100
-target-version = "py311"
-select = ["E", "F", "I", "N", "W", "UP"]
-ignore = ["E501"]
-
-[tool.mypy]
-python_version = "3.11"
-warn_return_any = true
-warn_unused_configs = true
-ignore_missing_imports = true
+line-length = 88
+target-version = "py313"
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["integration_tests"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
-addopts = "-v --tb=short"
+addopts = "--tb=short"
 asyncio_mode = "auto"
-
-[tool.coverage.run]
-source = ["climatiq"]
-omit = ["tests/*", "**/__init__.py"]
-
-[tool.coverage.report]
-exclude_lines = [
-    "pragma: no cover",
-    "if TYPE_CHECKING:",
-    "raise NotImplementedError",
-]

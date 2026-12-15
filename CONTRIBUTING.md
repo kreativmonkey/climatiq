@@ -1,148 +1,69 @@
-# Contributing to ClimatIQ
+# Zu ClimatIQ beitragen
 
-Danke für dein Interesse an diesem Projekt! Hier findest du alle Infos, um mitzuentwickeln.
+ClimatIQ besteht aus einer Home-Assistant-Integration und einer separaten lokalen
+App. Installationsanleitung und Betriebsgrenzen stehen in
+[docs/ac/INTEGRATION.md](docs/ac/INTEGRATION.md).
 
-## Entwicklungsumgebung einrichten
+## Öffentliche Projektstruktur
 
-### Voraussetzungen
+- `custom_components/climatiq/`: Integration, Konfigurationsdialog und Karten.
+- `app/`: lokale Berechnung und die mitgelieferten öffentlichen Reglermodule.
+- `integration_tests/`: synthetische Tests für App, Integration und Oberfläche.
+- `scripts/package_ha.py`: erstellt die getrennten Installationsarchive.
+- `docs/ac/INTEGRATION.md` und Screenshots: öffentliche Benutzerdokumentation.
 
-- Python 3.11 oder höher
-- Git
-- InfluxDB (für Tests mit echten Daten, optional)
-- Home Assistant mit AppDaemon (für Integration Tests, optional)
+Die Integration wird als Custom Integration verteilt, nicht als installierbares
+Python-Paket aus diesem Repository. Die App hat ihr eigenes Container-Image.
+`pyproject.toml` enthält nur Werkzeugkonfiguration; eine gemeinsame
+`requirements.txt` für die frühere Implementierung gibt es nicht mehr.
 
-### Setup
+## Umgebung und Prüfungen
 
-```bash
-# 1. Repository klonen
-git clone https://github.com/YOUR_USERNAME/climatiq.git
-cd climatiq
+Nix mit aktivierten Flakes und `just` verwenden. Tooling nicht global installieren.
 
-# 2. Virtual Environment erstellen
-python3 -m venv venv
-source venv/bin/activate  # Linux/Mac
-# oder: venv\Scripts\activate  # Windows
-
-# 3. Dependencies installieren (inkl. Dev-Dependencies)
-pip install -e ".[dev]"
-
-# 4. Pre-commit Hooks installieren (optional, empfohlen)
-pre-commit install
-
-# 5. Umgebungsvariablen konfigurieren
-cp .env.example .env
-# Dann .env mit deinen Werten anpassen
+```sh
+nix develop -c just
+nix develop -c just ha-setup
+nix develop -c just ha-check
+nix develop -c just ha-smoke
 ```
 
-### Projektstruktur
+`ha-setup` richtet die deklarierte Python-/Browser-Testumgebung ein und benötigt
+beim ersten Mal Downloads. `ha-check` prüft Packaging, Python-Code, App-HTTP,
+HA-Integration und Karten im Browser. `ha-smoke` prüft die Installationsarchive in
+einer isolierten lokalen HA-Instanz; es verbindet sich nicht mit einer laufenden
+Hausinstallation. Die Einrichtung seiner Testumgebung kann Downloads benötigen.
 
-```
-climatiq/
-├── climatiq/           # Hauptpaket
-│   ├── core/                 # Kernlogik
-│   │   ├── observer.py       # Datensammlung & Monitoring
-│   │   ├── analyzer.py       # Muster-Erkennung
-│   │   ├── predictor.py      # ML Vorhersage
-│   │   ├── controller.py     # Steuerungslogik
-│   │   └── learner.py        # Reinforcement Learning
-│   ├── data/                 # Daten-Layer
-│   │   ├── influx_client.py  # InfluxDB Anbindung
-│   │   └── ha_client.py      # Home Assistant API
-│   ├── models/               # ML Modelle
-│   ├── analysis/             # Analyse-Tools
-│   └── appdaemon/            # AppDaemon Integration
-├── tests/                    # Test-Suite
-│   ├── unit/                 # Unit Tests
-│   ├── integration/          # Integration Tests
-│   └── fixtures/             # Test-Daten
-├── config/                   # Beispiel-Konfigurationen
-├── docs/                     # Dokumentation
-└── scripts/                  # Hilfs-Skripte
+Für einen gezielten Test in der bereits eingerichteten Umgebung:
+
+```sh
+nix develop -c .venv/bin/python -m pytest -c /dev/null -p no:cacheprovider --asyncio-mode=auto -q integration_tests/test_integration.py
 ```
 
-### Tests ausführen
+Tests verwenden synthetische Zustände und gemockte Schnittstellen. Für
+Oberflächenänderungen auch schmale Ansichten, HA-Sprache, Themes und
+Tastaturbedienung prüfen. Formatierung und Linting erfolgen mit Ruff.
 
-```bash
-# Alle Tests
-pytest
+## Private Daten und Arbeitsabläufe
 
-# Mit Coverage
-pytest --cov=climatiq --cov-report=html
+`/ac_optimizer/` ist ein privater Arbeitsbereich und wird vollständig ignoriert.
+Aktive öffentliche Reglermodule liegen unter `app/`; private Analysen und deren
+Tests gehören nicht in öffentliche Commits. Lokale Daten, Modelle,
+Zugangsdaten und die in `.gitignore` einzeln aufgeführten privaten Dokumente unter
+`docs/ac/` bleiben ausgeschlossen. Öffentliche Integrationsdoku und Screenshots
+unter `docs/ac/` bleiben versioniert.
 
-# Nur Unit Tests (schnell, keine externe Abhängigkeiten)
-pytest tests/unit/
+Vor einem Beitrag die tatsächlich ausgewählten Dateien mit
+`git diff --cached --name-only` und `git diff --cached` prüfen. Keine echten
+Entity-IDs, Messreihen, Zugangsdaten oder personenbezogenen Angaben ergänzen.
+Eine Ignore-Regel entfernt bereits versionierte Dateien nicht aus dem Index.
 
-# Nur Integration Tests (braucht InfluxDB)
-pytest tests/integration/
+## Abgelöster Prototyp
 
-# Einzelne Test-Datei
-pytest tests/unit/test_observer.py -v
-```
-
-### Code-Style
-
-Wir nutzen:
-- **Black** für Formatierung
-- **Ruff** für Linting
-- **MyPy** für Type Checking
-
-```bash
-# Formatieren
-black climatiq/ tests/
-
-# Linting
-ruff check climatiq/ tests/
-
-# Type Checking
-mypy climatiq/
-```
-
-### Pull Request Workflow
-
-1. Fork das Repository
-2. Erstelle einen Feature-Branch: `git checkout -b feature/mein-feature`
-3. Schreibe Tests für deine Änderungen
-4. Stelle sicher, dass alle Tests grün sind: `pytest`
-5. Formatiere deinen Code: `black .`
-6. Committe mit aussagekräftiger Message
-7. Push und erstelle einen Pull Request
-
-### Commit Messages
-
-Wir folgen [Conventional Commits](https://www.conventionalcommits.org/):
-
-```
-feat: Neue Funktionalität hinzugefügt
-fix: Bug behoben
-docs: Dokumentation aktualisiert
-test: Tests hinzugefügt/geändert
-refactor: Code-Refactoring ohne Funktionsänderung
-```
-
-## Architektur-Überblick
-
-### Datenfluss
-
-```
-InfluxDB (Historie) ──┐
-                      ├──► Observer ──► Analyzer ──► Predictor
-Home Assistant (Live) ┘                                  │
-                                                         ▼
-                      ┌─────────────────────────── Controller
-                      │                                  │
-                      ▼                                  ▼
-               Home Assistant                        Learner
-              (Aktionen ausführen)              (Feedback verarbeiten)
-```
-
-### Betriebsmodi
-
-1. **OBSERVATION** - Nur Daten sammeln, keine Aktionen (Default bei neuer Installation)
-2. **LEARNING** - Modell trainieren auf gesammelten Daten
-3. **ACTIVE** - Vorhersagen machen und Aktionen ausführen
-4. **MANUAL** - Deaktiviert, Nutzer steuert manuell
-
-## Hilfe & Fragen
-
-- GitHub Issues für Bugs und Feature Requests
-- Discussions für Fragen und Ideen
+Die frühere Implementierung unter `climatiq/` und `appdaemon/` einschließlich
+ihres Testbaums `tests/`, alter Analyseskripte, Datenbilder und Sprint-Dokumente
+ist entfernt. Ihre Tests importierten ausschließlich das alte Python-Paket;
+die aktuelle HA-/App-Teststrecke läuft unter `integration_tests/`. Der separate
+Legacy-Workflow `.github/workflows/ci.yml` und dessen ML-/InfluxDB-/AppDaemon-
+Abhängigkeiten sind damit ebenfalls entfallen. `scripts/package_ha.py` und die
+aktuelle HA-CI bleiben erhalten. Die Git-Historie wird nicht umgeschrieben.
