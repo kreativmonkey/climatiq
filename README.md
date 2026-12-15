@@ -7,10 +7,10 @@
 Set a comfort range for each room. See how warm it is by the sofa, adjust the indoor unit and tell ClimatIQ when the room feels cold or the fan sounds too loud.
 
 - **One view per outdoor unit.** Group indoor units and see which rooms are outside their comfort range.
-- **You're in control.** Setpoint and fan changes pause heating control for 30 minutes. Switching a unit off manually prevents automatic restarts until you return control.
+- **You're in control.** Manual setpoint and fan changes pause heating control for 30 minutes. Switching a unit off manually prevents automatic restarts until you return control.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.12.0 · App 0.7.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.13.0 · App 0.8.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 [Feature overview](#feature-overview) · [Get started](#get-started) · [Try heating control](#try-heating-control)
 
@@ -72,15 +72,17 @@ strategy:
 | External room temperature and trend | Checks whether a room needs more or less heat. | Yes |
 | Room comfort limits and device setpoint | Adjusts the indoor unit by one supported step, usually 0.5 °C. | Yes |
 | Device mode and start permission | Can start an approved unit after sustained cold. Other units can stay off. | Yes, opt-in |
+| Fan assistance | Tries the next supported percentage when heating stalls, then restores the previous speed. | Yes, opt-in |
+| Fan learning | Compares room response and metered electricity before, during and after a speed change. | Separate opt-in, unfavorable trials suppress repeats |
 | Manual changes and device confirmation | Pauses control after user changes or a failed command confirmation. | Yes |
 | Current outdoor temperature | Helps estimate defrost and predict room temperature. | Via optional economic heating |
 | Outdoor humidity | Refines the defrost estimate. | No |
 | Room humidity | Can improve the optional room temperature model. | Via optional economic heating |
 | Ventilation airflow, supply and extract temperatures | Uses fresh readings in the optional model and reports missing inputs. | Via optional economic heating |
-| Electrical power | Helps estimate compressor activity and predict room temperature. | Via optional economic heating |
+| Electrical power | Helps estimate compressor activity and predict room temperature. | Economic heating and fan learning |
 | Electricity consumption and heating degree days | Compares daily use and consumption per heating degree day. | No |
-| Compressor activity and defrost | Shows measured signals or estimates per outdoor unit. | No |
-| Comfort feedback | Suggests a preferred temperature by time of day. | No |
+| Compressor activity and defrost | Shows measured signals or estimates per outdoor unit. | Possible defrost or idle can veto fan increases |
+| Comfort feedback | Suggests a preferred temperature by time of day. | Noise or draft feedback blocks fan increases for 24 hours |
 | Room temperature forecasts | Evaluates 30- and 60-minute predictions against actual readings. | Via optional economic heating |
 | Sensor quality | Tracks typical reporting intervals and separates unchanged readings from late, missing and suspicious ones. | A suspected frozen room reading can block heating adjustments. |
 | External sensor failure | Can undo a confirmed increase above the room band in single steps. | Only with native control and continued ownership |
@@ -105,13 +107,23 @@ An eligible room must be in the lower half of its comfort range with a validated
 
 Check `economic_decision` on each room sensor. `advance` means early heating is economically favorable, `wait` means the predicted need can wait for normal control, and `hold` means no early action is justified. The separate `relay` field indicates whether a step was actually requested. Check `last_readback` for device confirmation. `saving_eur` and `extra_kwh` compare the two scenarios. Never sum them across repeated planning cycles as realized savings.
 
+### When a room stops warming
+
+Under **Reconfigure → Edit learning options only**, enable fan assistance with native heating. Choose a lower and upper percentage and local daytime hours. Defaults are 20–40% and 08:00–20:00. Both fan options start off. Only unambiguous percentage labels advertised by the device qualify. Auto and named speeds stay untouched.
+
+For example, the room remains below 21.5 °C with the indoor unit already set to 24 °C. After 15 minutes of steady settings and about ten minutes of stalled readings, ClimatIQ can try 20% → 40% while keeping the target fixed. It requests the original speed after 15 minutes or earlier on recovery, failed room data, a noise complaint or possible defrost. A gain under 0.05 K delays the next assist for six hours. Manual changes take precedence. Check the actual speed after a communication failure or before disabling control, as restoration requires a confirmed change and a working connection.
+
+**Optional learning trials** use up to 5% of eligible running time per outdoor unit. The first 15-minute trial needs five hours of credit-earning operation. One indoor unit must be heating alone with fresh outdoor temperature and measured system power. The room must be stable in the lower half of its comfort band with at least 0.25 K of margin on either side. Each trial compares 15 minutes before, 15 minutes at the next speed and 15 minutes after returning. These comparisons cannot establish causation or guarantee savings. Missing data, changed conditions or user intervention invalidate the comparison. Delayed returns count against the budget.
+
+See the room sensor's `fan_decision` attribute for the reason, device readback, previous assistance and learning budget. A negative result blocks the same combination of room, speed pair, target and outdoor temperature bin. Positive results also retire that trial. Uncertain results require more observation before a retry.
+
 ### Planned features
 
 | Feature | Intended use |
 | --- | --- |
 | Heating schedules | Optimize longer sequences of heating and recovery across multiple active indoor units. |
 | Adaptive comfort and schedules | Learn time-of-day preferences and plan recovery after night setbacks or holidays within user limits. |
-| Equipment control | Coordinate fan speeds, automatic shutoff and indoor unit selection. |
+| Equipment control | Coordinate automatic shutoff and indoor unit selection. |
 
 ## How much electricity does heating take?
 
@@ -177,9 +189,9 @@ If an indoor unit initially reports no target during setup, ClimatIQ blocks comm
 
 ### What if the room sensor stops reporting?
 
-Native heating needs a separate room sensor. An invalid, missing or more than five-minute-old reading blocks ordinary adjustments. Repeated identical reports are normal in a steady room. ClimatIQ only flags a possible freeze with sustained heating demand and a sustained rise in the indoor unit’s own reading. Without independent evidence a frozen reading may go undetected.
+Native heating needs a separate room sensor. When a previously valid temperature stops updating, the controller shows **Holding** from five to fifteen minutes after the last report. It keeps existing heat and defers failure rollback. It never counts silence as another measurement, raises output or starts a unit using the old value. An unavailable or suspect sensor gets no grace period. Repeated identical reports are normal in a steady room. ClimatIQ only flags a possible freeze with sustained heating demand and a sustained rise in the indoor unit’s own reading. Without independent evidence a frozen reading may go undetected.
 
-After five more minutes of failure, the controller can reverse its own confirmed increases above the room band one step at a time. This requires an unchanged device, a working app and permission to control the unit. It stops at the original target or the room band. Manual changes, loss of device availability or a restart invalidate ownership of the increase. **The device can continue heating at its last setting.** The internal sensor never silently replaces the external one.
+Once the sensor has failed for five minutes and any hold has expired, the controller can reverse its own confirmed increases above the room band one step at a time. This requires an unchanged device, a working app and permission to control the unit. It stops at the original target or the room band. Manual changes, loss of device availability or a restart invalidate ownership of the increase. **The device can continue heating at its last setting.** The internal sensor never silently replaces the external one.
 
 In the learning options, **adaptive range** can restrict the additional range further. Each direction requires independent evidence from at least three days. A direction without evidence gets zero extra range. Historical observations show how settings and temperatures coincided. They cannot establish optimal settings or grant control.
 
@@ -201,7 +213,7 @@ Start by checking the readings and recording comfort feedback. Feedback stays in
 4. Disable all other writers. Choose **Native**, review the device list, start permissions and enable signal, then confirm. ClimatIQ blocks heating if a unit is cooling or has an unknown operating mode. It cannot detect every third-party automation.
 5. Check the first readback. To stop, switch back to **Shadow** before restoring the previous controller. This clears start permissions and leaves the current device settings in place.
 
-ClimatIQ selects one adjustment per outdoor unit every 15 minutes at most. A start needs at least five minutes of sustained cold without recovery. If needed, Home Assistant first sets a target near the middle of the comfort band while the unit is off. Only a matching readback and renewed demand permit the second call to switch to Heat. A shared room sensor cannot start another unit while one using that sensor is heating. ClimatIQ does not switch units off automatically or select fan speeds. Devices that cannot confirm a setpoint while off may need a manual start.
+ClimatIQ selects one adjustment per outdoor unit every 15 minutes at most. A start needs at least five minutes of sustained cold without recovery. If needed, Home Assistant first sets a target near the middle of the comfort band while the unit is off. Only a matching readback and renewed demand permit the second call to switch to Heat. A shared room sensor cannot start another unit while one using that sensor is heating. ClimatIQ does not switch units off automatically. Devices that cannot confirm a setpoint while off may need a manual start.
 
 ### Follow the planner
 

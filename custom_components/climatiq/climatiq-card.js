@@ -35,7 +35,7 @@
       shadow: "Schattenregelung", shadowWaiting: "Wartet auf Messwerte", shadowBlocked: "Gesperrt",
       shadowHold: "Sollwert halten", shadowProposed: "Änderung vorgeschlagen", shadowUnavailable: "Nicht verfügbar",
       shadowTarget: "Vorschau-Sollwert", shadowNote: "Nur Vorschau. Der echte Gerätesollwert bleibt unverändert.",
-      automationBlocked: "Gesperrt", active: "Aktiv", automationUnknown: "Unbekannt", until: "bis",
+      automationBlocked: "Gesperrt", holding: "Halten · warte auf Temperatur", active: "Aktiv", automationUnknown: "Unbekannt", until: "bis",
       resume: "Zurück zur Automatik", resumed: "Rückgabe an die Automatik bestätigt.",
       resumeFailed: "Rückgabe nicht bestätigt. Bitte Status prüfen und erneut versuchen."
     },
@@ -70,7 +70,7 @@
       shadow: "Shadow control", shadowWaiting: "Waiting for readings", shadowBlocked: "Blocked",
       shadowHold: "Hold setpoint", shadowProposed: "Change proposed", shadowUnavailable: "Unavailable",
       shadowTarget: "Preview setpoint", shadowNote: "Preview only. The actual device setpoint remains unchanged.",
-      automationBlocked: "Blocked", active: "Active", automationUnknown: "Unknown", until: "until",
+      automationBlocked: "Blocked", holding: "Holding · awaiting temperature", active: "Active", automationUnknown: "Unknown", until: "until",
       resume: "Return to automation", resumed: "Return to automation confirmed.",
       resumeFailed: "Return not confirmed. Check the status and try again."
     }
@@ -413,7 +413,7 @@
         model.attrs.preview_reason === "mode_conflict" ? labels.conflict : labels.noPreview;
       set("preview", labels.preview + ": " + forecast);
       const stateLabel = automation === "blocked" ? labels.automationBlocked :
-        (["disconnected", "paused", "active"].includes(automation)
+        (["disconnected", "paused", "active", "holding"].includes(automation)
           ? labels[automation] : labels.automationUnknown);
       const pause = model.attrs.pause_until;
       const validPause = typeof pause === "string" && /^\d{4}-\d{2}-\d{2}T/.test(pause) && Number.isFinite(Date.parse(pause));

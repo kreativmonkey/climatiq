@@ -1,4 +1,4 @@
-# ClimatIQ · 0.7.0
+# ClimatIQ · 0.8.0
 
 Follow heating proposals and device reports in the app log. Automatic heating starts require an explicit selection in the integration. Update the app before the integration. Existing clients can keep sending their original requests.
 
@@ -63,3 +63,8 @@ When health advertises `heat_start: true`, the caller may set `allow_heat_start:
 `POST /v1/economy` compares equivalent heating now and at first predicted demand. The adapter sends up to eight 15-minute slots, export compensation and anonymous room readings, forecast temperatures, electrical load and cooling rates. No entity IDs leave HA. Decisions include estimated costs in EUR, signed electrical energy difference in kWh and a reason. The model uses a bounded temperature-lift approximation and a retention factor derived from room cooling. A 1 kW normalized calculation can never authorize an advance.
 
 `POST /v1/control` accepts an optional `economic_step` of `advance` or `return` after adapter checks. It independently verifies the half-degree step, operating mode, samples and limits. It handles regular commands and safety rollback first. Only the HA adapter can relay a step and verify its ownership and readback. The app log distinguishes comparisons, proposals and readbacks.
+
+
+## Fan decisions
+
+With native fan control enabled, the integration can ask `POST /v1/fan` to check a stalled room or a separately authorized learning opportunity. The request contains only temperatures, relative sample ages and permitted actions. The app logs `assist`, `explore` or `hold`. These messages describe advice. The integration checks the local limits, selects the adjacent supported percentage, monitors device confirmation and requests a return. See `fan_decision` on the room sensor for the outcome. A manual change cancels automatic restoration. Wait for the previous speed before disabling the feature.

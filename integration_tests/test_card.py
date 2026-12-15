@@ -241,6 +241,11 @@ def test_automation_states_and_resume(page, language):
         assert not page.locator("#resume").is_visible()
         page.evaluate("card.shadowRoot.getElementById('resume').click()")
     assert page.evaluate("calls") == []
+    automation(page, "holding")
+    expect(page.locator("#automation")).to_contain_text(
+        "Halten" if language == "de" else "Holding"
+    )
+    assert not page.locator("#resume").is_visible()
     automation(page, "paused", None)
     assert page.locator("#resume").get_attribute("aria-disabled") == "true"
     page.evaluate("card.shadowRoot.getElementById('resume').click()")

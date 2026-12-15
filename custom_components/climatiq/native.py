@@ -20,6 +20,7 @@ from homeassistant.util import dt as dt_util
 from . import DOMAIN
 from .api import BackendError, control
 from .economic import economic_step_valid
+from .fan_control import FanControl
 
 _LOGGER = logging.getLogger(__name__)
 INTERVAL = timedelta(minutes=15)
@@ -112,6 +113,21 @@ def _valid_settings(value):
     )
 
 
+def _valid_fan_step(step, settings):
+    return (
+        isinstance(step, dict)
+        and _valid_settings(settings)
+        and settings[0] == "heat"
+        and _finite(settings[1])
+        and isinstance(settings[2], str)
+        and step.get("action") in ("assist", "explore")
+        and isinstance(step.get("before"), str)
+        and step["before"] != settings[2]
+        and _finite(step.get("room_c"))
+        and (step["action"] != "explore" or isinstance(step.get("key"), str))
+    )
+
+
 def _valid_restored(data):
     if (
         not isinstance(data, dict)
@@ -150,7 +166,33 @@ def _valid_restored(data):
         for entity, value in held.items()
     ):
         return False
+    owned = data.get("fan_owned")
+    if owned is not None and (
+        not isinstance(owned, dict)
+        or not _climate_id(owned.get("entity"))
+        or not _finite(owned.get("at"))
+        or not _valid_fan_step(owned, owned.get("settings"))
+        or owned["settings"] != data["observed"].get(owned["entity"])
+    ):
+        return False
     pending = data["pending"]
+    if isinstance(pending, dict) and "fan" in pending:
+        step = pending["fan"]
+        settings = pending.get("settings")
+        if step == {"action": "return"}:
+            if (
+                not owned
+                or owned["entity"] != pending.get("entity")
+                or settings != [*owned["settings"][:2], owned["before"]]
+            ):
+                return False
+        elif (
+            owned
+            or not _valid_fan_step(step, settings)
+            or data["observed"].get(pending.get("entity"))
+            != [*settings[:2], step["before"]]
+        ):
+            return False
     return pending is None or (
         isinstance(pending, dict)
         and {"entity", "settings", "expires"} <= pending.keys()
@@ -507,8 +549,10 @@ class NativeControl:
         self.online = False
         self.allowed = set()
         self.suspect = set()
+        self.holding = set()
         self.restoring = {}
         # A new controller instance has no continuous proof of ownership.
+        self.fan = FanControl(self)
         self.economics = []
         self.economic_status = {}
         self.advance = None
@@ -543,6 +587,10 @@ class NativeControl:
         pending = self.data["pending"]
         if pending and pending["entity"] not in self.devices:
             self.data["pending"] = None
+        owned = self.data.get("fan_owned")
+        if owned and owned["entity"] not in self.devices:
+            self.fan.observe(owned["entity"], None, None, False, dt_util.utcnow())
+            await self._save()
         now = dt_util.utcnow()
         # Climate integrations can publish partial state during startup. Only
         # defer comparison after a missing target, never a complete change or
@@ -650,7 +698,17 @@ class NativeControl:
         if settings is None and not expired:
             self.boosts.pop(entity, None)
             return False
-        if expected and (expired or settings != old or settings == pending["settings"]):
+        fan_command = expected and "fan" in pending
+        acknowledged = expected and not expired and settings == pending["settings"]
+        if expired or acknowledged or (settings is not None and settings != old):
+            self.fan.observe(
+                entity, settings, pending if expected else None, acknowledged, now
+            )
+        if (
+            expected
+            and not fan_command
+            and (expired or settings != old or settings == pending["settings"])
+        ):
             confirmed = not expired and settings == pending["settings"]
             self.data.setdefault("readback", {})[entity] = {
                 "requested_c": pending["settings"][1],
@@ -682,7 +740,11 @@ class NativeControl:
         if expected and not expired and settings == pending["settings"]:
             # Only unwind acknowledged increases made in this session. A
             # user's already elevated starting target is the immutable floor.
-            if (
+            if fan_command:
+                # Carry a confirmed temperature floor across our own fan change.
+                if entity in self.boosts and self.boosts[entity][1] == old:
+                    self.boosts[entity] = (self.boosts[entity][0], settings.copy())
+            elif (
                 self.running
                 and old
                 and settings[0] == old[0] == "heat"
@@ -754,6 +816,28 @@ class NativeControl:
     def status(self, entity):
         if not self.running or not self.online or not self._compatible():
             return "disconnected", None
+        if (
+            entity in self.holding
+            and entity not in self.restoring
+            and not self.data["pending"]
+        ):
+            state = self.hass.states.get(entity)
+            if (
+                state
+                and (
+                    state.state == "heat"
+                    or (
+                        state.state == "off"
+                        and entity in self.entry.data.get("automatic_heat", [])
+                    )
+                )
+                and all(
+                    (s := self.hass.states.get(e)) and s.state in ("off", "heat")
+                    for e in self.devices
+                )
+            ):
+                until = self._paused(entity)
+                return ("paused", until) if until else ("holding", None)
         if entity not in self.allowed or self.data["pending"]:
             return "blocked", None
         until = self._paused(entity)
@@ -820,6 +904,7 @@ class NativeControl:
         # override a handoff, or use an unconfirmed target as a baseline.
         if (
             not owned
+            or entity in self.holding
             or now - failed < timedelta(minutes=5)
             or self._paused(entity)
             or not device
@@ -905,7 +990,9 @@ class NativeControl:
 
     async def cycle(self, profiles, outdoor, snapshot):
         self.economic_status = {}
+        self.fan.diagnostics = {}
         if not self.running or not self._compatible() or snapshot != self.snapshot():
+            self.fan.stable.clear()
             self.online = False
             return
         async with self.lock:
@@ -1004,42 +1091,64 @@ class NativeControl:
                 self.online = False
                 return
             self.online = True
-            if command is None:
-                return
-            index = command["index"]
-            rollback = index in rollbacks
-            action = units[index].get("economic_step")
-            economic = bool(action and not _safe_step(units[index], command))
-            if economic and (
-                "hvac_mode" in command
-                or command["from_c"] != profiles[index]["setpoint_c"]
-                or command["to_c"] - command["from_c"]
-                != (0.5 if action == "advance" else -0.5)
-                or not economic_step_valid(units[index], action)
-                or (
-                    action == "return"
-                    and (not self.advance or self.advance[0] != self.devices[index])
-                )
-            ):
-                self.online = False
-                _LOGGER.warning("Rejected invalid economic heating step")
-                return
-            if (
-                rollback
-                and (
+            if command is not None:
+                index = command["index"]
+                rollback = index in rollbacks
+                action = units[index].get("economic_step")
+                economic = bool(action and not _safe_step(units[index], command))
+                if economic and (
                     "hvac_mode" in command
                     or command["from_c"] != profiles[index]["setpoint_c"]
-                    or command["to_c"] != rollbacks[index]
-                    or self._rollback(index, profiles[index], dt_util.utcnow())
-                    != rollbacks[index]
-                )
-            ) or (
-                not rollback and not economic and not _safe_step(units[index], command)
+                    or command["to_c"] - command["from_c"]
+                    != (0.5 if action == "advance" else -0.5)
+                    or not economic_step_valid(units[index], action)
+                    or (
+                        action == "return"
+                        and (not self.advance or self.advance[0] != self.devices[index])
+                    )
+                ):
+                    self.online = False
+                    _LOGGER.warning("Rejected invalid economic heating step")
+                    return
+                if (
+                    rollback
+                    and (
+                        "hvac_mode" in command
+                        or command["from_c"] != profiles[index]["setpoint_c"]
+                        or command["to_c"] != rollbacks[index]
+                        or self._rollback(index, profiles[index], dt_util.utcnow())
+                        != rollbacks[index]
+                    )
+                ) or (
+                    not rollback
+                    and not economic
+                    and not _safe_step(units[index], command)
+                ):
+                    self.online = False
+                    _LOGGER.warning(
+                        "Rejected a heating command outside the configured profile"
+                    )
+                    return
+            if await self.fan.cycle(
+                profiles,
+                now,
+                snapshot,
+                command,
+                waiting,
+                bool(
+                    rollbacks
+                    or continuation
+                    or any(u.get("economic_step") for u in units)
+                ),
             ):
-                self.online = False
-                _LOGGER.warning(
-                    "Rejected a heating command outside the configured profile"
-                )
+                return
+            if (
+                snapshot != self.snapshot()
+                or not self.running
+                or not self._compatible()
+            ):
+                return
+            if command is None:
                 return
             entity = self.devices[index]
             if self._paused(entity) or self.data["pending"] is not None:

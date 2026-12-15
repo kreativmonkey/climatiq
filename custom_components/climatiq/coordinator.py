@@ -135,6 +135,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         self.input_quality = {}
         self.suspect = set()
         self.frozen_at = {}
+        self.last_good_room = {}
         self.optional_age = entry.data.get("optional_max_age_s", OPTIONAL_MAX_AGE)
         super().__init__(
             hass,
@@ -149,7 +150,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         )
 
     def _observe_plant(self, config, now, rate, payload):
-        """One observation per outdoor unit. No inferred value enters control."""
+        """One observation per outdoor unit. Possible defrost or idle can veto a fan increase."""
 
         def source(key):
             entity = config.get(key)
@@ -232,6 +233,10 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             ):
                 samples.clear()
             samples.append((source.last_reported, room["room_c"]))
+        elif source.last_reported == samples[-1][0]:
+            # HA can publish a corrected value at the same instant. Replace
+            # that point without fabricating a second trend observation.
+            samples[-1] = (source.last_reported, room["room_c"])
         scale = self.hass.config.units.temperature_unit
 
         def temperature(key):
@@ -307,6 +312,33 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         if key in self.suspect:
             self.frozen_at.setdefault(key, now)
             quality.update(status="suspect", weight=0.0, reason="frozen_with_response")
+
+        # A silent temperature channel can coexist with a healthy device.
+        # Preserve its original timestamp. Only carry a report seen while
+        # fresh in this session, never infer a report from another channel.
+        if (
+            source
+            and source.attributes.get("unit_of_measurement") == "°C"
+            and not source.attributes.get("restored")
+            and not source.attributes.get("assumed_state")
+            and quality["status"] in ("fresh", "stable", "late")
+            and 5 <= float(source.state) <= 35
+        ):
+            self.last_good_room[key] = (source.last_reported, source.state)
+        elif (
+            source
+            and quality["status"] == "stale"
+            and (now - source.last_reported).total_seconds() <= 900
+            and self.last_good_room.get(key) == (source.last_reported, source.state)
+        ):
+            quality.update(
+                status="holding",
+                reason="awaiting_temperature_report",
+                hold_until_age_s=900,
+                weight=0.0,
+            )
+        else:
+            self.last_good_room.pop(key, None)
 
     def _optional(self, source, now, kind):
         if not source:
@@ -497,6 +529,9 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     self.samples[unit["climate"]].clear()
             if isinstance(self.native, NativeControl):
                 self.native.suspect = self.suspect.copy()
+                self.native.holding = {
+                    k for k, q in self.room_quality.items() if q["status"] == "holding"
+                }
         if self.guard and self.guard.sources:
             if self.guard.supported is None:
                 try:
@@ -581,8 +616,32 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     "control_enabled": config.get("economic_control") is True
                     and bool(self.native),
                 }
+        if self.estimator is not None:
+            try:
+                self.activity = self._observe_plant(
+                    config, dt_util.utcnow(), rate, payload
+                )
+            except Exception:
+                _LOGGER.exception("Plant observation failed")
+                self.activity = {}
+                self.estimator = PlantEstimator(
+                    short_cycle_minutes=config.get("short_cycle_minutes", 10)
+                )
         if isinstance(self.native, NativeControl):
             self.native.economics = economics
+            if config.get("fan_control") is True:
+                fan = self.native.fan
+                current = dt_util.utcnow()
+                fan.watts = _thermal_reading(
+                    self.hass, config.get("power_sensor"), current, "power", 75
+                )
+                fan.outdoor = _thermal_reading(
+                    self.hass, config.get("outdoor_temperature"), current, "temperature"
+                )
+                fan.inhibited = (
+                    self.activity.get("defrost_state") in ("possible", "active")
+                    or self.activity.get("compressor_state") == "idle"
+                )
         if self.shadow:
             decisions = await shadow_assessment(
                 self.hass, config, profiles, payload["outdoor_c"], snapshot
@@ -621,6 +680,13 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     room["economic_decision"]["relay"] = (
                         self.native.economic_status.get(unit["climate"], "idle")
                     )
+                if (
+                    isinstance(self.native, NativeControl)
+                    and config.get("fan_control") is True
+                ):
+                    room["fan_decision"] = self.native.fan.diagnostics.get(
+                        unit["climate"], {"reason": "blocked"}
+                    )
                 room["control_step_c"] = profile["step_c"]
                 room["automation_state"], room["pause_until"] = self.native.status(
                     unit["climate"]
@@ -632,15 +698,4 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 if "economic_decision" in room
             ][:16]
         await self.learning.save()
-        if self.estimator is not None:
-            try:
-                self.activity = self._observe_plant(
-                    config, dt_util.utcnow(), rate, payload
-                )
-            except Exception:
-                _LOGGER.exception("Plant observation failed")
-                self.activity = {}
-                self.estimator = PlantEstimator(
-                    short_cycle_minutes=config.get("short_cycle_minutes", 10)
-                )
         return results

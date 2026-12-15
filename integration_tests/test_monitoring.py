@@ -26,6 +26,7 @@ def entry():
 
 async def test_monitoring_ignores_restart_and_counts_bounded_intervals(
     hass: HomeAssistant,
+    freezer,
 ):
     config_entry = entry()
     config_entry.add_to_hass(hass)
@@ -38,7 +39,7 @@ async def test_monitoring_ignores_restart_and_counts_bounded_intervals(
     hass.states.async_set("binary_sensor.compressor", "off")
     hass.states.async_set("binary_sensor.compressor", "on")
     await hass.async_block_till_done()
-    monitor.data.compressor_on_since -= timedelta(minutes=5)
+    freezer.tick(timedelta(minutes=5))
     hass.states.async_set("binary_sensor.compressor", "off")
     await hass.async_block_till_done()
     assert monitor.data.starts == 1
@@ -48,6 +49,7 @@ async def test_monitoring_ignores_restart_and_counts_bounded_intervals(
 
 async def test_monitoring_defrost_and_frequency_are_optional_values(
     hass: HomeAssistant,
+    freezer,
 ):
     config_entry = entry()
     config_entry.add_to_hass(hass)
@@ -61,7 +63,7 @@ async def test_monitoring_defrost_and_frequency_are_optional_values(
     await monitor.async_start()
     hass.states.async_set("binary_sensor.defrost", "on")
     await hass.async_block_till_done()
-    monitor.data.defrost_on_since -= timedelta(minutes=3)
+    freezer.tick(timedelta(minutes=3))
     hass.states.async_set("binary_sensor.defrost", "off")
     await hass.async_block_till_done()
     assert monitor.data.defrost_s == pytest.approx(180)
@@ -70,6 +72,7 @@ async def test_monitoring_defrost_and_frequency_are_optional_values(
 
 async def test_monitoring_does_not_integrate_unavailable_gap_or_fake_start(
     hass: HomeAssistant,
+    freezer,
 ):
     config_entry = entry()
     config_entry.add_to_hass(hass)
@@ -82,7 +85,7 @@ async def test_monitoring_does_not_integrate_unavailable_gap_or_fake_start(
     measured = monitor.data.runtime_s
     hass.states.async_set("binary_sensor.compressor", "on")
     await hass.async_block_till_done()
-    monitor.data.compressor_on_since -= timedelta(minutes=5)
+    freezer.tick(timedelta(minutes=5))
     hass.states.async_set("binary_sensor.compressor", "off")
     await hass.async_block_till_done()
     assert monitor.data.starts == 0

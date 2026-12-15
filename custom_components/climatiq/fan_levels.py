@@ -17,7 +17,7 @@ def _percent(label):
     return value if 1 <= value <= 100 else None
 
 
-def next_level(modes, current, ceiling):
+def next_level(modes, current, ceiling, floor=1):
     """Return the adjacent explicit percent label, preserving its spelling.
 
     ceiling is a finite numeric percentage (int/float, not bool). Current must
@@ -29,7 +29,8 @@ def next_level(modes, current, ceiling):
         not isinstance(modes, Sequence)
         or isinstance(modes, (str, bytes))
         or type(ceiling) not in (int, float)
-        or not 1 <= ceiling <= 100
+        or type(floor) not in (int, float)
+        or not 1 <= floor <= ceiling <= 100
         or not math.isfinite(ceiling)
         or _percent(current) is None
     ):
@@ -40,7 +41,7 @@ def next_level(modes, current, ceiling):
         if value is not None:
             levels.setdefault(value, []).append(mode)
     value = _percent(current)
-    if levels.get(value) != [current]:
+    if value < floor or levels.get(value) != [current]:
         return None
     higher = sorted(level for level in levels if level > value)
     if not higher:

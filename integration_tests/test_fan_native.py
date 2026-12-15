@@ -223,6 +223,11 @@ async def test_assist_returns_immediately_when_evidence_ends(
             ROOM, "21.8" if reason == "comfort" else "unavailable", ROOM_ATTRS
         )
     await refresh(hass, entry)
+    if reason == "stale":
+        assert writes == [UP]
+        assert entry.runtime_data.native.status(CLIMATE) == ("holding", None)
+        freezer.tick(timedelta(seconds=600))
+        await refresh(hass, entry)
     assert writes == [UP, DOWN]
     await echo(hass, entry, "20%")
     assert CLIMATE not in entry.runtime_data.native.data["paused"]

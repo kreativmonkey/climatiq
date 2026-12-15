@@ -1,5 +1,5 @@
 name: ClimatIQ
-version: "0.7.0"
+version: "0.8.0"
 slug: climatiq
 description: Local comfort monitoring, heating planner and command validation
 arch:

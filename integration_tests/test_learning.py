@@ -152,3 +152,57 @@ async def test_learning_breaks_windows_on_conflicts(hass, plant):
     with patch.object(learner.storage, "async_save", side_effect=OSError):
         await learner.save(force=True)
     assert learner.diagnostics(CLIMATE, None)["thermal_storage"] == "unavailable"
+
+
+async def test_silent_channel_holds_without_inventing_reports(hass, plant, freezer):
+    entry, writes, requests = plant
+    hass.states.async_set(ROOM, "19", {"unit_of_measurement": "°C"})
+    await refresh(hass, entry)
+    coordinator = entry.runtime_data
+    samples = list(coordinator.samples[CLIMATE])
+    for seconds in (301, 479, 120):
+        freezer.tick(timedelta(seconds=seconds))
+        await refresh(hass, entry)
+        quality = coordinator.room_quality[CLIMATE]
+        assert quality["status"] == "holding" and quality["weight"] == 0
+        assert coordinator.native.status(CLIMATE) == ("holding", None)
+        assert list(coordinator.samples[CLIMATE]) == samples
+        assert requests[-1]["units"][0]["blocked"]
+        assert not writes
+    freezer.tick(timedelta(seconds=1))
+    await refresh(hass, entry)
+    assert coordinator.room_quality[CLIMATE]["status"] == "stale"
+    assert coordinator.native.status(CLIMATE) == ("blocked", None)
+    hass.states.async_set(ROOM, "19", {"unit_of_measurement": "°C"})
+    await refresh(hass, entry)
+    assert coordinator.native.status(CLIMATE) == ("active", None)
+    assert not writes
+
+
+@pytest.mark.parametrize(
+    "plant", [{"min_c": 21.5, "max_c": 22.5, "setpoint_margin_c": 2}], indirect=True
+)
+async def test_grace_defers_failure_rollback_only_until_15_minutes(
+    hass, plant, freezer
+):
+    entry, writes, requests = plant
+    for _ in range(10):
+        freezer.tick(timedelta(minutes=2))
+        hass.states.async_set(ROOM, "21.2", {"unit_of_measurement": "°C"})
+        await refresh(hass, entry)
+        if writes:
+            break
+    assert writes[-1]["temperature"] == 23.5
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23.5})
+    await hass.async_block_till_done()
+    for _ in range(5):
+        freezer.tick(timedelta(minutes=3))
+        await refresh(hass, entry)
+    assert len(writes) == 1 and entry.runtime_data.native.status(CLIMATE) == (
+        "holding",
+        None,
+    )
+    freezer.tick(timedelta(seconds=1))
+    await refresh(hass, entry)
+    assert writes[-1]["temperature"] == 23
+    assert requests[-1]["units"][0]["rollback_c"] == 23

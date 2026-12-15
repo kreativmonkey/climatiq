@@ -152,3 +152,18 @@ async def preview(hass, url, payload):
         ):
             raise BackendError
     return units
+
+
+async def fan_plan(hass, url, payload):
+    """The app can select an offered action, never an entity or a speed."""
+    data = await _request(hass, url, "fan", payload)
+    if (
+        not isinstance(data, dict)
+        or set(data) != {"action", "reason"}
+        or data["action"] not in ("hold", "assist", "explore")
+        or (data["action"] != "hold" and payload[data["action"]] is not True)
+        or not isinstance(data["reason"], str)
+        or not 1 <= len(data["reason"]) <= 64
+    ):
+        raise BackendError
+    return data["action"]
