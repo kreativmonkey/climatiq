@@ -25,6 +25,14 @@ ECONOMIC_OPTIONS = {
     "base_load_kw": 4.5,
     "export_eur_kwh": 0.08,
 }
+FAN_OPTIONS = {
+    "fan_control": True,
+    "fan_exploration": True,
+    "fan_min_percent": 15,
+    "fan_max_percent": 55,
+    "fan_start_hour": 7,
+    "fan_end_hour": 22,
+}
 
 
 @pytest.fixture
@@ -120,6 +128,15 @@ async def test_defaults_selectors_and_no_implicit_opt_in(hass, learning_plant):
     assert schema["base_load_kw"].config["max"] == 100
     assert schema["export_eur_kwh"].config["max"] == 5
     assert schema["fixed_eur_kwh"].config["max"] == 5
+    assert next(key for key in schema if key == "fan_control").default() is False
+    assert next(key for key in schema if key == "fan_exploration").default() is False
+    assert schema["fan_max_percent"].config["min"] == 20
+    assert schema["fan_max_percent"].config["max"] == 100
+    assert schema["fan_min_percent"].config["min"] == 1
+    assert schema["fan_min_percent"].config["max"] == 99
+    assert next(key for key in schema if key == "fan_max_percent").default() == 40
+    assert next(key for key in schema if key == "fan_start_hour").default() == 8
+    assert next(key for key in schema if key == "fan_end_hour").default() == 20
     assert entry.data == before
     await save(hass, result, {})
     assert dict(entry.data) == {
@@ -128,6 +145,72 @@ async def test_defaults_selectors_and_no_implicit_opt_in(hass, learning_plant):
         "adaptive_range": False,
     }
     assert writes == []
+
+
+async def test_fan_options_are_independent_and_preserve_normal_configuration(
+    hass, learning_plant
+):
+    entry, result, writes = learning_plant
+    before = deepcopy(dict(entry.data))
+    await save(hass, await open_learning(hass, result), FAN_OPTIONS)
+    assert dict(entry.data) == {
+        **before,
+        "optional_max_age_s": 600,
+        "adaptive_range": False,
+        **FAN_OPTIONS,
+    }
+    assert entry.data["native_control"] is True
+    result = await open_learning(hass, await reopen(hass, entry))
+    await save(
+        hass,
+        result,
+        {
+            "fan_control": False,
+            "fan_exploration": False,
+            "fan_max_percent": None,
+            "fan_min_percent": None,
+            "fan_start_hour": None,
+            "fan_end_hour": None,
+        },
+    )
+    assert not set(FAN_OPTIONS).intersection(entry.data)
+    assert entry.data["native_control"] is True
+    assert writes == []
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"fan_exploration": True},
+        {"fan_max_percent": 19},
+        {"fan_max_percent": 101},
+        {"fan_min_percent": 0},
+        {"fan_min_percent": 100},
+        {"fan_max_percent": 40.0},
+        {"fan_start_hour": -1},
+        {"fan_start_hour": 24},
+        {"fan_end_hour": 0},
+        {"fan_end_hour": 25},
+        {"fan_start_hour": 20, "fan_end_hour": 20},
+        {"fan_start_hour": 21, "fan_end_hour": 20},
+        {"fan_min_percent": 40, "fan_max_percent": 40},
+        {"fan_control": 1},
+        {"fan_exploration": 1},
+    ],
+)
+async def test_bad_fan_options_never_change_entry(hass, learning_plant, values):
+    entry, result, _ = learning_plant
+    before = deepcopy(dict(entry.data))
+    result = await open_learning(hass, result)
+    try:
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], values
+        )
+    except InvalidData:
+        pass
+    else:
+        assert result["errors"]
+    assert entry.data == before
 
 
 async def test_economic_options_save_and_clear_without_changing_permissions(

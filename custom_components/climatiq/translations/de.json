@@ -152,7 +152,13 @@
           "economic_control": "Wirtschaftliche Heizentscheidungen erlauben (explizite Zustimmung)",
           "base_load_kw": "Hausgrundlast ohne Heizung (kW, optional)",
           "export_eur_kwh": "Einspeisevergütung (€/kWh, optional)",
-          "fixed_eur_kwh": "Fester Stromtarif (€/kWh, optional)"
+          "fixed_eur_kwh": "Fester Stromtarif (€/kWh, optional)",
+          "fan_control": "Lüfterregelung bei Heizstillstand erlauben (explizite Zustimmung)",
+          "fan_exploration": "Lernversuche der Lüfterregelung erlauben (separate Zustimmung)",
+          "fan_max_percent": "Maximale Lüfterleistung (%)",
+          "fan_min_percent": "Minimale Lüfterleistung (%)",
+          "fan_start_hour": "Startstunde des Lüfterzeitfensters (einschließlich)",
+          "fan_end_hour": "Endstunde des Lüfterzeitfensters (ausschließlich)"
         },
         "data_description": {
           "adaptive_range": "Nur Empfehlungen aus bestätigten stabilen Daten innerhalb der aktuellen Raumgrenzen. Keine Erhöhung bestehender Maxima und keine Änderung von Startfreigaben oder Handpausen.",
@@ -160,7 +166,13 @@
           "economic_control": "Aus bedeutet nur wirtschaftlich vergleichen. Ein bedeutet eine gesonderte ausdrückliche Zustimmung für einen früheren Heizschritt, während das Gerät bereits heizt und die Raumtemperatur innerhalb der Komfortgrenzen liegt.",
           "base_load_kw": "Hauslast ohne die AC-Heizung von 0 bis 100 kW. Leer lassen, um PV-Überschussprognosen zu deaktivieren.",
           "export_eur_kwh": "Vergütung für eingespeiste PV-Energie von 0 bis 5 €/kWh. Leer lassen, um Einspeiseprognosen zu deaktivieren.",
-          "fixed_eur_kwh": "Konstanter Tarif von 0 bis 5 €/kWh. Nur verwenden, wenn kein dynamischer Strompreis konfiguriert ist."
+          "fixed_eur_kwh": "Konstanter Tarif von 0 bis 5 €/kWh. Nur verwenden, wenn kein dynamischer Strompreis konfiguriert ist.",
+          "fan_control": "Erlaubt die konfigurierte Lüfterleistung, wenn das Innengerät beim Heizen stillsteht. Vor dem Deaktivieren auf die Rückstellung ausstehender Lüfterwerte warten.",
+          "fan_exploration": "Erlaubt separat Lernversuche, begrenzt auf höchstens 5 % geeigneter Laufzeit. Erfordert die Lüfterregelung.",
+          "fan_max_percent": "Ganzzahlig 20 bis 100 Prozent, Standard 40.",
+          "fan_min_percent": "Ganzzahlig 1 bis 99 Prozent, Standard 20. Muss unter dem Maximum liegen.",
+          "fan_start_hour": "Ganzzahlig 0 bis 23, einschließlich, Standard 8.",
+          "fan_end_hour": "Ganzzahlig 1 bis 24, ausschließlich, Standard 20. Der Start muss vor dem Ende liegen."
         }
       }
     },
@@ -202,7 +214,11 @@
       "invalid_adaptive_range": "Adaptive Empfehlungen ausdrücklich ein- oder ausschalten.",
       "invalid_economic_control": "Wirtschaftliche Regelung ausdrücklich ein- oder ausschalten.",
       "invalid_economic_value": "Gib einen endlichen Wert im zulässigen wirtschaftlichen Bereich ein.",
-      "fixed_tariff_conflict": "Ein fester Tarif ist nur ohne konfigurierten dynamischen Strompreis zulässig."
+      "fixed_tariff_conflict": "Ein fester Tarif ist nur ohne konfigurierten dynamischen Strompreis zulässig.",
+      "invalid_fan_control": "Lüfterregelung ausdrücklich ein- oder ausschalten.",
+      "invalid_fan_exploration": "Lüfter-Lernversuche ausdrücklich ein- oder ausschalten.",
+      "fan_exploration_requires_control": "Lüfter-Lernversuche erfordern die Lüfterregelung.",
+      "invalid_fan_schedule": "Ganzzahlige Lüfterwerte im zulässigen Bereich eingeben; der Start muss vor dem Ende liegen."
     },
     "abort": {
       "duplicate_climate": "Ein Innengerät wurde während der Einrichtung einem anderen ClimatIQ-Eintrag zugeordnet. Starte die Einrichtung erneut.",
