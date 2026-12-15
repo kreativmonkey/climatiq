@@ -1,0 +1,111 @@
+{
+  "title": "ClimatIQ",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Anlage einrichten",
+        "description": "Wähle die Innengeräte eines gemeinsamen Außengeräts. Die Adresse einer installierten ClimatIQ-App wird bei eindeutiger Zuordnung vorgeschlagen. Die Einrichtung schaltet keine Geräte. Wähle einen Statussensor nur bei ausdrücklich aktivierter AppDaemon-Kopplung. Ohne Auswahl besteht keine Kopplung. Der Schatten-Regler ist standardmäßig aus und darf keine Geräte steuern.",
+        "data": {
+          "url": "Backend-URL",
+          "name": "Name der Anlage",
+          "climate": "Innengeräte",
+          "outdoor_temperature": "Außentemperatursensor (optional)",
+          "outdoor_humidity": "Außenfeuchtesensor (optional)",
+          "controller_status": "AppDaemon-Statussensor (optional, nur bei aktiver Kopplung)",
+          "enable_preview": "Schatten-Regler aktivieren (nur Vorschau)"
+        }
+      },
+      "room": {
+        "title": "Innengerät {current} von {total}",
+        "description": "{climate} ({entity_id}) · Prüfe den vorgeschlagenen Raumfühler. Ohne Auswahl gilt der Messwert des Innengeräts. Die Grenzen gelten für die Komfortanzeige und die optionale Heizvorschau. Bei einer Umbenennung das Gerät neu zuordnen. Beim Entfernen ignoriert ClimatIQ die übrigen Angaben.",
+        "data": {
+          "temperature": "Raumtemperatursensor (optional)",
+          "min_c": "Untere Komforttemperatur (°C)",
+          "max_c": "Obere Komforttemperatur (°C)",
+          "climate": "Innengerät (auch nach Umbenennung)",
+          "remove": "Dieses Innengerät aus der Anlage entfernen"
+        }
+      },
+      "reconfigure": {
+        "title": "Anlage anpassen",
+        "description": "Wähle nur zusätzliche Innengeräte aus. Bestehende Geräte kannst du im nächsten Schritt anpassen, nach einer Umbenennung neu zuordnen oder entfernen. Die Änderungen werden am Ende gespeichert. Der Statussensor verbindet die Anlage mit einem eingerichteten Ausführer.",
+        "data": {
+          "url": "Backend-URL",
+          "name": "Name der Anlage",
+          "outdoor_temperature": "Außentemperatursensor (optional)",
+          "outdoor_humidity": "Außenfeuchtesensor (optional)",
+          "controller_status": "AppDaemon-Statussensor (optional, nur bei aktiver Kopplung)",
+          "enable_preview": "Schatten-Regler aktivieren (nur Vorschau)",
+          "climate": "Zusätzliche Innengeräte (optional)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Verbindung zum Backend fehlgeschlagen. Prüfe die URL und die Erreichbarkeit des Backends.",
+      "invalid_url": "Gib eine gültige Backend-URL ein.",
+      "invalid_name": "Gib einen Namen für die Anlage ein.",
+      "no_units": "Wähle mindestens ein Innengerät aus.",
+      "duplicate_climate": "Jedes Innengerät darf nur einmal ausgewählt werden und noch keinem anderen ClimatIQ-Eintrag zugeordnet sein.",
+      "invalid_climate": "Wähle vorhandene Climate-Entitäten aus.",
+      "invalid_sensor": "Wähle einen passenden Sensor. Der Außenfühler kann nicht gleichzeitig als Raumfühler dienen.",
+      "invalid_range": "Gib endliche Temperaturen ein. Die untere Grenze muss kleiner als die obere sein.",
+      "invalid_controller_status": "Wähle einen vorhandenen Sensor für die ausdrücklich aktivierte AppDaemon-Kopplung oder lasse das Feld leer."
+    },
+    "abort": {
+      "duplicate_climate": "Ein Innengerät wurde während der Einrichtung einem anderen ClimatIQ-Eintrag zugeordnet. Starte die Einrichtung erneut.",
+      "reconfigure_successful": "Die Anlage wurde aktualisiert."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "comfort": {
+        "state": {
+          "below": "Zu kühl",
+          "within": "Im Komfortbereich",
+          "above": "Zu warm"
+        }
+      }
+    }
+  },
+  "services": {
+    "feedback": {
+      "name": "Komfort melden",
+      "description": "Speichert die Wahrnehmung im Raum ohne Geräteeingriff.",
+      "fields": {
+        "entity_id": {
+          "name": "Komfortsensor",
+          "description": "ClimatIQ-Sensor des Innengeräts."
+        },
+        "feedback": {
+          "name": "Rückmeldung",
+          "description": "Wie fühlt sich der Raum gerade an?"
+        }
+      }
+    },
+    "resume": {
+      "name": "Zurück zur Automatik",
+      "description": "Beendet nach Bestätigung durch den Regler nur diese Handpause.",
+      "fields": {
+        "entity_id": {
+          "name": "Komfortsensor",
+          "description": "ClimatIQ-Sensor des Innengeräts."
+        },
+        "pause_until": {
+          "name": "Pausenende",
+          "description": "Aktuellen Wert von pause_until unverändert übernehmen."
+        }
+      }
+    }
+  },
+  "selector": {
+    "comfort_feedback": {
+      "options": {
+        "too_cold": "Zu kühl",
+        "too_warm": "Zu warm",
+        "comfortable": "Angenehm",
+        "too_loud": "Zu laut",
+        "draft": "Zugluft"
+      }
+    }
+  }
+}

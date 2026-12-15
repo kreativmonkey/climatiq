@@ -1,0 +1,124 @@
+"""Read-only comfort assessment for each configured indoor unit."""
+
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.core import callback
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_interval,
+)
+from datetime import timedelta
+from collections.abc import Mapping
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
+from . import DOMAIN
+from .actions import automation
+
+
+async def async_setup_entry(hass, entry, async_add_entities):
+    sensors = [
+        ComfortSensor(entry.runtime_data, index, unit)
+        for index, unit in enumerate(entry.data["units"])
+    ]
+    current = {sensor.unique_id for sensor in sensors}
+    registry = er.async_get(hass)
+    for existing in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if (
+            existing.platform == DOMAIN
+            and existing.unique_id.startswith(f"{entry.entry_id}_comfort_")
+            and existing.unique_id not in current
+        ):
+            registry.async_remove(existing.entity_id)
+    async_add_entities(sensors)
+
+
+class ComfortSensor(CoordinatorEntity, SensorEntity):
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["below", "within", "above", "unknown"]
+    _attr_translation_key = "comfort"
+    _attr_icon = "mdi:home-thermometer-outline"
+
+    def __init__(self, coordinator, index, unit):
+        super().__init__(coordinator)
+        entry = coordinator.config_entry
+        self._index = index
+        self.unit = unit
+        self.climate = unit["climate"]
+        self.status_id = entry.data.get("controller_status")
+        self.request = self.confirmation = None
+        self._attr_unique_id = f"{entry.entry_id}_comfort_{unit.get('slot', index)}"
+        self._attr_name = f"ClimatIQ {unit['climate'].split('.')[1]} comfort"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=entry.title,
+            manufacturer="ClimatIQ",
+            model="Single-Split" if len(entry.data["units"]) == 1 else "Multi-Split",
+        )
+
+    @property
+    def native_room_c(self):
+        return self.coordinator.data[self._index]["room_c"] if self.available else None
+
+    @property
+    def automation(self):
+        status = self.hass.states.get(self.status_id) if self.status_id else None
+        return automation(status, self.entity_id, self.climate)
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        self.hass.data[DOMAIN].add(self)
+        if self.status_id:
+            self.async_on_remove(
+                async_track_state_change_event(self.hass, self.status_id, self._changed)
+            )
+            self.async_on_remove(
+                async_track_time_interval(
+                    self.hass, self._refresh_status, timedelta(seconds=30)
+                )
+            )
+
+    @callback
+    def _refresh_status(self, now):
+        self.async_write_ha_state()
+
+    @callback
+    def _changed(self, event):
+        state = event.data["new_state"]
+        ack = state.attributes.get("climatiq_ack") if state else None
+        if (
+            self.request
+            and not self.confirmation.done()
+            and isinstance(ack, Mapping)
+            and ack.get("id") == self.request["id"]
+        ):
+            accepted = ack.get("accepted")
+            self.confirmation.set_result(accepted is True or accepted == "true")
+        self.async_write_ha_state()
+
+    async def async_will_remove_from_hass(self):
+        self.hass.data[DOMAIN].discard(self)
+        if self.confirmation and not self.confirmation.done():
+            self.confirmation.set_result(False)
+        async with self.coordinator.feedback_lock:
+            await super().async_will_remove_from_hass()
+
+    @property
+    def native_value(self):
+        return self.coordinator.data[self._index]["comfort"]
+
+    @property
+    def extra_state_attributes(self):
+        result = self.coordinator.data[self._index].copy()
+        result.pop("comfort")
+        state, until = self.automation
+        return {
+            **result,
+            "climate_entity": self.climate,
+            "temperature_entity": self.unit["temperature"],
+            "automation_state": state,
+            "pause_until": until,
+            **({"climatiq_resume": self.request} if self.request else {}),
+            "system_name": self.coordinator.config_entry.title,
+            "climatiq_system": self.coordinator.config_entry.entry_id,
+        }

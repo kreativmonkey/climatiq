@@ -1,0 +1,111 @@
+{
+  "title": "ClimatIQ",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up an installation",
+        "description": "Choose the indoor units connected to one outdoor unit. A single installed ClimatIQ app is suggested automatically. Setup sends no device commands. Select a status sensor only for an explicitly activated AppDaemon connection. Leaving it empty disables coupling. The shadow controller is off by default and must not control devices.",
+        "data": {
+          "url": "Backend URL",
+          "name": "Installation name",
+          "climate": "Indoor units",
+          "outdoor_temperature": "Outdoor temperature sensor (optional)",
+          "outdoor_humidity": "Outdoor humidity sensor (optional)",
+          "controller_status": "AppDaemon status sensor (optional, active coupling only)",
+          "enable_preview": "Enable shadow controller (preview only)"
+        }
+      },
+      "room": {
+        "title": "Indoor unit {current} of {total}",
+        "description": "{climate} ({entity_id}) · Check the sensor for this room. You can change or clear a unique suggestion from the HA area. Without a sensor, the indoor unit provides the reading. These limits apply to the comfort band and optional heating preview. For existing units: enable the removal option to remove this unit; other fields are then ignored. For renamed units, change the climate entity. Comfort limits are always in °C.",
+        "data": {
+          "temperature": "Room temperature sensor (optional)",
+          "min_c": "Minimum comfortable temperature (°C)",
+          "max_c": "Maximum comfortable temperature (°C)",
+          "climate": "Indoor unit (including renamed entities)",
+          "remove": "Remove this indoor unit from the installation"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure system",
+        "description": "Existing indoor units are retained. Select only additional units here. In the next step you can remove existing units or remap their climate entity after a rename. Room sensors, comfort limits and sensor identities are retained per unit. Changes are saved only at the end. Review the backend address and outdoor sensors. Then edit the room sensor and comfort limits for each indoor unit. Select a status sensor only for an explicitly activated AppDaemon connection. Leaving it empty disables coupling. The shadow controller is off by default and must not control devices.",
+        "data": {
+          "url": "Backend URL",
+          "name": "Installation name",
+          "outdoor_temperature": "Outdoor temperature sensor (optional)",
+          "outdoor_humidity": "Outdoor humidity sensor (optional)",
+          "controller_status": "AppDaemon status sensor (optional, active coupling only)",
+          "enable_preview": "Enable shadow controller (preview only)",
+          "climate": "Additional indoor units (optional)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to the backend. Check the URL and backend availability.",
+      "invalid_url": "Enter a valid backend URL.",
+      "invalid_name": "Enter an installation name.",
+      "no_units": "Select at least one indoor unit.",
+      "duplicate_climate": "Each indoor unit may be selected only once and must not belong to another ClimatIQ entry.",
+      "invalid_climate": "Select existing climate entities.",
+      "invalid_sensor": "Select a matching sensor. The outdoor sensor cannot also be used as the room sensor.",
+      "invalid_range": "Enter finite temperatures. The minimum must be lower than the maximum.",
+      "invalid_controller_status": "Select an existing sensor for the explicitly activated AppDaemon connection, or leave this field empty."
+    },
+    "abort": {
+      "duplicate_climate": "An indoor unit was assigned to another ClimatIQ entry during setup. Start setup again.",
+      "reconfigure_successful": "The system has been updated."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "comfort": {
+        "state": {
+          "below": "Below comfort band",
+          "within": "Within comfort band",
+          "above": "Above comfort band"
+        }
+      }
+    }
+  },
+  "services": {
+    "feedback": {
+      "name": "Record comfort feedback",
+      "description": "Saves a room observation without adjusting the device.",
+      "fields": {
+        "entity_id": {
+          "name": "Comfort sensor",
+          "description": "ClimatIQ sensor for the indoor unit."
+        },
+        "feedback": {
+          "name": "Feedback",
+          "description": "How does the room feel right now?"
+        }
+      }
+    },
+    "resume": {
+      "name": "Resume automation",
+      "description": "Requests release of this manual pause and waits for confirmation.",
+      "fields": {
+        "entity_id": {
+          "name": "Comfort sensor",
+          "description": "ClimatIQ sensor for the indoor unit."
+        },
+        "pause_until": {
+          "name": "Pause end",
+          "description": "Use the exact current pause_until value."
+        }
+      }
+    }
+  },
+  "selector": {
+    "comfort_feedback": {
+      "options": {
+        "too_cold": "Too cold",
+        "too_warm": "Too warm",
+        "comfortable": "Comfortable",
+        "too_loud": "Too loud",
+        "draft": "Draft"
+      }
+    }
+  }
+}

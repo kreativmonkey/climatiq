@@ -1,10 +1,12 @@
-name: CI
+name: Legacy controller
 
 on:
   push:
     branches: [main, master, develop]
+    paths: ['climatiq/**', 'appdaemon/**', 'tests/**', 'pyproject.toml', 'requirements.txt', '.github/workflows/ci.yml']
   pull_request:
     branches: [main, master, develop]
+    paths: ['climatiq/**', 'appdaemon/**', 'tests/**', 'pyproject.toml', 'requirements.txt', '.github/workflows/ci.yml']
 
 jobs:
   test:
@@ -74,5 +76,5 @@ jobs:
 
       - name: Check code style
         run: |
-          black --check .
-          ruff check .
+          black --check climatiq/ appdaemon/ tests/
+          ruff check climatiq/ appdaemon/ tests/

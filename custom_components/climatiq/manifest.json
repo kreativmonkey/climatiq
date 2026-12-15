@@ -1,0 +1,14 @@
+{
+  "domain": "climatiq",
+  "name": "ClimatIQ",
+  "after_dependencies": ["hassio"],
+  "codeowners": ["@kreativmonkey"],
+  "config_flow": true,
+  "dependencies": ["frontend"],
+  "documentation": "https://github.com/kreativmonkey/climatiq",
+  "integration_type": "hub",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/kreativmonkey/climatiq/issues",
+  "requirements": [],
+  "version": "0.2.0"
+}

@@ -1,0 +1,118 @@
+"""Local, versioned ClimatIQ API. No Home Assistant credentials are required."""
+
+import asyncio
+import math
+import re
+
+from aiohttp import ClientError
+from yarl import URL
+
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+
+class BackendError(Exception):
+    """The endpoint is unreachable or does not speak ClimatIQ v1."""
+
+
+def suggest_url(hass: HomeAssistant) -> str:
+    if "hassio" not in hass.config.components:
+        return ""
+    from homeassistant.components.hassio import get_addons_info
+
+    try:
+        apps = get_addons_info(hass) or {}
+    except HomeAssistantError:
+        return ""
+    candidates = [
+        slug for slug in apps if re.fullmatch(r"(?:local|[0-9a-f]{8})_climatiq", slug)
+    ]
+    if len(candidates) != 1:
+        return ""
+    host = candidates[0].replace("_", "-")
+    return f"http://{host}:8099"
+
+
+def normalize_url(raw: str) -> str:
+    url = URL(raw.strip())
+    if (
+        url.scheme not in {"http", "https"}
+        or not url.host
+        or url.port == 0
+        or url.user is not None
+        or url.password is not None
+        or url.path != "/"
+        or url.query_string
+        or url.fragment
+    ):
+        raise ValueError("Expected HTTP(S) origin")
+    return str(url.origin())
+
+
+async def _request(hass, url, path, payload=None):
+    session = async_get_clientsession(hass)
+    try:
+        async with asyncio.timeout(6):
+            async with session.request(
+                "GET" if payload is None else "POST",
+                f"{url}/v1/{path}",
+                json=payload,
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    raise BackendError
+                data = await response.json()
+    except (TimeoutError, ClientError, ValueError, RecursionError) as exc:
+        raise BackendError from exc
+    if not isinstance(data, dict):
+        raise BackendError
+    return data
+
+
+async def check_backend(hass, url):
+    data = await _request(hass, url, "health")
+    if data.get("service") != "climatiq" or data.get("api") != 1:
+        raise BackendError
+
+
+async def assess(hass, url, payload):
+    data = await _request(hass, url, "assess", payload)
+    states = data.get("comfort")
+    rate = data.get("defrost_per_hour")
+    if (
+        not isinstance(states, list)
+        or len(states) != len(payload["units"])
+        or any(state not in ("below", "within", "above", "unknown") for state in states)
+        or "defrost_per_hour" not in data
+        or (
+            rate is not None
+            and (type(rate) not in (int, float) or not 0 <= rate < math.inf)
+        )
+    ):
+        raise BackendError
+    return states, rate
+
+
+async def preview(hass, url, payload):
+    data = await _request(hass, url, "preview", payload)
+    units = data.get("units")
+    if not isinstance(units, list) or len(units) != len(payload["units"]):
+        raise BackendError
+    for result, unit in zip(units, payload["units"], strict=True):
+        if (
+            not isinstance(result, dict)
+            or set(result) != {"reason", "setpoint_c"}
+            or not isinstance(result["reason"], str)
+        ):
+            raise BackendError
+        value = result["setpoint_c"]
+        if value is not None and (
+            type(value) not in (int, float)
+            or unit["mode"] != "heat"
+            or unit["device_min_c"] is None
+            or unit["device_max_c"] is None
+            or not unit["device_min_c"] <= value <= unit["device_max_c"]
+        ):
+            raise BackendError
+    return units

@@ -1,0 +1,33 @@
+feedback:
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          filter:
+            - integration: climatiq
+              domain: sensor
+    feedback:
+      required: true
+      selector:
+        select:
+          translation_key: comfort_feedback
+          options:
+            - too_cold
+            - too_warm
+            - comfortable
+            - too_loud
+            - draft
+resume:
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          filter:
+            - integration: climatiq
+              domain: sensor
+    pause_until:
+      required: true
+      selector:
+        text:

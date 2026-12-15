@@ -1,0 +1,29 @@
+name: ClimatIQ
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v10
+      - uses: extractions/setup-just@v4
+      - run: python3 -m pip install pytest==9.0.3 ruff==0.15.14
+      - run: just ac-check
+      - run: just ha-setup
+      - run: .venv/bin/python -m playwright install-deps chromium
+      - run: just ha-check
+      - run: just ha-smoke

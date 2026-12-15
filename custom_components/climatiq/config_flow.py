@@ -1,0 +1,324 @@
+"""Configure one ClimatIQ installation per config entry."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+from uuid import uuid4
+
+import voluptuous as vol
+
+from homeassistant import config_entries
+from homeassistant.data_entry_flow import FlowResult
+from homeassistant.helpers import device_registry as dr, entity_registry as er, selector
+
+from . import DOMAIN
+from .api import BackendError, check_backend, normalize_url, suggest_url
+
+
+def _sensor_selector(device_class: str) -> selector.EntitySelector:
+    return selector.EntitySelector(
+        selector.EntitySelectorConfig(domain="sensor", device_class=device_class)
+    )
+
+
+class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+    """Collect installation settings and then settings for each indoor unit."""
+
+    VERSION = 1
+
+    def __init__(self) -> None:
+        self._data: dict[str, Any] = {}
+        self._climates: list[str] = []
+        self._units: list[dict[str, Any]] = []
+        self._existing: config_entries.ConfigEntry | None = None
+        self._templates: list[dict[str, Any]] = []
+        self._room_index = 0
+
+    def _is_controller_status(self, entity_id: str | None) -> bool:
+        """Only an explicitly selected sensor enables AppDaemon coupling."""
+        return entity_id is None or (
+            isinstance(entity_id, str)
+            and entity_id.startswith("sensor.")
+            and (
+                self.hass.states.get(entity_id) is not None
+                or er.async_get(self.hass).async_get(entity_id) is not None
+            )
+        )
+
+    def _used_climates(self) -> set[str]:
+        return {
+            unit["climate"]
+            for entry in self._async_current_entries()
+            if entry is not self._existing
+            for unit in entry.data.get("units", [])
+        }
+
+    def _is_sensor(self, entity_id: str | None, device_class: str) -> bool:
+        if entity_id is None:
+            return True
+        if not isinstance(entity_id, str) or not entity_id.startswith("sensor."):
+            return False
+        if (state := self.hass.states.get(entity_id)) is not None:
+            return state.attributes.get("device_class") == device_class
+        if (entry := er.async_get(self.hass).async_get(entity_id)) is not None:
+            return (entry.device_class or entry.original_device_class) == device_class
+        return False
+
+    def _area(self, entity_id: str) -> str | None:
+        if (entry := er.async_get(self.hass).async_get(entity_id)) is None:
+            return None
+        if entry.area_id is not None:
+            return entry.area_id
+        if entry.device_id and (
+            device := dr.async_get(self.hass).async_get(entry.device_id)
+        ):
+            return device.area_id
+        return None
+
+    def _suggest_temperature(self, climate: str) -> str | None:
+        if (area := self._area(climate)) is None:
+            return None
+        registry = er.async_get(self.hass)
+        candidates = {
+            entity_id
+            for entity_id in self.hass.states.async_entity_ids("sensor")
+            if entity_id != self._data["outdoor_temperature"]
+            and self._is_sensor(entity_id, "temperature")
+            and self._area(entity_id) == area
+            and (
+                (entry := registry.async_get(entity_id)) is None
+                or entry.disabled_by is None
+            )
+        }
+        return next(iter(candidates)) if len(candidates) == 1 else None
+
+    async def async_step_reconfigure(self, user_input=None) -> FlowResult:
+        """Keep indoor unit identities stable when revising measurements."""
+        self._existing = self._get_reconfigure_entry()
+        return await self.async_step_user(user_input)
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Select the backend and indoor units belonging to one installation."""
+        errors: dict[str, str] = {}
+        existing = self._existing
+        previous = existing.data if existing else {}
+        if user_input is not None:
+            # During reconfiguration, this selection contains additions only.
+            climates = user_input.get("climate", [])
+            old_climates = [unit["climate"] for unit in previous.get("units", [])]
+            if not climates and not existing:
+                errors["climate"] = "no_units"
+            elif (
+                len(climates) != len(set(climates))
+                or set(climates) & self._used_climates()
+                or set(climates) & set(old_climates)
+            ):
+                errors["climate"] = "duplicate_climate"
+            elif any(not self._known_climate(entity_id) for entity_id in climates):
+                errors["climate"] = "invalid_climate"
+            name = user_input["name"].strip()
+            if not name:
+                errors["name"] = "invalid_name"
+            for field, device_class in (
+                ("outdoor_temperature", "temperature"),
+                ("outdoor_humidity", "humidity"),
+            ):
+                if not self._is_sensor(user_input.get(field), device_class):
+                    errors[field] = "invalid_sensor"
+            if not self._is_controller_status(user_input.get("controller_status")):
+                errors["controller_status"] = "invalid_controller_status"
+            try:
+                url = normalize_url(user_input["url"])
+            except ValueError:
+                errors["url"] = "invalid_url"
+            if not errors:
+                try:
+                    await check_backend(self.hass, url)
+                except BackendError:
+                    errors["base"] = "cannot_connect"
+                else:
+                    self._data = {
+                        **previous,
+                        "url": url,
+                        "name": name,
+                        "outdoor_temperature": user_input.get("outdoor_temperature"),
+                        "outdoor_humidity": user_input.get("outdoor_humidity"),
+                        "controller_status": user_input.get("controller_status"),
+                        "enable_preview": user_input.get("enable_preview", False),
+                    }
+                    self._templates = [
+                        {**unit, "slot": unit.get("slot", index)}
+                        for index, unit in enumerate(previous.get("units", []))
+                    ]
+                    self._templates.extend(
+                        {
+                            "climate": climate,
+                            "slot": uuid4().hex if existing else index,
+                        }
+                        for index, climate in enumerate(climates)
+                    )
+                    self._climates = [unit["climate"] for unit in self._templates]
+                    self._units = []
+                    self._room_index = 0
+                    return await self.async_step_room()
+
+        fields = {vol.Required("url"): str, vol.Required("name"): str}
+        fields[vol.Optional("climate") if existing else vol.Required("climate")] = (
+            selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="climate", multiple=True)
+            )
+        )
+        fields[vol.Optional("outdoor_temperature")] = _sensor_selector("temperature")
+        fields[vol.Optional("outdoor_humidity")] = _sensor_selector("humidity")
+        fields[vol.Optional("controller_status")] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor")
+        )
+        fields[vol.Optional("enable_preview", default=False)] = (
+            selector.BooleanSelector()
+        )
+        suggestions = user_input
+        if suggestions is None:
+            suggestions = (
+                {key: value for key, value in previous.items() if value is not None}
+                if existing
+                else {"url": suggest_url(self.hass)}
+            )
+            if existing:
+                suggestions["climate"] = []
+        return self.async_show_form(
+            step_id="reconfigure" if existing else "user",
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema(fields), suggestions
+            ),
+            errors=errors,
+        )
+
+    def _known_climate(self, entity_id):
+        return entity_id.startswith("climate.") and (
+            self.hass.states.get(entity_id) is not None
+            or er.async_get(self.hass).async_get(entity_id) is not None
+        )
+
+    async def async_step_room(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Configure the next indoor unit, keeping optional suggestions clearable."""
+        if not self._climates:
+            return await self.async_step_user()
+        template = self._templates[self._room_index]
+        climate = template["climate"]
+        retained = "min_c" in template
+        errors: dict[str, str] = {}
+        if user_input is not None and retained and user_input.get("remove", False):
+            if self._room_index == len(self._templates) - 1 and not self._units:
+                errors["base"] = "no_units"
+                user_input = None
+            else:
+                self._room_index += 1
+                return await self._async_advance()
+        if user_input is not None:
+            if self._existing:
+                climate = user_input.get("climate", climate)
+                if not self._known_climate(climate):
+                    errors["climate"] = "invalid_climate"
+                elif climate in self._used_climates() or any(
+                    unit["climate"] == climate for unit in self._units
+                ):
+                    errors["climate"] = "duplicate_climate"
+            temperature = user_input.get("temperature")
+            if not self._is_sensor(temperature, "temperature") or (
+                temperature and temperature == self._data["outdoor_temperature"]
+            ):
+                errors["temperature"] = "invalid_sensor"
+            min_c = float(user_input.get("min_c", template.get("min_c", math.nan)))
+            max_c = float(user_input.get("max_c", template.get("max_c", math.nan)))
+            if not math.isfinite(min_c) or not math.isfinite(max_c) or min_c >= max_c:
+                errors["min_c"] = "invalid_range"
+            if not self._existing and set(self._climates) & self._used_climates():
+                return self.async_abort(reason="duplicate_climate")
+            if not errors:
+                self._units.append(
+                    {
+                        **template,
+                        "climate": climate,
+                        "temperature": temperature,
+                        "min_c": min_c,
+                        "max_c": max_c,
+                    }
+                )
+                self._room_index += 1
+                return await self._async_advance()
+
+        schema = vol.Schema(
+            {
+                vol.Optional("temperature"): _sensor_selector("temperature"),
+                (
+                    vol.Optional("min_c") if retained else vol.Required("min_c")
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        mode=selector.NumberSelectorMode.BOX,
+                        step="any",
+                        unit_of_measurement="°C",
+                    )
+                ),
+                (
+                    vol.Optional("max_c") if retained else vol.Required("max_c")
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        mode=selector.NumberSelectorMode.BOX,
+                        step="any",
+                        unit_of_measurement="°C",
+                    )
+                ),
+            }
+        )
+        if self._existing:
+            schema = schema.extend(
+                {
+                    vol.Optional("climate"): selector.EntitySelector(
+                        selector.EntitySelectorConfig(domain="climate")
+                    )
+                }
+            )
+        if retained:
+            schema = schema.extend(
+                {vol.Optional("remove", default=False): selector.BooleanSelector()}
+            )
+        suggestions = user_input
+        if suggestions is None:
+            suggestions = {}
+            if retained:
+                previous = template
+                suggestions = {
+                    key: value for key, value in previous.items() if value is not None
+                }
+            elif (temperature := self._suggest_temperature(climate)) is not None:
+                suggestions["temperature"] = temperature
+        state = self.hass.states.get(climate)
+        return self.async_show_form(
+            step_id="room",
+            data_schema=self.add_suggested_values_to_schema(schema, suggestions),
+            errors=errors,
+            description_placeholders={
+                "climate": state.name if state is not None else climate,
+                "entity_id": climate,
+                "current": str(self._room_index + 1),
+                "total": str(len(self._climates)),
+            },
+        )
+
+    async def _async_advance(self) -> FlowResult:
+        """Commit once, after all rooms and a final cross-entry duplicate check."""
+        if self._room_index < len(self._templates):
+            return await self.async_step_room()
+        if any(unit["climate"] in self._used_climates() for unit in self._units):
+            return self.async_abort(reason="duplicate_climate")
+        data = {**self._data, "units": self._units}
+        if self._existing:
+            return self.async_update_reload_and_abort(
+                self._existing, title=self._data["name"], data=data
+            )
+        return self.async_create_entry(title=self._data["name"], data=data)

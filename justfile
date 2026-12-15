@@ -1,0 +1,35 @@
+default:
+    @just --list
+
+ha-setup:
+    uv venv --allow-existing --python 3.14 .venv
+    uv pip install --python .venv/bin/python pytest-homeassistant-custom-component==0.13.375 home-assistant-frontend==20260930.5 playwright==1.65.2
+    PLAYWRIGHT_SKIP_BROWSER_GC=1 .venv/bin/python -m playwright install chromium --only-shell
+
+ha-package:
+    python3 scripts/package_ha.py
+
+ha-smoke: ha-package
+    uv venv --allow-existing --python 3.14 .analysis/ha-dec
+    uv pip install --python .analysis/ha-dec/bin/python homeassistant==2026.12.2 home-assistant-frontend==20261125.5
+    .analysis/ha-dec/bin/python -I integration_tests/smoke_ha.py
+
+ha-check: ha-package
+    ruff check --isolated custom_components app integration_tests scripts/package_ha.py
+    ruff format --isolated --check custom_components app integration_tests scripts/package_ha.py
+    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -c /dev/null -p no:cacheprovider -q integration_tests/test_server.py
+    .venv/bin/python -m pytest -c /dev/null -p no:cacheprovider --asyncio-mode=auto -q integration_tests/test_integration.py integration_tests/test_actions.py
+    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest -c /dev/null -p no:cacheprovider -q integration_tests/test_card.py
+
+ac-test *args:
+    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -c /dev/null -p no:cacheprovider -q ac_optimizer/tests {{args}}
+
+ac-lint:
+    ruff check --isolated ac_optimizer
+
+ac-fmt-check:
+    ruff format --isolated --check ac_optimizer
+
+ac-check: ac-fmt-check ac-lint ac-test
+
+import? 'operations.local'

@@ -1,0 +1,505 @@
+(() => {
+  "use strict";
+  const finite = value => typeof value === "number" && Number.isFinite(value);
+  const entityId = (value, domain) => typeof value === "string" &&
+    new RegExp(`^${domain}\\.[a-z0-9_]+$`).test(value);
+  const TEXT = {
+    de: {
+      name: "Raumklima", room: "Raum", band: "Komfortbereich", below: "Zu kühl",
+      within: "Im Komfortbereich", above: "Zu warm", unknown: "Komfort unbekannt",
+      unavailable: "Sensor nicht verfügbar", missing: "ClimatIQ-Sensor nicht gefunden.",
+      belowHint: "Die Raumtemperatur liegt unter deiner Untergrenze.",
+      withinHint: "Die Raumtemperatur liegt im gewählten Bereich.",
+      aboveHint: "Die Raumtemperatur liegt über deiner Obergrenze.",
+      unknownHint: "Eine Komfortbewertung ist derzeit nicht möglich.",
+      humidity: "Außenfeuchte fehlt. Die Schätzung nimmt gesättigte Luft an.",
+      target: "Gerätesollwert", separate: "Ändert nur den Sollwert am Innengerät.",
+      manual: "Manuelle Änderungen können die Automatik pausieren oder von ihr überschrieben werden.",
+      blocked: "Manuelle Änderung nur in Heizen/Kühlen mit unterstütztem Einzelsollwert und gültigen Gerätewerten möglich.",
+      heat: "Heizen", cool: "Kühlen", other: "Anderer Modus", off: "Aus",
+      more: "Gerätedetails", less: "Gerätesollwert senken", plus: "Gerätesollwert erhöhen",
+      forecast: "Abtauschätzung", defrost: "Geschätzte Abtauungen je Verdichterlaufstunde", uncertain: "Gilt für die gesamte Anlage.",
+      saving: "Wird gesendet …", sent: "Gesendet. Rückmeldung des Geräts kann verzögert sein.",
+      failed: "Sollwert konnte nicht gesetzt werden. Verbindung und Gerätestatus prüfen und erneut versuchen.",
+      expand: "Komfort und Bedienung öffnen", collapse: "Komfort und Bedienung schließen",
+      source: "Messung am Innengerät", external: "Raumfühler",
+      limits: "Bereich", step: "Schritt",
+      feeling: "Wie fühlt es sich an?", feedbackNote: "Deine Meldung bleibt lokal und ändert den Sollwert nicht.",
+      too_cold: "Zu kühl", too_warm: "Zu warm", comfortable: "Angenehm", too_loud: "Zu laut", draft: "Zugluft",
+      feedbackSaved: "Feedback lokal gespeichert. Kein unmittelbares Schalten.",
+      feedbackFailed: "Feedback nicht gespeichert. Bitte erneut versuchen.",
+      automation: "Automatik", disconnected: "Nicht verbunden", paused: "Manuell pausiert", excluded: "Zum Schutz ausgeschlossen",
+      preview: "Heizvorschau ohne Schaltung", noPreview: "Kein Sollwertvorschlag", conflict: "Betriebsarten der Anlage prüfen",
+      automationBlocked: "Gesperrt", active: "Aktiv", automationUnknown: "Unbekannt", until: "bis",
+      resume: "Zurück zur Automatik", resumed: "Rückgabe an die Automatik bestätigt.",
+      resumeFailed: "Rückgabe nicht bestätigt. Bitte Status prüfen und erneut versuchen."
+    },
+    en: {
+      name: "Room climate", room: "Room", band: "Comfort band", below: "Below comfort band",
+      within: "Within comfort band", above: "Above comfort band", unknown: "Comfort unknown",
+      unavailable: "Sensor unavailable", missing: "ClimatIQ sensor not found.",
+      belowHint: "The room is below the comfort band. Consider whether more warmth is wanted.",
+      withinHint: "The room temperature is within the comfort band.",
+      aboveHint: "The room is above the comfort band. Consider whether less warmth or cooling is wanted.",
+      unknownHint: "A comfort assessment is currently unavailable.",
+      humidity: "Outdoor humidity unavailable. Estimate assumes saturated air.",
+      target: "Device setpoint", separate: "The device target temperature, separate from the room comfort band.",
+      manual: "Manual changes may pause automation or be overridden by it.",
+      blocked: "Manual adjustment requires Heat/Cool mode, single-target support and valid device values.",
+      heat: "Heating", cool: "Cooling", other: "Other mode", off: "Off",
+      more: "Device details", less: "Lower device setpoint", plus: "Raise device setpoint",
+      forecast: "Defrost estimate", defrost: "Defrosts per compressor running hour", uncertain: "Estimate; uncertain with short runtime or incomplete data.",
+      saving: "Sending …", sent: "Sent. Device feedback may be delayed.",
+      failed: "Could not set the temperature. Check the connection and device status, then try again.",
+      expand: "Open comfort and controls", collapse: "Close comfort and controls",
+      source: "Indoor unit reading", external: "Room sensor",
+      limits: "Range", step: "Step",
+      feeling: "How does it feel?", feedbackNote: "Feedback stays local and leaves the setpoint unchanged.",
+      too_cold: "Too cold", too_warm: "Too warm", comfortable: "Comfortable", too_loud: "Too loud", draft: "Draft",
+      feedbackSaved: "Feedback stored locally. No immediate device changes.",
+      feedbackFailed: "Feedback not saved. Please try again.",
+      automation: "Automation", disconnected: "Not connected", paused: "Paused", excluded: "Excluded",
+      preview: "Heating preview only", noPreview: "No proposed setpoint", conflict: "Check system operating modes",
+      automationBlocked: "Blocked", active: "Active", automationUnknown: "Unknown", until: "until",
+      resume: "Return to automation", resumed: "Return to automation confirmed.",
+      resumeFailed: "Return not confirmed. Check the status and try again."
+    }
+  };
+
+  class ClimatIQCard extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" });
+      this._expanded = false;
+      this._pending = false;
+      this._message = "";
+      this._generation = 0;
+
+      this.shadowRoot.innerHTML = `
+        <style>
+          :host { display:block; color:var(--primary-text-color); font-family:var(--ha-font-family,inherit); }
+          ha-card { overflow:hidden; }
+          button { font:inherit; color:inherit; cursor:pointer; touch-action:manipulation; }
+          button:focus-visible { outline:2px solid var(--primary-color); outline-offset:-3px; }
+          button:hover { background:var(--secondary-background-color); }
+          button:disabled { cursor:default; opacity:.45; }
+          button[aria-disabled="true"] { cursor:default; opacity:.55; }
+          .summary { border:0; background:transparent; width:100%; padding:16px; text-align:start;
+            display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px 12px; align-items:center; }
+          .name { font-weight:600; overflow-wrap:anywhere; }
+          .reading { font-size:1.65rem; font-weight:500; letter-spacing:-.03em; font-variant-numeric:tabular-nums; white-space:nowrap; }
+          .meta { color:var(--secondary-text-color); font-size:.875rem; line-height:1.5; overflow-wrap:anywhere; }
+          .status { grid-column:1 / -1; display:flex; align-items:center; gap:6px; font-size:.875rem; }
+          .status::before { content:""; width:8px; height:8px; flex:none; border-radius:50%; background:var(--secondary-text-color); }
+          .status[data-state="within"]::before { background:var(--success-color,#19a574); }
+          .status[data-state="below"]::before { background:var(--info-color,var(--primary-color)); }
+          .status[data-state="above"]::before { background:var(--warning-color,var(--primary-color)); }
+          .chevron { width:20px; height:20px; justify-self:end; transition:transform .15s ease; }
+          .summary[aria-expanded="true"] .chevron { transform:rotate(180deg); }
+          .scale { height:6px; border-radius:5px; background:var(--divider-color); position:relative; margin:18px 0 12px; }
+          .scale::before { content:""; position:absolute; inset:0 20%; background:var(--success-color, #19a574); border-radius:5px; }
+          .scale::after { content:""; position:absolute; left:var(--position); top:50%; transform:translate(-50%,-50%); width:10px; height:10px; border:2px solid var(--card-background-color, white); border-radius:50%; background:var(--primary-text-color); }
+          .details { border-top:1px solid var(--divider-color); padding:0 16px 16px; }
+          p { margin:12px 0; line-height:1.5; font-size:.875rem; overflow-wrap:anywhere; }
+          h3 { font-size:1rem; margin:18px 0 4px; font-weight:600; }
+          .controls { display:flex; align-items:center; gap:12px; margin:12px 0; flex-wrap:wrap; }
+          .adjust { border:1px solid var(--divider-color); background:transparent; border-radius:var(--ha-card-border-radius,12px);
+            width:44px; height:44px; display:grid; place-items:center; }
+          .adjust svg { width:20px; height:20px; }
+          output { font-size:1.35rem; font-variant-numeric:tabular-nums; min-width:5ch; text-align:center; }
+          .more { background:transparent; color:var(--primary-color); border:0; padding:10px 0; min-height:44px; text-align:start; }
+          summary { cursor:pointer; padding:12px 0; font-size:.875rem; border-top:1px solid var(--divider-color); }
+          .error { color:var(--error-color,var(--primary-text-color)); }
+          .feelings { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0; }
+          .action { min-height:44px; max-width:100%; padding:8px 12px; border:1px solid var(--divider-color);
+            border-radius:12px; background:transparent; overflow-wrap:anywhere; }
+          [hidden] { display:none !important; }
+          @media (prefers-reduced-motion:reduce) { .chevron { transition:none; } }
+        </style>
+        <ha-card>
+          <button type="button" class="summary" aria-expanded="false" aria-controls="details">
+            <span class="name" id="name"></span><span class="reading" id="room"></span>
+            <span class="meta" id="band"></span>
+            <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+            <span class="status" id="status"></span>
+          </button>
+          <div class="details" id="details" hidden>
+            <div class="scale" id="scale" aria-hidden="true"></div>
+            <p id="hint"></p><span class="meta" id="source"></span>
+            <h3 id="feeling"></h3>
+            <p class="meta" id="feedbackNote"></p>
+            <div class="feelings" id="feelings" role="group" aria-labelledby="feeling" aria-describedby="feedbackNote">
+              <button type="button" class="action" data-kind="too_cold"></button>
+              <button type="button" class="action" data-kind="too_warm"></button>
+              <button type="button" class="action" data-kind="comfortable"></button>
+              <button type="button" class="action" data-kind="too_loud"></button>
+              <button type="button" class="action" data-kind="draft"></button>
+            </div>
+            <p class="meta" id="automation" role="status"></p>
+            <button type="button" class="action" id="resume" hidden></button>
+            <p id="feedback" role="status" aria-live="polite" aria-atomic="true" hidden></p>
+            <p class="meta" id="preview" hidden></p>
+            <h3 id="targetLabel"></h3><p class="meta" id="separate"></p>
+            <div class="controls" id="controls">
+              <button type="button" class="adjust" id="minus" aria-describedby="manual blocked">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14" stroke="currentColor" stroke-width="2"/></svg>
+              </button>
+              <output id="target" aria-labelledby="targetLabel"></output>
+              <button type="button" class="adjust" id="plus" aria-describedby="manual blocked">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14" stroke="currentColor" stroke-width="2"/></svg>
+              </button>
+              <span class="meta" id="mode"></span>
+            </div>
+            <p class="meta" id="limits"></p><p class="meta" id="blocked"></p>
+            <p class="meta" id="manual"></p>
+            <details id="estimate" hidden><summary id="forecast"></summary>
+              <p class="meta" id="defrost"></p><p class="meta" id="humidity" hidden></p>
+            </details>
+            <button type="button" class="more" id="more"></button>
+          </div>
+        </ha-card>`;
+      this._el = Object.fromEntries([...this.shadowRoot.querySelectorAll("[id]")].map(el => [el.id, el]));
+      this._summary = this.shadowRoot.querySelector(".summary");
+      this._summary.addEventListener("click", () => {
+        this._expanded = !this._expanded;
+        this._render();
+        this.dispatchEvent(new Event("card-size-changed", { bubbles:true, composed:true }));
+      });
+      this._el.details.addEventListener("keydown", event => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          this._expanded = false;
+          this._render();
+          this._summary.focus();
+          this.dispatchEvent(new Event("card-size-changed", { bubbles:true, composed:true }));
+        }
+      });
+      this._el.minus.addEventListener("click", () => this._adjust(-1));
+      this._el.plus.addEventListener("click", () => this._adjust(1));
+      this._el.feelings.addEventListener("click", event => {
+        const kind = event.target.closest("button[data-kind]")?.dataset.kind;
+        if (kind) this._comfortAction("feedback", kind);
+      });
+      this._el.resume.addEventListener("click", () => this._comfortAction("resume"));
+      this._el.more.addEventListener("click", () => {
+        const { climateId } = this._model();
+        if (climateId && this._hass?.states?.[climateId]) this.dispatchEvent(new CustomEvent("hass-more-info", {
+          detail: { entityId:climateId }, bubbles:true, composed:true
+        }));
+      });
+    }
+
+    setConfig(config) {
+      if (!config || !entityId(config.entity, "sensor")) throw new Error("ClimatIQ: entity must be sensor.xxx");
+      if (config.language !== undefined && !["de", "en"].includes(config.language)) throw new Error("ClimatIQ: language must be de or en");
+      if (config.show_defrost !== undefined && typeof config.show_defrost !== "boolean") throw new Error("ClimatIQ: show_defrost must be boolean");
+      this._config = { ...config };
+      this._generation++;
+      this._message = "";
+      this._render();
+    }
+
+    set hass(value) {
+      const previous = this._hass;
+      this._hass = value;
+      const sensor = value?.states?.[this._config?.entity];
+      const attrs = sensor?.attributes;
+      if (previous && sensor && previous.locale === value.locale && previous.config === value.config &&
+          previous.language === value.language && previous.states[this._config.entity] === sensor &&
+          previous.states[attrs.climate_entity] === value.states[attrs.climate_entity] &&
+          previous.states[attrs.temperature_entity] === value.states[attrs.temperature_entity]) return;
+      this._render();
+    }
+    get hass() { return this._hass; }
+    getCardSize() { return this._expanded ? 15 : 2; }
+    getGridOptions() { return { columns:12, rows:"auto", min_columns:6 }; }
+
+    static getStubConfig(hass) {
+      const sensor = Object.values(hass?.states || {}).find(s =>
+        s.attributes?.climatiq_system && entityId(s.entity_id, "sensor") && entityId(s.attributes?.climate_entity, "climate"));
+      return { entity:sensor?.entity_id || "sensor.climatiq" };
+    }
+
+    _model() {
+      const hass = this._hass;
+      const sensor = hass?.states?.[this._config?.entity];
+      const attrs = sensor?.attributes || {};
+      const climateId = entityId(attrs.climate_entity, "climate") ? attrs.climate_entity : null;
+      const climate = hass?.states?.[climateId];
+      const device = climate?.attributes || {};
+
+      const unit = device.temperature_unit || hass?.config?.unit_system?.temperature;
+      const unitValid = unit === "°C" || unit === "°F";
+      const step = finite(device.target_temp_step) && device.target_temp_step > 0
+        ? device.target_temp_step : NaN;
+      const canAdjust = !!attrs.climatiq_system && sensor?.state !== "unavailable" && !!climate && ["heat", "cool"].includes(climate.state) &&
+        Number.isInteger(device.supported_features) && (device.supported_features & 1) !== 0 &&
+        unitValid && finite(device.temperature) && finite(device.min_temp) && finite(device.max_temp) &&
+        device.min_temp < device.max_temp && finite(step) && step > 0 &&
+        device.temperature >= device.min_temp && device.temperature <= device.max_temp;
+      const rawState = sensor?.state;
+      const state = ["below", "within", "above", "unavailable"].includes(rawState) ? rawState : "unknown";
+      return { sensor, attrs, climateId, climate, device, unit, step, canAdjust, state };
+    }
+
+    _next(model, direction) {
+      if (!model.canAdjust) return null;
+      const { device, step } = model;
+      const index = (device.temperature - device.min_temp) / step;
+      const nextIndex = direction > 0 ? Math.floor(index + 1e-7) + 1 : Math.ceil(index - 1e-7) - 1;
+      const value = Number((device.min_temp + nextIndex * step).toFixed(8));
+      return value >= device.min_temp - 1e-8 && value <= device.max_temp + 1e-8 &&
+        (value - device.temperature) * direction > 1e-8 ? value : null;
+    }
+
+    _render() {
+      if (!this._config) return;
+      const language = this._config.language || this._hass?.locale?.language || this._hass?.language || "en";
+      const de = language.toLowerCase().startsWith("de");
+      const labels = TEXT[de ? "de" : "en"];
+      this.lang = de ? "de" : "en";
+      const model = this._model();
+      const number = value => new Intl.NumberFormat(this.lang, { maximumFractionDigits:2 }).format(value);
+      const temp = (value, unit) => finite(value) && ["°C", "°F"].includes(unit) ? `${number(value)} ${unit}` : "—";
+      const displayUnit = this._hass?.config?.unit_system?.temperature === "°F" ? "°F" : "°C";
+      const comfort = value => temp(finite(value) && displayUnit === "°F" ? value * 9 / 5 + 32 : value, displayUnit);
+      const set = (id, value) => { if (this._el[id].textContent !== value) this._el[id].textContent = value; };
+      for (const id of ["feeling", "feedbackNote", "resume"]) set(id, labels[id]);
+      const canFeedback = !!model.attrs.climatiq_system && !!model.sensor &&
+        typeof this._hass?.callService === "function";
+      for (const button of this._el.feelings.querySelectorAll("button")) {
+        button.textContent = labels[button.dataset.kind];
+        button.setAttribute("aria-disabled", String(this._pending || !canFeedback));
+      }
+      const automation = model.attrs.automation_state;
+      this._el.preview.hidden = !model.attrs.preview_reason || model.state === "unavailable";
+      const forecast = finite(model.attrs.preview_c) ? comfort(model.attrs.preview_c) :
+        model.attrs.preview_reason === "mode_conflict" ? labels.conflict : labels.noPreview;
+      set("preview", labels.preview + ": " + forecast);
+      const stateLabel = automation === "blocked" ? labels.automationBlocked :
+        (["disconnected", "paused", "excluded", "active"].includes(automation)
+          ? labels[automation] : labels.automationUnknown);
+      const pause = model.attrs.pause_until;
+      const validPause = typeof pause === "string" && /^\d{4}-\d{2}-\d{2}T/.test(pause) && Number.isFinite(Date.parse(pause));
+      set("automation", `${labels.automation}: ${stateLabel}` +
+        (automation === "paused" && validPause ? ` · ${labels.until} ${new Intl.DateTimeFormat(this.lang,
+          {dateStyle:"short", timeStyle:"short"}).format(new Date(pause))}` : ""));
+      this._el.resume.hidden = automation !== "paused";
+      this._el.resume.setAttribute("aria-disabled", String(this._pending || !canFeedback || !validPause));
+      set("name", String(model.device.friendly_name || model.attrs.system_name || labels.name));
+      set("room", comfort(model.state === "unavailable" ? null : model.attrs.room_c));
+      this._el.room.setAttribute("aria-label", `${labels.room}: ${comfort(model.state === "unavailable" ? null : model.attrs.room_c)}`);
+      const bandValid = finite(model.attrs.min_c) && finite(model.attrs.max_c) && model.attrs.min_c <= model.attrs.max_c;
+      set("band", `${labels.band}: ${bandValid ? `${comfort(model.attrs.min_c)} – ${comfort(model.attrs.max_c)}` : "—"}`);
+      set("status", labels[model.state]);
+      this._el.status.dataset.state = model.state;
+      this._summary.setAttribute("aria-expanded", String(this._expanded));
+      this._summary.setAttribute("aria-label", `${this._el.name.textContent}. ${labels.room}: ${this._el.room.textContent}. ${this._el.band.textContent}. ${labels[model.state]}. ${this._expanded ? labels.collapse : labels.expand}`);
+      this._el.details.hidden = !this._expanded;
+      this._el.hint.hidden = model.state === "within";
+      set("hint", !model.sensor ? labels.missing : (labels[`${model.state}Hint`] || labels.unknownHint));
+      const range = model.attrs.max_c - model.attrs.min_c;
+      this._el.scale.hidden = !bandValid || range <= 0 || !finite(model.attrs.room_c) || model.state === "unavailable";
+      if (!this._el.scale.hidden) {
+        const position = 20 + 60 * (model.attrs.room_c - model.attrs.min_c) / range;
+        this._el.scale.style.setProperty("--position", Math.max(2, Math.min(98, position)) + "%");
+      }
+      const source = this._hass?.states?.[model.attrs.temperature_entity];
+      set("source", model.attrs.temperature_entity
+        ? labels.external + ": " + (source?.attributes.friendly_name || model.attrs.temperature_entity)
+        : labels.source);
+      this._el.source.hidden = !model.sensor || model.state === "unavailable";
+      set("humidity", labels.humidity);
+
+      for (const id of ["separate", "manual", "blocked", "more"]) set(id, labels[id]);
+      set("targetLabel", labels.target);
+      set("target", temp(model.device.temperature, model.unit));
+      set("mode", labels[model.climate?.state] || labels.other);
+      set("limits", model.canAdjust ? `${labels.limits}: ${temp(model.device.min_temp, model.unit)} – ${temp(model.device.max_temp, model.unit)} · ${labels.step}: ${temp(model.step, model.unit)}` : "");
+      this._el.limits.hidden = !model.canAdjust;
+      this._el.blocked.hidden = model.canAdjust;
+      this._el.minus.setAttribute("aria-label", labels.less);
+      this._el.plus.setAttribute("aria-label", labels.plus);
+
+      this._el.minus.setAttribute("aria-disabled", String(this._pending || this._next(model, -1) === null));
+      this._el.plus.setAttribute("aria-disabled", String(this._pending || this._next(model, 1) === null));
+      this._el.more.setAttribute("aria-disabled", String(!model.climate));
+      const rate = model.attrs.defrost_per_hour;
+      set("forecast", labels.forecast);
+      this._el.estimate.hidden = this._config.show_defrost === false || model.state === "unavailable" || model.climate?.state !== "heat" || !finite(rate) || rate < 0;
+      this._el.humidity.hidden = this._el.estimate.hidden || !model.attrs.humidity_missing;
+      set("defrost", finite(rate) ? `${labels.defrost}: ${number(rate)}. ${labels.uncertain}` : "");
+      set("feedback", this._message ? labels[this._message] : "");
+      this._el.feedback.hidden = !this._message;
+      this._el.feedback.classList.toggle("error", ["failed", "feedbackFailed", "resumeFailed"].includes(this._message));
+      this._el.controls?.setAttribute("aria-busy", String(this._pending));
+      this._el.feelings.setAttribute("aria-busy", String(this._pending));
+    }
+
+    async _comfortAction(service, kind) {
+      if (this._pending || typeof this._hass?.callService !== "function") return;
+      const { attrs, sensor } = this._model();
+      if (!sensor || !attrs.climatiq_system) return;
+      const data = { entity_id:this._config.entity };
+      if (service === "feedback") {
+        if (!["too_cold", "too_warm", "comfortable", "too_loud", "draft"].includes(kind)) return;
+        data.feedback = kind;
+      } else if (service === "resume") {
+        if (attrs.automation_state !== "paused" || typeof attrs.pause_until !== "string" ||
+            !/^\d{4}-\d{2}-\d{2}T/.test(attrs.pause_until) || !Number.isFinite(Date.parse(attrs.pause_until))) return;
+        data.pause_until = attrs.pause_until;
+      } else return;
+      const generation = this._generation;
+      this._pending = true;
+      this._message = "saving";
+      this._render();
+      try {
+        await this._hass.callService("climatiq", service, data);
+        if (generation === this._generation) this._message = service === "feedback" ? "feedbackSaved" : "resumed";
+      } catch (_) {
+        if (generation === this._generation) this._message = service === "feedback" ? "feedbackFailed" : "resumeFailed";
+      } finally {
+        this._pending = false;
+        this._render();
+      }
+    }
+
+    async _adjust(direction) {
+      if (this._pending) return;
+      const model = this._model();
+      const temperature = this._next(model, direction);
+      if (temperature === null || typeof this._hass?.callService !== "function") return;
+      const generation = this._generation;
+      this._pending = true;
+      this._message = "saving";
+      this._render();
+      try {
+        await this._hass.callService("climate", "set_temperature", { entity_id:model.climateId, temperature });
+        if (generation === this._generation) this._message = "sent";
+      } catch (_) {
+        if (generation === this._generation) this._message = "failed";
+      } finally {
+        this._pending = false;
+        this._render();
+      }
+    }
+  }
+
+  class ClimatIQSystemCard extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({mode:"open"});
+      this.shadowRoot.innerHTML = `
+        <style>
+          :host {display:block;color:var(--primary-text-color)}
+          ha-card {display:block;padding:16px}
+          h3 {font-size:1rem;font-weight:600;margin:0 0 8px;overflow-wrap:anywhere}
+          .meta {font-size:.875rem;line-height:1.55;color:var(--secondary-text-color)}
+          .readings {display:flex;flex-wrap:wrap;gap:12px 32px;margin-top:16px}
+          strong {display:block;font-size:1.25rem;font-weight:500;line-height:1.5;color:var(--primary-text-color)}
+          p {margin:14px 0 0;border-top:1px solid var(--divider-color);padding-top:12px}
+          [hidden] {display:none!important}
+        </style>
+        <ha-card>
+          <h3 id="title"></h3>
+          <div class="meta" id="summary"></div>
+          <div class="readings meta" id="readings">
+            <div><span id="outside"></span><strong id="temperature"></strong></div>
+            <div><span id="rh"></span><strong id="humidity"></strong></div>
+          </div>
+          <p class="meta" id="estimate"></p>
+        </ha-card>`;
+    }
+
+    static getStubConfig(hass) { return ClimatIQCard.getStubConfig(hass); }
+    getCardSize() { return 3; }
+    setConfig(config) {
+      if (!entityId(config?.entity, "sensor")) throw new Error("ClimatIQ: entity must be sensor.xxx");
+      this._entity = config.entity;
+      this._render();
+    }
+    set hass(value) {
+      this._hass = value;
+      this._render();
+    }
+    _render() {
+      if (!this._hass || !this._entity) return;
+      const {states, locale, language, config} = this._hass;
+      const de = (locale?.language || language || "en").startsWith("de");
+      const sensor = states[this._entity];
+      const attrs = sensor?.attributes;
+      const element = id => this.shadowRoot.getElementById(id);
+      const write = (id, value) => {
+        if (element(id).textContent !== value) element(id).textContent = value;
+      };
+      write("title", attrs?.system_name || "ClimatIQ");
+      const available = !!attrs?.climatiq_system && sensor.state !== "unavailable";
+      element("readings").hidden = !available;
+      element("estimate").hidden = true;
+      if (!available) {
+        write("summary", de ? "Anlagendaten nicht verfügbar" : "System data unavailable");
+        return;
+      }
+      const rooms = Object.values(states).filter(item =>
+        item.attributes.climatiq_system === attrs.climatiq_system);
+      const within = rooms.filter(item => item.state === "within").length;
+      const unknown = rooms.filter(item => ["unavailable", "unknown"].includes(item.state)).length;
+      const summary = de ? `${within} von ${rooms.length} im Komfortbereich` : `${within} of ${rooms.length} in comfort band`;
+      write("summary", summary + (unknown ? ` · ${unknown} ${de ? "unbekannt" : "unknown"}` : ""));
+      const number = value => new Intl.NumberFormat(de ? "de" : "en", {maximumFractionDigits:2}).format(value);
+      const fahrenheit = config?.unit_system?.temperature === "°F";
+      write("outside", de ? "Außentemperatur" : "Outdoor temperature");
+      write("rh", de ? "Außenfeuchte" : "Outdoor humidity");
+      write("temperature", !finite(attrs.outdoor_c) ? "—" : fahrenheit
+        ? number(attrs.outdoor_c * 9 / 5 + 32) + " °F" : number(attrs.outdoor_c) + " °C");
+      write("humidity", finite(attrs.humidity_pct) ? number(attrs.humidity_pct) + " %" : "—");
+      const heating = rooms.some(item => states[item.attributes.climate_entity]?.state === "heat");
+      if (heating && finite(attrs.defrost_per_hour)) {
+        const labels = TEXT[de ? "de" : "en"];
+        element("estimate").hidden = false;
+        write("estimate", `${labels.defrost}: ${number(attrs.defrost_per_hour)}. ` +
+          (attrs.humidity_missing ? labels.humidity : labels.uncertain));
+      }
+    }
+  }
+
+  class ClimatIQDashboard extends HTMLElement {
+    static async generate(config, hass) {
+      const systems = new Map();
+      for (const sensor of Object.values(hass.states)) {
+        const { climatiq_system, system_name, climate_entity } = sensor.attributes;
+        if (!climatiq_system || !entityId(sensor.entity_id, "sensor") ||
+            !entityId(climate_entity, "climate")) continue;
+        if (!systems.has(climatiq_system)) {
+          systems.set(climatiq_system, { title: system_name, cards: [
+            {type: "custom:climatiq-system-card", entity: sensor.entity_id}
+          ] });
+        }
+        systems.get(climatiq_system).cards.push({
+          type: "custom:climatiq-card", entity: sensor.entity_id, show_defrost: false
+        });
+      }
+      const views = [...systems.values()];
+      if (!views.length) {
+        const de = hass.language?.startsWith("de");
+        views.push({title:"ClimatIQ", cards:[{type:"markdown", content:de
+          ? "Keine Anlage gefunden. Prüfe die ClimatIQ-Integration unter **Einstellungen → Geräte & Dienste**."
+          : "No system found. Check the ClimatIQ integration in **Settings → Devices & services**."}]});
+      }
+      return { title:"ClimatIQ", views };
+    }
+  }
+
+  if (!customElements.get("ll-strategy-dashboard-climatiq")) {
+    customElements.define("ll-strategy-dashboard-climatiq", ClimatIQDashboard);
+  }
+  if (!customElements.get("climatiq-card")) customElements.define("climatiq-card", ClimatIQCard);
+  if (!customElements.get("climatiq-system-card")) customElements.define("climatiq-system-card", ClimatIQSystemCard);
+  window.customCards = window.customCards || [];
+  if (!window.customCards.some(card => card.type === "climatiq-system-card")) {
+    window.customCards.push({ type:"climatiq-system-card", name:"ClimatIQ · Anlage", description:"Outdoor conditions and comfort / Außenwerte und Komfort", preview:true });
+  }
+  if (!window.customCards.some(card => card.type === "climatiq-card")) {
+    window.customCards.push({ type:"climatiq-card", name:"ClimatIQ", description:"Room comfort and manual device setpoint / Raumkomfort und manueller Gerätesollwert", preview:true });
+  }
+})();
