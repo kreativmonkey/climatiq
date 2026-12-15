@@ -12,6 +12,8 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 
 **Experimental · Integration 0.10.0 · App 0.5.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
+[Feature overview](#feature-overview) · [Get started](#get-started) · [Try heating control](#try-heating-control)
+
 ## Get started
 
 Use Home Assistant OS with Apps on an amd64 or aarch64 host. Your indoor units must already be available as `climate` entities.
@@ -60,6 +62,40 @@ To generate a whole dashboard automatically, paste this optional [template](cust
 strategy:
   type: custom:climatiq
 ```
+
+## Feature overview
+
+**What decides the next heating command?** ClimatIQ checks the room temperature against your comfort range and looks for a sustained deviation with no recovery trend. It prioritizes the largest eligible deviation across indoor units. You can use it with a fixed electricity tariff and without solar panels.
+
+| Input or feature | What ClimatIQ does today | Affects automatic heating? |
+| --- | --- | --- |
+| External room temperature and trend | Checks whether a room needs more or less heat. | Yes |
+| Room comfort limits and device setpoint | Adjusts the indoor unit by one supported step, usually 0.5 °C. | Yes |
+| Device mode and start permission | Can start an approved unit after sustained cold. Other units can stay off. | Yes, opt-in |
+| Manual changes and device confirmation | Pauses control after user changes or a failed command confirmation. | Yes |
+| Current outdoor temperature | Helps estimate defrost and predict room temperature. | No |
+| Outdoor humidity | Refines the defrost estimate. | No |
+| Room humidity | Can improve the optional room temperature model. | No |
+| Ventilation airflow, supply and extract temperatures | Uses fresh readings in the optional model and reports missing inputs. | No |
+| Electrical power | Helps estimate compressor activity and predict room temperature. | No |
+| Electricity consumption and heating degree days | Compares daily use and consumption per heating degree day. | No |
+| Compressor activity and defrost | Shows measured signals or estimates per outdoor unit. | No |
+| Comfort feedback | Suggests a preferred temperature by time of day. | No |
+| Room temperature forecasts | Evaluates 30- and 60-minute predictions against actual readings. | No |
+
+### Planned features
+
+These features are **not available yet**. A weather entity, tariff sensor or solar forecast on your Home Assistant dashboard does not currently change ClimatIQ's decisions.
+
+| Feature | Intended use |
+| --- | --- |
+| Current weather and weather forecasts | Anticipate heat loss, changes in heating efficiency and defrost risk. |
+| Electricity prices | Compare the cost of heating now with heating later, including the cost of extra heat loss. |
+| Solar PV forecast and available surplus | Schedule heating when local generation can cover more of the load. |
+| Sensor quality | Learn reporting intervals, support configurable age limits and give uncertain readings less weight in forecasts. |
+| Room sensor fallback | Detect a possible stuck reading and bring an elevated device setpoint back to a safe fallback when the external sensor fails. |
+| Adaptive comfort and schedules | Learn time-of-day preferences and plan recovery after night setbacks or holidays within user limits. |
+| Equipment control | Coordinate fan speeds, automatic shutoff and indoor unit selection. |
 
 ## How much electricity does heating take?
 
@@ -111,11 +147,19 @@ Open the installation’s **Ventilation inputs** diagnostic sensor to check the 
 
 ## When the unit and the room disagree
 
+The **room comfort range** describes how warm you want the room to feel. The **device setpoint** is the target the indoor unit uses with its own sensor. The two sensors can read different temperatures.
+
 An indoor unit near the ceiling can read warmer than a room sensor. A room below 21.5 °C may still need heat when the unit is set to 23 °C. With a comfort band of 21.5–22.5 °C, **Additional device setpoint range** of 1 K allows a single 0.5 K step to 23.5 °C. The upper room comfort limit stays at 22.5 °C. The same range applies below the lower limit when the room is too warm.
 
 Update the app first. Under **Reconfigure**, choose a separate room sensor and set the optional range per indoor unit in 0.5 K increments from 0 to 3 K. Zero keeps the original limits. Start with **Shadow control** and review the room history before enabling any device commands. This setting also applies if you later switch to native control.
 
 ClimatIQ requires 15 minutes of stable device settings and at least five minutes of readings outside the same comfort limit with no recovery trend. It checks the device grid, hardware limits and the 16–30 °C envelope on every step. An older app keeps the original behavior. The room sensor exposes the configured range, the range used for that decision and the reason as `configured_setpoint_margin_c`, `effective_setpoint_margin_c` and `setpoint_margin_status`.
+
+### What if the room sensor stops reporting?
+
+Native heating requires a separate room sensor. A missing or invalid reading blocks new automatic commands for that room. A reading older than five minutes does the same. **The indoor unit can keep heating at its last setting.** ClimatIQ does not automatically switch to the indoor sensor or restore a lower setpoint.
+
+Home Assistant can receive a new report with the same temperature. ClimatIQ currently accepts that report as fresh. A steady room and a sensor repeatedly sending a stuck value can therefore look identical.
 
 ## Compare the planner with your current controller
 
