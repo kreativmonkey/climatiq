@@ -13,11 +13,16 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from homeassistant.util.unit_conversion import TemperatureConverter
+from homeassistant.util.unit_conversion import (
+    PowerConverter,
+    TemperatureConverter,
+    VolumeFlowRateConverter,
+)
 from homeassistant.util import dt as dt_util
 
 from .api import BackendError, assess, preview
 from .native import NativeControl, input_snapshot, shadow_assessment
+from .thermal import ThermalModel, unavailable_forecast
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,6 +56,32 @@ def _reading(hass, entity_id, *, climate=False, humidity=False):
         return None
 
 
+def _thermal_reading(hass, entity_id, now, kind):
+    """Snapshot fresh inputs locally; optional failures do not block forecasting."""
+    if not entity_id or (state := hass.states.get(entity_id)) is None:
+        return None
+    age = (now - state.last_reported).total_seconds()
+    # Labels must be close to the observation time, not carried-forward values.
+    maximum_age = 60 if kind in ("room", "climate") else 600
+    if not 0 <= age <= maximum_age or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+        return None
+    if kind in ("temperature", "room", "climate", "humidity"):
+        return _reading(
+            hass, entity_id, climate=kind == "climate", humidity=kind == "humidity"
+        )
+    converter, target = (
+        (PowerConverter, "W") if kind == "power" else (VolumeFlowRateConverter, "m³/h")
+    )
+    unit = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT)
+    if not isinstance(unit, str) or unit not in converter.VALID_UNITS:
+        return None
+    try:
+        value = converter.convert(float(state.state), unit, target)
+        return value if math.isfinite(value) and value >= 0 else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 class ClimatIQCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry):
         self.feedback_lock = asyncio.Lock()
@@ -62,6 +93,9 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         )
         self.samples = {
             unit["climate"]: deque(maxlen=32) for unit in entry.data["units"]
+        }
+        self.thermal_models = {
+            unit["climate"]: ThermalModel() for unit in entry.data["units"]
         }
         super().__init__(
             hass,
@@ -128,6 +162,84 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 if now - stamp <= timedelta(hours=1)
             ],
         }
+
+    async def _async_thermal(self, config, now):
+        """Keep optional ML inputs separate from all control and backend payloads."""
+        common = {
+            "outdoor_c": _thermal_reading(
+                self.hass, config.get("outdoor_temperature"), now, "temperature"
+            ),
+            "power_w": _thermal_reading(
+                self.hass, config.get("power_sensor"), now, "power"
+            ),
+            "ventilation_flow_m3_h": _thermal_reading(
+                self.hass, config.get("ventilation_flow"), now, "flow"
+            ),
+            "supply_c": _thermal_reading(
+                self.hass, config.get("supply_temperature"), now, "temperature"
+            ),
+            "extract_c": _thermal_reading(
+                self.hass, config.get("extract_temperature"), now, "temperature"
+            ),
+        }
+        observations = []
+        for unit in config["units"]:
+            climate = self.hass.states.get(unit["climate"])
+            setpoint = climate.attributes.get("temperature") if climate else None
+            if type(setpoint) in (int, float) and math.isfinite(setpoint):
+                setpoint = TemperatureConverter.convert(
+                    setpoint,
+                    self.hass.config.units.temperature_unit,
+                    UnitOfTemperature.CELSIUS,
+                )
+            else:
+                setpoint = None
+            sensor = unit.get("temperature")
+            temperature = _thermal_reading(
+                self.hass,
+                sensor or unit["climate"],
+                now,
+                "room" if sensor else "climate",
+            )
+            source = self.hass.states.get(sensor or unit["climate"])
+            hold = (
+                temperature is None
+                and source is not None
+                and 60 < (now - source.last_reported).total_seconds() <= 300
+                and _reading(self.hass, source.entity_id, climate=not sensor)
+                is not None
+            )
+            inputs = {
+                **common,
+                "humidity_pct": _thermal_reading(
+                    self.hass, unit.get("humidity"), now, "humidity"
+                ),
+                "mode": climate.state if climate else None,
+                "setpoint_c": setpoint,
+                "hold_last_forecast": hold,
+                "room_reported_at": source.last_reported.timestamp()
+                if source
+                else None,
+            }
+            observations.append((unit["climate"], temperature, inputs))
+        return await self.hass.async_add_executor_job(
+            self._observe_thermal, now.timestamp(), observations
+        )
+
+    def _observe_thermal(self, at, observations):
+        """Only CPU/memory work runs here; never access HA states from the worker."""
+        forecasts = []
+        for climate, temperature, inputs in observations:
+            try:
+                forecast = self.thermal_models[climate].observe(at, temperature, inputs)
+            except Exception:  # Forecasting is optional, never fail a control update.
+                _LOGGER.exception(
+                    "Room temperature forecasting failed; resetting model"
+                )
+                self.thermal_models[climate] = ThermalModel()
+                forecast = unavailable_forecast("error")
+            forecasts.append(forecast)
+        return forecasts
 
     async def _async_update_data(self):
         config = self.config_entry.data
@@ -201,4 +313,12 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 room["automation_state"], room["pause_until"] = self.native.status(
                     unit["climate"]
                 )
+        try:
+            forecasts = await self._async_thermal(config, dt_util.utcnow())
+            for result, forecast in zip(results, forecasts, strict=True):
+                result.update(forecast)
+        except Exception:  # Also isolate snapshot/executor failures from control.
+            _LOGGER.exception("Temperature forecast update failed")
+            for result in results:
+                result.update(unavailable_forecast("error"))
         return results
