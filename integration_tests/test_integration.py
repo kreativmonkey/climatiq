@@ -112,7 +112,7 @@ async def test_flow_and_entities(
     await hass.async_block_till_done()
     entry = result["result"]
     assert entry.state is config_entries.ConfigEntryState.LOADED
-    assert entry.data["controller_status"] is None
+    assert "controller_status" not in entry.data
     assert entry.data["enable_preview"] is False
     assert entry.data["shadow_control"] is False
     assert "native_control" not in entry.data
@@ -347,7 +347,7 @@ async def test_manage_add_remove_rename_preserves_slots(
     )
     assert isinstance(entry.data["units"][1]["slot"], str)
     assert entry.data["units"][1]["slot"] != "1"
-    assert entry.data["controller_status"] is None
+    assert "controller_status" not in entry.data
     assert entry.data["enable_preview"] is False
 
 
@@ -365,7 +365,8 @@ async def test_manage_reordered_slots_and_clear_coupling(
         enable_preview=True,
     )
     flow = result["flow_id"]
-    assert suggested(result)["controller_status"] == "sensor.controller"
+    assert "controller_status" not in suggested(result)
+    assert "controller_status" not in result["data_schema"].schema
     assert suggested(result)["enable_preview"] is True
     result = await hass.config_entries.flow.async_configure(
         flow, {"url": URL, "name": "Changed", "enable_preview": False}
@@ -374,11 +375,16 @@ async def test_manage_reordered_slots_and_clear_coupling(
     assert suggested(result)["min_c"] == 20
     with patch("custom_components.climatiq.async_setup_entry", return_value=True):
         result = await hass.config_entries.flow.async_configure(flow, {})
+        assert result["step_id"] == "control_release_confirm"
+        assert entry.data["controller_status"] == "sensor.controller"
+        result = await hass.config_entries.flow.async_configure(
+            flow, {"confirm_other_controllers_disabled": True}
+        )
         await hass.async_block_till_done()
     assert result["reason"] == "reconfigure_successful"
     assert [item["slot"] for item in entry.data["units"]] == [1, 0]
     assert [item["min_c"] for item in entry.data["units"]] == [18, 20]
-    assert entry.data["controller_status"] is None
+    assert "controller_status" not in entry.data
     assert entry.data["enable_preview"] is False
 
 
@@ -401,15 +407,10 @@ async def test_manage_validation_and_last_unit(
         )
         assert result["errors"]["climate"] == "duplicate_climate"
     result = await hass.config_entries.flow.async_configure(
-        flow, {"url": URL, "name": "Changed", "controller_status": "sensor.missing"}
-    )
-    assert result["errors"] == {"controller_status": "invalid_controller_status"}
-    result = await hass.config_entries.flow.async_configure(
         flow,
         {
             "url": URL,
             "name": "Changed",
-            "controller_status": "sensor.controller",
             "enable_preview": True,
         },
     )
@@ -424,7 +425,7 @@ async def test_manage_validation_and_last_unit(
         result = await hass.config_entries.flow.async_configure(flow, {})
         await hass.async_block_till_done()
     assert result["reason"] == "reconfigure_successful"
-    assert entry.data["controller_status"] == "sensor.controller"
+    assert "controller_status" not in entry.data
     assert entry.data["enable_preview"] is True
 
 
@@ -533,7 +534,7 @@ async def test_native_activation_requires_final_confirmation(
         await hass.async_block_till_done()
     assert result["reason"] == "reconfigure_successful"
     assert entry.data["native_control"] is True
-    assert entry.data["controller_status"] is None
+    assert "controller_status" not in entry.data
     assert entry.data["units"][0]["slot"] == 7
     assert "confirm_other_controllers_disabled" not in entry.data
 
@@ -549,26 +550,18 @@ async def test_native_option_absent_on_initial_setup(hass, enable_custom_integra
     assert result["step_id"] == "user"
 
 
-@pytest.mark.parametrize("fahrenheit", [False, True])
-async def test_native_blocks_coupling_and_fahrenheit(
-    hass, enable_custom_integrations, aioclient_mock, fahrenheit
+async def test_native_blocks_fahrenheit(
+    hass, enable_custom_integrations, aioclient_mock
 ):
     from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 
     native_states(hass)
-    hass.states.async_set("sensor.controller", "active")
     entry, result = await plant(hass, aioclient_mock, [unit("climate.one")])
-    if fahrenheit:
-        hass.config.units = US_CUSTOMARY_SYSTEM
-    request = {"url": URL, "name": "Native", "native_control": True}
-    if not fahrenheit:
-        request["controller_status"] = "sensor.controller"
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], request)
-    assert result["errors"] == (
-        {"native_control": "native_celsius_required"}
-        if fahrenheit
-        else {"controller_status": "native_controller_conflict"}
+    hass.config.units = US_CUSTOMARY_SYSTEM
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"url": URL, "name": "Native", "native_control": True}
     )
+    assert result["errors"] == {"native_control": "native_celsius_required"}
     assert "native_control" not in entry.data
 
 
@@ -772,7 +765,7 @@ async def test_native_rechecks_before_commit(
     assert "native_control" not in entry.data
 
 
-async def test_native_disable_keeps_appdaemon_compatible(
+async def test_native_disable_does_not_restore_retired_coupling(
     hass, enable_custom_integrations, aioclient_mock
 ):
     hass.states.async_set("climate.one", "heat")
@@ -782,6 +775,7 @@ async def test_native_disable_keeps_appdaemon_compatible(
         aioclient_mock,
         [unit("climate.one")],
         native_control=True,
+        controller_status="sensor.controller",
     )
     assert suggested(result)["native_control"] is True
     flow = result["flow_id"]
@@ -791,15 +785,19 @@ async def test_native_disable_keeps_appdaemon_compatible(
             "url": URL,
             "name": "External",
             "native_control": False,
-            "controller_status": "sensor.controller",
         },
     )
     with patch("custom_components.climatiq.async_setup_entry", return_value=True):
         result = await hass.config_entries.flow.async_configure(flow, {})
+        assert result["step_id"] == "control_release_confirm"
+        assert entry.data["controller_status"] == "sensor.controller"
+        result = await hass.config_entries.flow.async_configure(
+            flow, {"confirm_other_controllers_disabled": True}
+        )
         await hass.async_block_till_done()
     assert result["reason"] == "reconfigure_successful"
     assert entry.data["native_control"] is False
-    assert entry.data["controller_status"] == "sensor.controller"
+    assert "controller_status" not in entry.data
 
 
 async def test_native_confirmation_after_all_rooms_and_no_service_calls(
@@ -894,14 +892,13 @@ async def test_shadow_option_and_missing_sensors(
         assert result["reason"] == "reconfigure_successful"
     assert entry.data["shadow_control"] is True
     assert not entry.data.get("native_control")
-    assert entry.data["controller_status"] is None
+    assert "controller_status" not in entry.data
     assert entry.data["units"][0]["temperature"] is None
     assert "step_override_c" not in entry.data["units"][0]
 
 
-@pytest.mark.parametrize("conflict", ["native_control", "controller_status"])
 async def test_shadow_modes_are_exclusive(
-    hass, enable_custom_integrations, aioclient_mock, conflict
+    hass, enable_custom_integrations, aioclient_mock
 ):
     native_states(hass)
     hass.states.async_set("sensor.controller", "active")
@@ -912,24 +909,18 @@ async def test_shadow_modes_are_exclusive(
             "url": URL,
             "name": "Shadow",
             "shadow_control": True,
-            conflict: True if conflict == "native_control" else "sensor.controller",
+            "native_control": True,
         },
     )
     assert result["errors"] == {"shadow_control": "shadow_controller_conflict"}
     assert "shadow_control" not in entry.data
 
 
-async def test_shadow_initial_setup_rejects_appdaemon_coupling(
-    hass, enable_custom_integrations, aioclient_mock
-):
-    native_states(hass)
-    hass.states.async_set("sensor.controller", "active")
+async def test_setup_has_no_retired_controller_option(hass, enable_custom_integrations):
     flow = await start(hass)
-    result = await hass.config_entries.flow.async_configure(
-        flow,
-        {**SETUP, "shadow_control": True, "controller_status": "sensor.controller"},
-    )
-    assert result["errors"] == {"shadow_control": "shadow_controller_conflict"}
+    result = await hass.config_entries.flow.async_configure(flow)
+    assert "controller_status" not in result["data_schema"].schema
+    assert "native_control" not in result["data_schema"].schema
 
 
 @pytest.mark.parametrize("mode", ["native_control", "shadow_control"])
@@ -1621,3 +1612,47 @@ async def test_extended_observations_and_room_humidity(
     assert "humidity" not in entry.data["units"][0]
     assert entry.data["short_cycle_minutes"] == 10
     assert not any(entry.data[k] for k in sources if k != "short_cycle_minutes")
+
+
+@pytest.mark.parametrize("saved_native", [False, True])
+@pytest.mark.parametrize("requested_native", [False, True])
+async def test_retired_veto_requires_explicit_reconfiguration_release(
+    hass, enable_custom_integrations, aioclient_mock, saved_native, requested_native
+):
+    native_states(hass)
+    entry, result = await plant(
+        hass,
+        aioclient_mock,
+        [unit("climate.one")],
+        controller_status="sensor.retired",
+        native_control=saved_native,
+    )
+    flow = result["flow_id"]
+    assert "controller_status" not in result["data_schema"].schema
+    await hass.config_entries.flow.async_configure(
+        flow, {"url": URL, "name": "Release", "native_control": requested_native}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        flow, {"temperature": "sensor.room", "min_c": 20, "max_c": 23}
+    )
+    assert result["step_id"] == (
+        "native_confirm" if requested_native else "control_release_confirm"
+    )
+    assert entry.data["controller_status"] == "sensor.retired"
+    assert entry.data["native_control"] is saved_native
+    result = await hass.config_entries.flow.async_configure(
+        flow, {"confirm_other_controllers_disabled": False}
+    )
+    assert result["errors"] == {
+        "confirm_other_controllers_disabled": "native_confirmation_required"
+    }
+    assert entry.data["controller_status"] == "sensor.retired"
+    assert entry.data["native_control"] is saved_native
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            flow, {"confirm_other_controllers_disabled": True}
+        )
+        await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    assert "controller_status" not in entry.data
+    assert entry.data["native_control"] is requested_native

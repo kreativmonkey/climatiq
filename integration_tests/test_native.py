@@ -355,6 +355,20 @@ async def test_legacy_executor_before_entity_mapping(hass, plant):
     assert entry.runtime_data.native.status(CLIMATE)[0] == "disconnected"
 
 
+async def test_retired_status_option_keeps_safety_veto_even_with_native_enabled(
+    hass, plant
+):
+    entry, writes, _ = plant
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "controller_status": "sensor.retired"}
+    )
+    seed(entry)
+    await refresh(hass, entry)
+    assert entry.runtime_data.native is not None
+    assert writes == []
+    assert entry.runtime_data.native.status(CLIMATE)[0] == "disconnected"
+
+
 async def test_mismatched_response_id_never_accepted(hass, plant):
     entry, writes, _ = plant
     seed(entry)

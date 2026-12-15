@@ -1,4 +1,4 @@
-"""Exercise the actual HA service registry, local storage and executor protocol."""
+"""Exercise local feedback and safe rejection of retired controller coupling."""
 
 import asyncio
 from datetime import timedelta
@@ -6,13 +6,12 @@ from unittest.mock import patch
 
 import pytest
 import voluptuous as vol
-from homeassistant.core import Context, callback
+from homeassistant.core import Context
 from homeassistant.exceptions import (
     HomeAssistantError,
     ServiceValidationError,
     Unauthorized,
 )
-from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -97,123 +96,37 @@ async def test_unknown_unauthorized_and_failed_store(hass, room):
     assert await actions.history(hass, entry.entry_id).async_load() is None
 
 
-def status(entity, until, **changes):
-    return {
-        "climatiq_updated_at": dt_util.utcnow().isoformat(),
-        "managed_climates": {"a": CLIMATE},
-        "climatiq_units": {entity: CLIMATE},
-        "plan_valid": True,
-        "plan_mode": "experiment",
-        "excluded_heads": {},
-        "paused_heads": {"a": until},
-        "resume_ready_heads": ["a"],
-        "climatiq_active_heads": [],
-        **changes,
-    }
-
-
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"plan_valid": False},
-        {"resume_ready_heads": []},
-        {"plan_mode": "shadow"},
-        {"excluded_heads": {"a": "protected"}},
-        {"climatiq_units": {}},
-        {"managed_climates": {"a": CLIMATE, "b": CLIMATE}},
-        {"climatiq_updated_at": "2020-01-01T00:00:00Z"},
-    ],
-)
-async def test_blocked_resume(hass, room, changes):
-    _, entity = room
+@pytest.mark.parametrize("state", ["versuch", "active", "unknown", "unavailable"])
+async def test_retired_status_is_inert_and_cannot_resume(hass, room, state):
+    entry, entity = room
     until = (dt_util.utcnow() + timedelta(hours=1)).isoformat()
-    hass.states.async_set(STATUS, "versuch", status(entity, until, **changes))
-    await hass.async_block_till_done()
-    assert hass.states.get(entity).attributes["automation_state"] in (
-        "blocked",
-        "disconnected",
-        "excluded",
+    hass.states.async_set(
+        STATUS,
+        state,
+        {
+            "climatiq_updated_at": dt_util.utcnow().isoformat(),
+            "managed_climates": {"a": CLIMATE},
+            "climatiq_units": {entity: CLIMATE},
+            "plan_valid": True,
+            "plan_mode": "experiment",
+            "excluded_heads": {},
+            "paused_heads": {"a": until},
+            "resume_ready_heads": ["a"],
+            "climatiq_ack": {"accepted": True},
+        },
     )
+    await hass.async_block_till_done()
+    assert entry.runtime_data.native is None
+    attrs = hass.states.get(entity).attributes
+    assert attrs["automation_state"] == "blocked"
+    assert attrs["control_requires_confirmation"] is True
+    assert attrs["pause_until"] is None
+    assert "native_control" not in attrs and "climatiq_resume" not in attrs
     with pytest.raises(ServiceValidationError):
         await call(hass, entity, "resume", pause_until=until)
     assert "climatiq_resume" not in hass.states.get(entity).attributes
-
-
-@pytest.mark.parametrize("accepted", [False, True, None])
-async def test_no_false_ack(hass, room, accepted):
-    _, entity = room
-    until = (dt_util.utcnow() + timedelta(hours=1)).isoformat()
-    hass.states.async_set(STATUS, "versuch", status(entity, until))
-    with pytest.raises(ServiceValidationError):
-        await call(hass, entity, "resume", pause_until="older")
-
-    @callback
-    def reply(event):
-        request = event.data["new_state"].attributes.get("climatiq_resume")
-        if request:
-            ack = {
-                "id": request["id"] if accepted is not None else "unrelated",
-                "accepted": accepted,
-            }
-            hass.states.async_set(
-                STATUS, "versuch", status(entity, until, climatiq_ack=ack)
-            )
-
-    remove = async_track_state_change_event(hass, entity, reply)
-    try:
-        with (
-            patch.object(actions, "ACK_TIMEOUT", 0.15),
-            pytest.raises(HomeAssistantError),
-        ):
-            await call(hass, entity, "resume", pause_until=until)
-        assert "climatiq_resume" not in hass.states.get(entity).attributes
-    finally:
-        remove()
-
-
-async def test_ha_to_executor_handback(hass, room):
-    from ac_optimizer.tests import test_executor as adapter
-
-    entry, entity = room
-    case = adapter.AppTest()
-    case.setUp()
-    try:
-        case.now = dt_util.utcnow()
-        case.plan = adapter.make_plan(now=case.now)
-        case.args["status_entity"] = STATUS
-        app = case.resume_app()
-        app.heads["zone_c"]["comfort_sensor"] = entity
-        app.climatiq_units = {entity: CLIMATE}
-        app._publish("versuch", case.now)
-        hass.states.async_set(STATUS, "versuch", app.set_states[-1][1]["attributes"])
-        until = app.state["paused"]["zone_c"]
-
-        @callback
-        def relay(event):
-            request = event.data["new_state"].attributes.get("climatiq_resume")
-            if request:
-                case.states[entity] = adapter.ha_state(
-                    "within", {"climatiq_resume": dict(request)}
-                )
-                app._now = dt_util.utcnow
-                app._on_resume(
-                    entity, "climatiq_resume", None, dict(request), gen=app._gen
-                )
-                hass.states.async_set(
-                    STATUS, "versuch", app.set_states[-1][1]["attributes"]
-                )
-
-        remove = async_track_state_change_event(hass, entity, relay)
-        try:
-            with patch.object(actions, "ACK_TIMEOUT", 1):
-                await call(hass, entity, "resume", pause_until=until)
-        finally:
-            remove()
-        assert hass.states.get(entity).attributes["automation_state"] == "active"
-        assert set(app.state["paused"]) == {"zone_d"}
-        assert (
-            not app.calls
-            and await actions.history(hass, entry.entry_id).async_load() is None
-        )
-    finally:
-        case.doCleanups()
+    await call(hass, entity, feedback="comfortable")
+    assert len(await actions.history(hass, entry.entry_id).async_load()) == 1
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.native is None

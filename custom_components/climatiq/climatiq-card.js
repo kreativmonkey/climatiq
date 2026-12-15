@@ -15,7 +15,7 @@
       humidity: "Außenfeuchte fehlt. Die Schätzung nimmt gesättigte Luft an.",
       target: "Gerätesollwert", separate: "Ändert nur den Sollwert am Innengerät.",
       nativeManual: "Manuelle Änderungen pausieren die Heizregelung für 30 Minuten. Du kannst sie jederzeit wieder freigeben.",
-      manual: "Manuelle Änderungen können die Automatik pausieren oder von ihr überschrieben werden.",
+      manual: "Manuelle Änderung am Gerät.",
       blocked: "Manuelle Änderung nur in Heizen/Kühlen mit unterstütztem Einzelsollwert und gültigen Gerätewerten möglich.",
       heat: "Heizen", cool: "Kühlen", other: "Anderer Modus", off: "Aus",
       more: "Gerätedetails", less: "Gerätesollwert senken", plus: "Gerätesollwert erhöhen",
@@ -30,7 +30,7 @@
       feedbackSaved: "Feedback lokal gespeichert. Kein unmittelbares Schalten.",
       feedbackFailed: "Feedback nicht gespeichert. Bitte erneut versuchen.",
       discarded: "Letzte Meldung entfernt.", discardFailed: "Meldung konnte nicht entfernt werden.",
-      automation: "Automatik", disconnected: "Nicht verbunden", paused: "Manuell pausiert", excluded: "Zum Schutz ausgeschlossen",
+      automation: "Automatik", disconnected: "Nicht verbunden", paused: "Manuell pausiert",
       preview: "Heizvorschau ohne Schaltung", noPreview: "Kein Sollwertvorschlag", conflict: "Betriebsarten der Anlage prüfen",
       shadow: "Schattenregelung", shadowWaiting: "Wartet auf Messwerte", shadowBlocked: "Gesperrt",
       shadowHold: "Sollwert halten", shadowProposed: "Änderung vorgeschlagen", shadowUnavailable: "Nicht verfügbar",
@@ -50,7 +50,7 @@
       humidity: "Outdoor humidity unavailable. Estimate assumes saturated air.",
       target: "Device setpoint", separate: "The device target temperature, separate from the room comfort band.",
       nativeManual: "Manual changes pause heating control for 30 minutes. Use Return to automation to resume sooner.",
-      manual: "Manual changes may pause automation or be overridden by it.",
+      manual: "Manual adjustment on the device.",
       blocked: "Manual adjustment requires Heat/Cool mode, single-target support and valid device values.",
       heat: "Heating", cool: "Cooling", other: "Other mode", off: "Off",
       more: "Device details", less: "Lower device setpoint", plus: "Raise device setpoint",
@@ -65,7 +65,7 @@
       feedbackSaved: "Feedback stored locally. No immediate device changes.",
       feedbackFailed: "Feedback not saved. Please try again.",
       discarded: "Last report removed.", discardFailed: "Could not remove the report.",
-      automation: "Automation", disconnected: "Not connected", paused: "Paused", excluded: "Excluded",
+      automation: "Automation", disconnected: "Not connected", paused: "Paused",
       preview: "Heating preview only", noPreview: "No proposed setpoint", conflict: "Check system operating modes",
       shadow: "Shadow control", shadowWaiting: "Waiting for readings", shadowBlocked: "Blocked",
       shadowHold: "Hold setpoint", shadowProposed: "Change proposed", shadowUnavailable: "Unavailable",
@@ -340,7 +340,7 @@
       const unitValid = unit === "°C" || unit === "°F";
       const step = finite(device.target_temp_step) && device.target_temp_step > 0
         ? device.target_temp_step : NaN;
-      const canAdjust = attrs.shadow_control !== true && !!attrs.climatiq_system && sensor?.state !== "unavailable" && !!climate && ["heat", "cool"].includes(climate.state) &&
+      const canAdjust = attrs.control_requires_confirmation !== true && attrs.shadow_control !== true && !!attrs.climatiq_system && sensor?.state !== "unavailable" && !!climate && ["heat", "cool"].includes(climate.state) &&
         Number.isInteger(device.supported_features) && (device.supported_features & 1) !== 0 &&
         unitValid && finite(device.temperature) && finite(device.min_temp) && finite(device.max_temp) &&
         device.min_temp < device.max_temp && finite(step) && step > 0 &&
@@ -380,7 +380,8 @@
         button.textContent = labels[button.dataset.kind];
         button.setAttribute("aria-disabled", String(this._pending || !canFeedback));
       }
-      const automation = model.attrs.automation_state;
+      const needsConfirmation = model.attrs.control_requires_confirmation === true;
+      const automation = needsConfirmation ? "blocked" : model.attrs.native_control === true ? model.attrs.automation_state : "disconnected";
       const learning = model.attrs.comfort_learning;
       this._el.insights.hidden = !learning;
       if (learning) {
@@ -409,7 +410,7 @@
         model.attrs.preview_reason === "mode_conflict" ? labels.conflict : labels.noPreview;
       set("preview", labels.preview + ": " + forecast);
       const stateLabel = automation === "blocked" ? labels.automationBlocked :
-        (["disconnected", "paused", "excluded", "active"].includes(automation)
+        (["disconnected", "paused", "active"].includes(automation)
           ? labels[automation] : labels.automationUnknown);
       const pause = model.attrs.pause_until;
       const validPause = typeof pause === "string" && /^\d{4}-\d{2}-\d{2}T/.test(pause) && Number.isFinite(Date.parse(pause));
@@ -428,8 +429,8 @@
           ? ` (${step > 0 ? "+" : ""}${number(displayUnit === "°F" ? step * 9 / 5 : step)} ${displayUnit})` : "";
         set("automation", `${labels.shadow}: ${shadowLabel} · ${labels.shadowTarget}: ${target}${delta}`);
       }
-      this._el.resume.hidden = shadow || automation !== "paused";
-      this._el.resume.setAttribute("aria-disabled", String(shadow || this._pending || !canFeedback || !validPause));
+      this._el.resume.hidden = needsConfirmation || shadow || model.attrs.native_control !== true || automation !== "paused";
+      this._el.resume.setAttribute("aria-disabled", String(needsConfirmation || shadow || model.attrs.native_control !== true || this._pending || !canFeedback || !validPause));
       set("name", String(model.device.friendly_name || model.attrs.system_name || labels.name));
       set("room", comfort(model.state === "unavailable" ? null : model.attrs.room_c));
       this._el.room.setAttribute("aria-label", `${labels.room}: ${comfort(model.state === "unavailable" ? null : model.attrs.room_c)}`);
@@ -461,9 +462,12 @@
       set("humidity", labels.humidity);
 
       for (const id of ["separate", "blocked", "more"]) set(id, labels[id]);
+      if (needsConfirmation) set("blocked", de
+        ? "Steuerung gesperrt. Bestätige beim Neukonfigurieren, dass andere Regler deaktiviert sind."
+        : "Control blocked. Reconfigure and confirm that other controllers are disabled.");
       if (shadow) set("separate", labels.shadowNote);
       set("manual", model.attrs.native_control ? labels.nativeManual : labels.manual);
-      this._el.manual.hidden = shadow;
+      this._el.manual.hidden = shadow || needsConfirmation;
       set("targetLabel", labels.target);
       set("target", temp(model.device.temperature, model.unit));
       set("mode", labels[model.climate?.state] || labels.other);
@@ -475,8 +479,8 @@
 
       this._el.minus.setAttribute("aria-disabled", String(this._pending || this._next(model, -1) === null));
       this._el.plus.setAttribute("aria-disabled", String(this._pending || this._next(model, 1) === null));
-      this._el.minus.disabled = shadow;
-      this._el.plus.disabled = shadow;
+      this._el.minus.disabled = shadow || needsConfirmation;
+      this._el.plus.disabled = shadow || needsConfirmation;
       this._el.more.setAttribute("aria-disabled", String(!model.climate));
       const rate = model.attrs.defrost_per_hour;
       set("forecast", labels.forecast);
@@ -509,7 +513,7 @@
         if (!attrs.comfort_feedback_last_id || !attrs.comfort_learning) return;
         data.record_id = attrs.comfort_feedback_last_id;
       } else if (service === "resume") {
-        if (attrs.shadow_control === true || attrs.automation_state !== "paused" || typeof attrs.pause_until !== "string" ||
+        if (attrs.control_requires_confirmation === true || attrs.shadow_control === true || attrs.native_control !== true || attrs.automation_state !== "paused" || typeof attrs.pause_until !== "string" ||
             !/^\d{4}-\d{2}-\d{2}T/.test(attrs.pause_until) || !Number.isFinite(Date.parse(attrs.pause_until))) return;
         data.pause_until = attrs.pause_until;
       } else return;
@@ -535,7 +539,7 @@
     async _adjust(direction) {
       if (this._pending) return;
       const model = this._model();
-      if (model.attrs.shadow_control === true) return;
+      if (model.attrs.shadow_control === true || model.attrs.control_requires_confirmation === true) return;
       const temperature = this._next(model, direction);
       if (temperature === null || typeof this._hass?.callService !== "function") return;
       const generation = this._generation;

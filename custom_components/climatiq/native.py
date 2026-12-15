@@ -453,6 +453,8 @@ class NativeControl:
                 raise
 
     def _compatible(self):
+        # A retired coupling may still own these devices. Only an explicitly
+        # confirmed reconfiguration removes this saved veto.
         if (
             self.entry.data.get("controller_status")
             or self.hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS

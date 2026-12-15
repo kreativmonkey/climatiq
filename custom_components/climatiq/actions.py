@@ -1,7 +1,5 @@
-"""Local comfort history and targeted, acknowledged hand-back to the executor."""
+"""Local comfort history and explicit resumption of native control."""
 
-import asyncio
-from collections.abc import Mapping
 from datetime import timedelta
 from uuid import uuid4
 
@@ -21,7 +19,6 @@ from . import DOMAIN
 from .comfort import DUPLICATE_WINDOW, load_records, timestamp
 
 KINDS = ("too_cold", "too_warm", "comfortable", "too_loud", "draft")
-ACK_TIMEOUT = 10
 HISTORY_LIMIT = 500
 
 
@@ -29,64 +26,6 @@ def history(hass, entry_id):
     return Store(
         hass, 1, f"{DOMAIN}.{entry_id}.feedback", private=True, atomic_writes=True
     )
-
-
-def _mapping(value):
-    return value if isinstance(value, Mapping) else {}
-
-
-def _timestamp(value):
-    if not isinstance(value, str):
-        return None
-    parsed = dt_util.parse_datetime(value)
-    return parsed if parsed and parsed.tzinfo else None
-
-
-def automation(status, entity_id, climate):
-    """Report only a fresh, explicit and unambiguous executor mapping."""
-    if not status or status.state in ("unknown", "unavailable"):
-        return "disconnected", None
-    attrs = status.attributes
-    updated = _timestamp(attrs.get("climatiq_updated_at"))
-    now = dt_util.utcnow()
-    if not updated or not timedelta(0) <= now - updated <= timedelta(minutes=6):
-        return "disconnected", None
-    units = _mapping(attrs.get("climatiq_units"))
-    heads = [
-        name
-        for name, device in _mapping(attrs.get("managed_climates")).items()
-        if device == climate
-    ]
-    if (
-        units.get(entity_id) != climate
-        or len(heads) != 1
-        or list(units.values()).count(climate) != 1
-    ):
-        return "disconnected", None
-    head = heads[0]
-    if head in _mapping(attrs.get("excluded_heads")):
-        return "excluded", None
-    if (
-        status.state != "versuch"
-        or attrs.get("plan_mode") != "experiment"
-        or attrs.get("plan_valid") not in (True, "true")
-    ):
-        return "blocked", None
-    paused = attrs.get("paused_heads")
-    if not isinstance(paused, Mapping) or not isinstance(
-        attrs.get("excluded_heads"), Mapping
-    ):
-        return "blocked", None
-    if head in paused:
-        until = _timestamp(paused[head])
-        ready = attrs.get("resume_ready_heads")
-        if until and until > now and isinstance(ready, (list, tuple)) and head in ready:
-            return "paused", paused[head]
-        return "blocked", None
-    active = attrs.get("climatiq_active_heads")
-    return (
-        "active" if isinstance(active, (list, tuple)) and head in active else "blocked"
-    ), None
 
 
 def _publish_feedback(sensor, records):
@@ -181,35 +120,13 @@ async def _remove_feedback(sensor, record_id=None):
 
 
 async def _resume(sensor, until):
-    if sensor.request or not sensor.available or sensor.automation != ("paused", until):
+    native = sensor.coordinator.native
+    if not native or not sensor.available or sensor.automation != ("paused", until):
         raise ServiceValidationError(
             "Manual pause changed or automation is unavailable"
         )
-    if sensor.coordinator.native:
-        await sensor.coordinator.native.resume(sensor.climate, until)
-        sensor.async_write_ha_state()
-        return
-    sensor.confirmation = asyncio.get_running_loop().create_future()
-    sensor.request = {
-        "id": uuid4().hex,
-        "climate": sensor.climate,
-        "status": sensor.status_id,
-        "until": until,
-        "expires": (dt_util.utcnow() + timedelta(seconds=ACK_TIMEOUT)).isoformat(),
-    }
-    try:
-        sensor.async_write_ha_state()
-        async with asyncio.timeout(ACK_TIMEOUT):
-            accepted = await sensor.confirmation
-        if not accepted or sensor.automation[0] != "active":
-            raise HomeAssistantError("Executor did not confirm hand-back")
-    except TimeoutError as exc:
-        raise HomeAssistantError("Timed out waiting for the executor") from exc
-    finally:
-        sensor.request = None
-        sensor.confirmation = None
-        if sensor in sensor.hass.data[DOMAIN]:
-            sensor.async_write_ha_state()
+    await native.resume(sensor.climate, until)
+    sensor.async_write_ha_state()
 
 
 @callback

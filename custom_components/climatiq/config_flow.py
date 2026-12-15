@@ -79,17 +79,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._existing: config_entries.ConfigEntry | None = None
         self._templates: list[dict[str, Any]] = []
         self._room_index = 0
-
-    def _is_controller_status(self, entity_id: str | None) -> bool:
-        """Only an explicitly selected sensor enables AppDaemon coupling."""
-        return entity_id is None or (
-            isinstance(entity_id, str)
-            and entity_id.startswith("sensor.")
-            and (
-                self.hass.states.get(entity_id) is not None
-                or er.async_get(self.hass).async_get(entity_id) is not None
-            )
-        )
+        self._control_release_confirmed = False
 
     def _used_climates(self) -> set[str]:
         return {
@@ -212,9 +202,18 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Select the backend and indoor units belonging to one installation."""
         errors: dict[str, str] = {}
         existing = self._existing
-        previous = existing.data if existing else {}
+        previous = (
+            {
+                key: value
+                for key, value in existing.data.items()
+                if key != "controller_status"
+            }
+            if existing
+            else {}
+        )
         if user_input is not None:
             # During reconfiguration, this selection contains additions only.
+            self._control_release_confirmed = False
             climates = user_input.get("climate", [])
             old_climates = [unit["climate"] for unit in previous.get("units", [])]
             if not climates and not existing:
@@ -236,8 +235,6 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             ):
                 if not self._is_sensor(user_input.get(field), device_class):
                     errors[field] = "invalid_sensor"
-            if not self._is_controller_status(user_input.get("controller_status")):
-                errors["controller_status"] = "invalid_controller_status"
             observations = user_input.get("observations")
             if observations is not None:
                 if error := self._observation_error(observations):
@@ -259,13 +256,9 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["reference_c"] = "invalid_reference_c"
             native_control = bool(existing and user_input.get("native_control", False))
             shadow_control = user_input.get("shadow_control", False)
-            if shadow_control and (
-                native_control or user_input.get("controller_status") is not None
-            ):
+            if shadow_control and native_control:
                 errors["shadow_control"] = "shadow_controller_conflict"
             if native_control:
-                if user_input.get("controller_status") is not None:
-                    errors["controller_status"] = "native_controller_conflict"
                 if self.hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS:
                     errors["native_control"] = "native_celsius_required"
             try:
@@ -284,7 +277,6 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         "name": name,
                         "outdoor_temperature": user_input.get("outdoor_temperature"),
                         "outdoor_humidity": user_input.get("outdoor_humidity"),
-                        "controller_status": user_input.get("controller_status"),
                         "enable_preview": user_input.get("enable_preview", False),
                         "shadow_control": shadow_control,
                         "energy_sensor": user_input.get("energy_sensor"),
@@ -345,9 +337,6 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 unit_of_measurement="°C",
                 mode=selector.NumberSelectorMode.BOX,
             )
-        )
-        fields[vol.Optional("controller_status")] = selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="sensor")
         )
         fields[vol.Optional("enable_preview", default=False)] = (
             selector.BooleanSelector()
@@ -572,7 +561,37 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="duplicate_climate")
         if self._data.get("native_control", False):
             return await self.async_step_native_confirm()
+        if self._existing and self._existing.data.get("controller_status"):
+            return await self.async_step_control_release_confirm()
         return self._async_finish()
+
+    async def async_step_control_release_confirm(self, user_input=None) -> FlowResult:
+        """Removing a retired controller veto must itself be explicitly approved."""
+        if (
+            not self._existing
+            or not self._existing.data.get("controller_status")
+            or not self._units
+        ):
+            return self.async_abort(reason="control_release_required")
+        errors = {}
+        if user_input is not None:
+            if user_input.get("confirm_other_controllers_disabled") is True:
+                self._control_release_confirmed = True
+                return self._async_finish()
+            errors["confirm_other_controllers_disabled"] = (
+                "native_confirmation_required"
+            )
+        return self.async_show_form(
+            step_id="control_release_confirm",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        "confirm_other_controllers_disabled"
+                    ): selector.BooleanSelector()
+                }
+            ),
+            errors=errors,
+        )
 
     def _valid_control_grid(self, unit: dict[str, Any]) -> bool:
         """Use a Celsius grid anchored at the device minimum, like the backend."""
@@ -666,9 +685,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if len(climates) != len(set(climates)) or set(climates) & self._used_climates():
             return self.async_abort(reason="duplicate_climate")
         errors: dict[str, str] = {}
-        if self._data.get("controller_status") is not None:
-            errors["base"] = "native_controller_conflict"
-        elif self.hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS:
+        if self.hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS:
             errors["base"] = "native_celsius_required"
         else:
             # Recheck live attributes on every visit, including the final submit.
@@ -682,6 +699,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     "native_confirmation_required"
                 )
             if not errors:
+                self._control_release_confirmed = True
                 return self._async_finish()
         return self.async_show_form(
             step_id="native_confirm",
@@ -698,10 +716,13 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def _async_finish(self) -> FlowResult:
         """Persist once; setup itself never sends device commands."""
-        if self._data.get("shadow_control") and (
-            self._data.get("native_control")
-            or self._data.get("controller_status") is not None
+        if (
+            self._existing
+            and self._existing.data.get("controller_status")
+            and not self._control_release_confirmed
         ):
+            return self.async_abort(reason="control_release_required")
+        if self._data.get("shadow_control") and self._data.get("native_control"):
             return self.async_abort(reason="shadow_controller_conflict")
         if self._data.get("native_control") or self._data.get("shadow_control"):
             if any(not self._valid_control_grid(unit) for unit in self._units):

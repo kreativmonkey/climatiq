@@ -190,7 +190,7 @@ def automation(page, state, pause="2026-12-15T18:30:00+01:00"):
         """([state, pause]) => {
         const sensor=hass.states['sensor.room'];
         hass.states['sensor.room']={...sensor, attributes:{...sensor.attributes,
-          automation_state:state, pause_until:pause}};
+          automation_state:state, pause_until:pause, native_control:true}};
         card.hass={...hass,states:{...hass.states}};
     }""",
         [state, pause],
@@ -1216,3 +1216,58 @@ def test_plant_activity_rejects_invalid_projection_values(page, value):
     expect(overview.locator("#compressor")).to_have_text("Unklar · Quelle unbekannt")
     overview.locator("#activityMore").click()
     expect(overview.locator("#activityStats")).to_contain_text("Starts: —")
+
+
+def test_retired_controller_pause_cannot_trigger_resume(page):
+    automation(page, "paused")
+    page.evaluate("""() => {
+        const sensor=hass.states['sensor.room'];
+        hass.states['sensor.room']={...sensor,attributes:{...sensor.attributes,native_control:false}};
+        card.hass={...hass,states:{...hass.states}};
+    }""")
+    page.locator(".summary").click()
+    expect(page.locator("#automation")).to_contain_text("Nicht verbunden")
+    expect(page.locator("#resume")).not_to_be_visible()
+    page.evaluate("""async () => {
+        const button=card.shadowRoot.getElementById('resume');
+        button.hidden=false;
+        button.removeAttribute('aria-disabled');
+        button.click();
+        await card._comfortAction('resume');
+    }""")
+    assert page.evaluate("calls") == []
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_retired_controller_veto_blocks_card_writes_until_confirmed(page, native):
+    page.evaluate(
+        """native => {
+        const sensor=hass.states['sensor.room'];
+        hass.states['sensor.room']={...sensor,attributes:{...sensor.attributes,
+          native_control:native,control_requires_confirmation:true,automation_state:'paused',
+          pause_until:'2026-12-15T18:30:00+01:00'}};
+        card.hass={...hass,states:{...hass.states}};
+    }""",
+        native,
+    )
+    page.locator(".summary").click()
+    expect(page.locator("#plus")).to_be_disabled()
+    expect(page.locator("#minus")).to_be_disabled()
+    expect(page.locator("#resume")).not_to_be_visible()
+    expect(page.locator("#blocked")).to_contain_text("Neukonfigurieren")
+    page.evaluate("""async () => {
+        for(const id of ['plus','minus','resume']) {
+          const button=card.shadowRoot.getElementById(id);
+          button.hidden=false;button.disabled=false;button.removeAttribute('aria-disabled');button.click();
+        }
+        await card._adjust(1);await card._adjust(-1);await card._comfortAction('resume');
+    }""")
+    assert page.evaluate("calls") == []
+    page.locator("[data-kind=comfortable]").click()
+    assert page.evaluate("calls") == [
+        [
+            "climatiq",
+            "feedback",
+            {"entity_id": "sensor.room", "feedback": "comfortable"},
+        ]
+    ]

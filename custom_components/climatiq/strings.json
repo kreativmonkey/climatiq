@@ -4,14 +4,13 @@
     "step": {
       "user": {
         "title": "Set up an installation",
-        "description": "Select the indoor units connected to one outdoor unit. Leave the legacy status sensor empty for a new installation. Shadow control calculates proposals without sending commands. It disables manual adjustments on the card and hand-back. Leave native control and AppDaemon coupling off for this mode.",
+        "description": "Select the indoor units connected to one outdoor unit. Shadow control calculates proposals without sending commands. It disables manual adjustments on the card and hand-back. Leave native control off for this mode.",
         "data": {
           "url": "Backend URL",
           "name": "Installation name",
           "climate": "Indoor units",
           "outdoor_temperature": "Outdoor temperature sensor (optional)",
           "outdoor_humidity": "Outdoor humidity sensor (optional)",
-          "controller_status": "Legacy AppDaemon status sensor (optional)",
           "enable_preview": "Show backend heating preview (calculation only)",
           "shadow_control": "Shadow control (no device writes)",
           "energy_sensor": "System electricity consumption counter (optional)",
@@ -65,13 +64,12 @@
       },
       "reconfigure": {
         "title": "Reconfigure system",
-        "description": "Select additional units here. Edit or remove existing units in the next step. Native heating control changes device setpoints. Shadow control calculates proposals without sending commands. It disables manual adjustments on the card and hand-back. Leave native control and AppDaemon coupling off for this mode.",
+        "description": "Select additional units here. Edit or remove existing units in the next step. Native heating control changes device setpoints. Shadow control calculates proposals without sending commands. It disables manual adjustments on the card and hand-back. Leave native control off for this mode.",
         "data": {
           "url": "Backend URL",
           "name": "Installation name",
           "outdoor_temperature": "Outdoor temperature sensor (optional)",
           "outdoor_humidity": "Outdoor humidity sensor (optional)",
-          "controller_status": "Legacy AppDaemon status sensor (optional)",
           "enable_preview": "Show backend heating preview (calculation only)",
           "climate": "Additional indoor units (optional)",
           "native_control": "Enable native heating control (opt-in, actual device control)",
@@ -114,6 +112,13 @@
         "data": {
           "confirm_other_controllers_disabled": "I have disabled all other controllers for these devices and approve native heating control."
         }
+      },
+      "control_release_confirm": {
+        "title": "Safely release previous control",
+        "description": "The retired controller coupling will be removed. Device control and card setpoint adjustments stay blocked until you confirm. First disable other controllers for these devices. Native control is not enabled automatically.",
+        "data": {
+          "confirm_other_controllers_disabled": "Other controllers for these devices are disabled"
+        }
       }
     },
     "error": {
@@ -125,14 +130,12 @@
       "invalid_climate": "Select existing climate entities.",
       "invalid_sensor": "Select a matching sensor. The outdoor sensor cannot also be used as the room sensor.",
       "invalid_range": "Enter finite temperatures. The minimum must be lower than the maximum.",
-      "invalid_controller_status": "Select an existing sensor for the explicitly activated AppDaemon connection, or leave this field empty.",
-      "native_controller_conflict": "Native heating control and AppDaemon coupling cannot be enabled together. Clear the status sensor or disable native control.",
       "native_celsius_required": "Native heating control requires Home Assistant's temperature unit to be °C.",
       "native_comfort_range": "Native heating control requires 16 °C ≤ minimum < maximum ≤ 28 °C.",
       "native_external_temperature": "Select an external room sensor with the temperature device class and a valid finite reading in °C. The outdoor temperature sensor cannot be used.",
       "native_device_profile": "The indoor unit must be available and support a single temperature setpoint. Valid device limits (minimum < maximum) in °C and a step of 0.5 or 1 °C are required.",
       "native_confirmation_required": "Explicitly confirm that all other controllers for these devices are disabled.",
-      "shadow_controller_conflict": "Shadow control requires native control to be off and no AppDaemon status sensor to be selected. Choose only one control mode.",
+      "shadow_controller_conflict": "Shadow control and native control cannot be enabled together.",
       "invalid_step_override": "Select Auto or 1 °C.",
       "invalid_setpoint_margin": "Enter a finite number from 0 to 3 K in steps of 0.5 K.",
       "setpoint_margin_requires_sensor": "A positive device setpoint margin requires an external room temperature sensor. Select one or set the margin to 0.",
@@ -149,9 +152,10 @@
       "duplicate_climate": "An indoor unit was assigned to another ClimatIQ entry during setup. Start setup again.",
       "reconfigure_successful": "The system has been updated.",
       "native_not_requested": "Native heating control has not been prepared through reconfiguration. Start reconfiguration again.",
-      "shadow_controller_conflict": "Shadow control requires native control to be off and no AppDaemon status sensor to be selected. Choose only one control mode.",
+      "shadow_controller_conflict": "Shadow control and native control cannot be enabled together.",
       "invalid_control_grid": "The device grid is no longer valid. Check its limits and step, then restart setup. Changes have not been saved.",
-      "legacy_entry": "This entry belongs to the earlier device integration. Disable it and add a new ClimatIQ system. Your previous settings are preserved."
+      "legacy_entry": "This entry belongs to the earlier device integration. Disable it and add a new ClimatIQ system. Your previous settings are preserved.",
+      "control_release_required": "Reconfigure and explicitly confirm safe release of the previous controller."
     }
   },
   "entity": {
@@ -241,7 +245,7 @@
     },
     "resume": {
       "name": "Resume automation",
-      "description": "Requests release of this manual pause and waits for confirmation.",
+      "description": "Ends only this room’s current manual pause in native heating control.",
       "fields": {
         "entity_id": {
           "name": "Comfort sensor",

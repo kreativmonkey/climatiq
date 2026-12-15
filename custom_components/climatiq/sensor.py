@@ -1,20 +1,13 @@
 """Read-only comfort assessment for each configured indoor unit."""
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
-from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.event import (
-    async_track_state_change_event,
-    async_track_time_interval,
-)
-from datetime import timedelta
-from collections.abc import Mapping
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import DOMAIN
-from .actions import automation, history
+from .actions import history
 from .comfort import load_records, suggestion
 from .performance import plant_metrics
 from .coordinator import VENTILATION_INPUTS
@@ -128,10 +121,6 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
         self._index = index
         self.unit = unit
         self.climate = unit["climate"]
-        self.status_id = (
-            None if coordinator.shadow else entry.data.get("controller_status")
-        )
-        self.request = self.confirmation = None
         self.comfort_records = []
         self.comfort_storage_valid = True
         self._attr_unique_id = f"{entry.entry_id}_comfort_{unit.get('slot', index)}"
@@ -149,10 +138,11 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def automation(self):
+        if self.coordinator.config_entry.data.get("controller_status"):
+            return "blocked", None
         if self.coordinator.native:
             return self.coordinator.native.status(self.climate)
-        status = self.hass.states.get(self.status_id) if self.status_id else None
-        return automation(status, self.entity_id, self.climate)
+        return "disconnected", None
 
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
@@ -164,38 +154,9 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
                 )
             except (HomeAssistantError, OSError, ValueError):
                 self.comfort_storage_valid = False
-        if self.status_id:
-            self.async_on_remove(
-                async_track_state_change_event(self.hass, self.status_id, self._changed)
-            )
-            self.async_on_remove(
-                async_track_time_interval(
-                    self.hass, self._refresh_status, timedelta(seconds=30)
-                )
-            )
-
-    @callback
-    def _refresh_status(self, now):
-        self.async_write_ha_state()
-
-    @callback
-    def _changed(self, event):
-        state = event.data["new_state"]
-        ack = state.attributes.get("climatiq_ack") if state else None
-        if (
-            self.request
-            and not self.confirmation.done()
-            and isinstance(ack, Mapping)
-            and ack.get("id") == self.request["id"]
-        ):
-            accepted = ack.get("accepted")
-            self.confirmation.set_result(accepted is True or accepted == "true")
-        self.async_write_ha_state()
 
     async def async_will_remove_from_hass(self):
         self.hass.data[DOMAIN].discard(self)
-        if self.confirmation and not self.confirmation.done():
-            self.confirmation.set_result(False)
         async with self.coordinator.feedback_lock:
             await super().async_will_remove_from_hass()
 
@@ -233,10 +194,14 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
             **result,
             "climate_entity": self.climate,
             "temperature_entity": self.unit["temperature"],
+            **(
+                {"control_requires_confirmation": True}
+                if self.coordinator.config_entry.data.get("controller_status")
+                else {}
+            ),
             **({"native_control": True} if self.coordinator.native else {}),
             "automation_state": state,
             "pause_until": until,
-            **({"climatiq_resume": self.request} if self.request else {}),
             "system_name": self.coordinator.config_entry.title,
             "climatiq_system": self.coordinator.config_entry.entry_id,
             "comfort_learning": learning,
