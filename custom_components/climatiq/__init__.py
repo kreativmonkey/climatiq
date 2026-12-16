@@ -45,11 +45,15 @@ async def async_setup_entry(hass, entry):
     coordinator = ClimatIQCoordinator(hass, entry)
     if coordinator.native:
         await coordinator.native.load()
+        if coordinator.native.mpc:
+            await coordinator.native.mpc.load()
     await coordinator.learning.load()
     await coordinator.async_config_entry_first_refresh()
 
     async def checkpoint(_):
         await coordinator.learning.save(force=True)
+        if coordinator.native and coordinator.native.mpc:
+            await coordinator.native.mpc.save()
 
     entry.async_on_unload(
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, checkpoint)
@@ -70,6 +74,8 @@ async def async_unload_entry(hass, entry):
         native.running = True
     if unloaded:
         await entry.runtime_data.learning.save(force=True)
+        if native and native.mpc:
+            await native.mpc.save()
     return unloaded
 
 
@@ -81,3 +87,6 @@ async def async_remove_entry(hass, entry):
     await store(hass, entry.entry_id).async_remove()
     await history(hass, entry.entry_id).async_remove()
     await controller_store(hass, entry.entry_id).async_remove()
+    from .mpc import mpc_store
+
+    await mpc_store(hass, entry.entry_id).async_remove()

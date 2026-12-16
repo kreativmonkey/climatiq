@@ -70,6 +70,7 @@ _LEARNING_INPUTS = {
 }
 
 _ECONOMIC_INPUTS = (
+    "mpc_control",
     "economic_control",
     "base_load_kw",
     "export_eur_kwh",
@@ -482,6 +483,9 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             adaptive = user_input.get("adaptive_range", False)
             if type(adaptive) is not bool:
                 errors["adaptive_range"] = "invalid_adaptive_range"
+            predictive = user_input.get("mpc_control", False)
+            if type(predictive) is not bool:
+                errors["mpc_control"] = "invalid_mpc_control"
             economic_control = user_input.get("economic_control", False)
             if type(economic_control) is not bool:
                 errors["economic_control"] = "invalid_economic_control"
@@ -551,6 +555,8 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 data.update(optional_max_age_s=int(age), adaptive_range=adaptive)
                 for field in _ECONOMIC_INPUTS:
                     data.pop(field, None)
+                if predictive:
+                    data["mpc_control"] = True
                 if economic_control:
                     data["economic_control"] = True
                 data.update(economic_values)
@@ -584,6 +590,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         fields[vol.Optional("adaptive_range", default=False)] = (
             selector.BooleanSelector()
         )
+        fields[vol.Optional("mpc_control", default=False)] = _EconomicBooleanSelector()
         fields[vol.Optional("economic_control", default=False)] = (
             _EconomicBooleanSelector()
         )
@@ -650,6 +657,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     },
                     "optional_max_age_s": previous.get("optional_max_age_s", 600),
                     "adaptive_range": previous.get("adaptive_range", False),
+                    "mpc_control": previous.get("mpc_control", False),
                     **(
                         {"economic_control": True}
                         if previous.get("economic_control") is True

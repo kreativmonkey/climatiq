@@ -149,6 +149,7 @@
           "optional_max_age_s": "Maximum age of optional readings (seconds)",
           "adaptive_range": "Allow adaptive comfort recommendations (off by default)",
           "pv_tomorrow_entity": "PV forecast tomorrow (optional)",
+          "mpc_control": "Enable model predictive control (MPC)",
           "economic_control": "Allow economic heating decisions (explicit opt-in)",
           "base_load_kw": "House base load without heating (kW, optional)",
           "export_eur_kwh": "Feed-in compensation (€/kWh, optional)",
@@ -163,6 +164,7 @@
         "data_description": {
           "adaptive_range": "Recommendations from verified stable data within current room limits only. No increase of existing maxima and no changes to start permissions or manual pauses.",
           "optional_max_age_s": "Default 600 seconds; allowed range 60–3600 seconds.",
+          "mpc_control": "Plan two hours ahead using shared power and room temperatures. Allows in-band setpoint adjustments and quieter speeds with fan control enabled. Economic control authorizes prices and solar forecasts.",
           "economic_control": "Off means compare economics only. On is separate explicit consent for an earlier heating step while the unit is already heating and room temperature remains within comfort limits.",
           "base_load_kw": "House load excluding the AC heating system, from 0 to 100 kW. Leave empty to disable PV surplus projections.",
           "export_eur_kwh": "Compensation for exported PV energy, from 0 to 5 €/kWh. Leave empty to disable export projections.",
@@ -212,6 +214,7 @@
       "invalid_learning_entity": "Select an existing entity of the matching domain, or clear the field.",
       "invalid_optional_max_age": "Enter a whole number between 60 and 3600 seconds.",
       "invalid_adaptive_range": "Explicitly enable or disable adaptive recommendations.",
+      "invalid_mpc_control": "Explicitly enable or disable model predictive control.",
       "invalid_economic_control": "Explicitly enable or disable economic control.",
       "invalid_economic_value": "Enter a finite value within the allowed economic range.",
       "fixed_tariff_conflict": "A fixed tariff requires no configured dynamic electricity price.",

@@ -163,7 +163,7 @@ class FanControl:
                 "Fan command unconfirmed on %s, handing back control", entity
             )
             return
-        if step["action"] != "return":
+        if step["action"] not in ("return", "quieter"):
             data["fan_owned"] = {
                 **step,
                 "entity": entity,
@@ -179,6 +179,7 @@ class FanControl:
         data = parent.data
         index = parent.devices.index(entity)
         returning = step["action"] == "return"
+        quieter = step["action"] == "quieter"
         settings = data["observed"][entity].copy()
         original = settings[2]
         settings[2] = target
@@ -209,11 +210,20 @@ class FanControl:
                 not returning
                 and (
                     not parent._fresh(index)
-                    or self._quiet(entity, check, trial=step["action"] == "explore")
+                    or (
+                        not quieter
+                        and self._quiet(
+                            entity, check, trial=step["action"] == "explore"
+                        )
+                    )
                     or not _window(
                         self.config, check, 1800 if step["action"] == "explore" else 900
                     )
-                    or self._next(entity, original) != target
+                    or (
+                        self._next(entity, target) != original
+                        if quieter
+                        else self._next(entity, original) != target
+                    )
                 )
             )
             or (returning and self._next(entity, target) != original)

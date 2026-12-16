@@ -22,6 +22,7 @@ from .api import BackendError, control
 from .economic import economic_step_valid
 from .fan_control import FanControl
 from .quality import LAST_KNOWN_MAX_AGE_S
+from .mpc import PredictiveControl
 
 _LOGGER = logging.getLogger(__name__)
 INTERVAL = timedelta(minutes=15)
@@ -121,7 +122,7 @@ def _valid_fan_step(step, settings):
         and settings[0] == "heat"
         and _finite(settings[1])
         and isinstance(settings[2], str)
-        and step.get("action") in ("assist", "explore")
+        and step.get("action") in ("assist", "explore", "quieter")
         and isinstance(step.get("before"), str)
         and step["before"] != settings[2]
         and _finite(step.get("room_c"))
@@ -172,6 +173,7 @@ def _valid_restored(data):
         not isinstance(owned, dict)
         or not _climate_id(owned.get("entity"))
         or not _finite(owned.get("at"))
+        or owned.get("action") == "quieter"
         or not _valid_fan_step(owned, owned.get("settings"))
         or owned["settings"] != data["observed"].get(owned["entity"])
     ):
@@ -616,6 +618,9 @@ class NativeControl:
         self.restoring = {}
         # A new controller instance has no continuous proof of ownership.
         self.fan = FanControl(self)
+        self.mpc = (
+            PredictiveControl(self) if entry.data.get("mpc_control") is True else None
+        )
         self.economics = []
         self.economic_status = {}
         self.advance = None
@@ -1326,7 +1331,64 @@ class NativeControl:
                 command = requested
                 index = command["index"]
                 rollback = economic = False
-            if await self.fan.cycle(
+            selection = None
+            if self.mpc:
+                priority = bool(
+                    rollbacks
+                    or requested
+                    or continuation
+                    or self.data["pending"]
+                    or self.data.get("fan_owned")
+                    or self.advance
+                    or self.advance_pending
+                    or (command and ("hvac_mode" in command or economic))
+                )
+                selection = await self.mpc.decide(units, command, priority)
+                if (
+                    snapshot != self.snapshot()
+                    or not self.running
+                    or not self._compatible()
+                    or dt_util.utcnow() - now > timedelta(seconds=10)
+                ):
+                    self.mpc.diagnostics["status"] = "stale"
+                    self.mpc.forecast = {}
+                    return
+            if selection is not None:
+                index, change, label = selection
+                self.fan.diagnostics = (
+                    {
+                        device: {
+                            "reason": "mpc",
+                            "readback": self.data.get("fan_readback", {}).get(device),
+                        }
+                        for device in self.devices
+                    }
+                    if self.entry.data.get("fan_control")
+                    else {}
+                )
+                if index is None:
+                    return
+                entity = self.devices[index]
+                if waiting or self._paused(entity) or not self._fresh(index):
+                    return
+                if label is not None:
+                    before = self.data["observed"][entity][2]
+                    step = {
+                        "action": "assist"
+                        if self.fan._next(entity, before) == label
+                        else "quieter",
+                        "before": before,
+                        "room_c": profiles[index]["samples"][-1][1],
+                    }
+                    await self.fan._issue(entity, label, step, now, snapshot)
+                    return
+                command = {
+                    "index": index,
+                    "from_c": profiles[index]["setpoint_c"],
+                    "to_c": change["setpoint_c"],
+                }
+                rollback = economic = False
+            elif await self.fan.cycle(
                 profiles,
                 now,
                 snapshot,

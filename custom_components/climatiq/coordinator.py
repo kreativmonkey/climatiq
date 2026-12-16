@@ -120,6 +120,7 @@ def _thermal_reading(hass, entity_id, now, kind, max_age_s=OPTIONAL_MAX_AGE):
 class ClimatIQCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry):
         self.activity = {}
+        self.mpc_forecast = {}
         self.ventilation = {}
         self.estimator = (
             PlantEstimator(
@@ -710,6 +711,23 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 )
         if isinstance(self.native, NativeControl):
             self.native.economics = economics
+            if self.native.mpc:
+                current = dt_util.utcnow()
+                self.native.mpc.prepare(
+                    current,
+                    _thermal_reading(
+                        self.hass, config.get("power_sensor"), current, "power", 1800
+                    ),
+                    _thermal_reading(
+                        self.hass,
+                        config.get("outdoor_temperature"),
+                        current,
+                        "temperature",
+                        1800,
+                    ),
+                    self.planning.plan,
+                    self.activity.get("defrost_state") in ("possible", "active"),
+                )
             if config.get("fan_control") is True:
                 fan = self.native.fan
                 current = dt_util.utcnow()
@@ -754,6 +772,10 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 )
         if self.native:
             await self.native.cycle(profiles, payload["outdoor_c"], snapshot)
+            if isinstance(self.native, NativeControl) and self.native.mpc:
+                self.mpc_forecast = self.native.mpc.forecast
+                for result in results:
+                    result["mpc_decision"] = self.native.mpc.diagnostics
             for room, unit, profile in zip(
                 results, config["units"], profiles, strict=True
             ):

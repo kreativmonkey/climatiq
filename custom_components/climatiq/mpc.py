@@ -1,0 +1,334 @@
+"""HA boundary for predictive heating. The native relay remains the sole writer."""
+
+from copy import deepcopy
+import logging
+from math import isfinite
+
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
+
+from . import DOMAIN, mpc_forecast, mpc_learning, mpc_policy
+from .economic_slots import slots
+from .fan_control import _modes, _window
+from .fan_levels import _percent
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def mpc_store(hass, entry_id):
+    return Store(hass, 1, f"{DOMAIN}.{entry_id}.mpc", private=True, atomic_writes=True)
+
+
+def sources(config):
+    """Tariff and comfort changes do not invalidate the physical plant model."""
+    return {
+        "rooms": {u["climate"]: u["temperature"] for u in config["units"]},
+        "power": config.get("power_sensor"),
+        "outdoor": config.get("outdoor_temperature"),
+    }
+
+
+def _verified(state):
+    return state and not any(
+        state.attributes.get(k) for k in ("restored", "assumed_state")
+    )
+
+
+def _trend(samples):
+    age, value = samples[-1]
+    for earlier, before in samples:
+        if 60 <= earlier - age <= 900:
+            return max(-1.5, min(1.5, (value - before) * 900 / (earlier - age)))
+    return 0.0
+
+
+def _level(label):
+    pct = _percent(label)
+    return int(pct) if pct and int(pct) == pct else 0
+
+
+def _fan_choices(native, i, u, now):
+    entity = u["entity"]
+    fan = native.fan
+    if (
+        fan.config.get("fan_control") is not True
+        or not u["fan"]
+        or not _window(fan.config, now, 900)
+        or fan.inhibited
+    ):
+        return {}
+    current = native.data["observed"][entity][2]
+    choices = {}
+    if u["room_c"] < u["min_c"] and u["trend"] <= 0 and not fan._quiet(entity, now):
+        target = fan._next(entity, current)
+        last = native.data.get("fan_assists", {}).get(entity, {})
+        if target and _level(target) and now.timestamp() >= last.get("retry_at", 0):
+            choices[_level(target)] = target
+    if u["room_c"] >= (u["min_c"] + u["max_c"]) / 2 and u["room_c"] <= u["max_c"] + 0.3:
+        for label in _modes(native.hass.states.get(entity)) or ():
+            if _level(label) and fan._next(entity, label) == current:
+                choices[_level(label)] = label
+    return choices
+
+
+def _options(native, i, p, u, now, command):
+    """Bound even a faulty plan to one reversible, authorized device step."""
+    if (
+        p["blocked"]
+        or p["mode"] != "heat"
+        or not u["fresh"]
+        or not native._fresh(i)
+        or not native._unused_report(i)
+        or (command and (command["index"] != i or "hvac_mode" in command))
+    ):
+        return {}
+    low, high, room = u["min_c"], u["max_c"], u["room_c"]
+    target, step = u["setpoint_c"], p["step_c"]
+    if (
+        step not in (0.5, 1)
+        or not max(16, p["device_min_c"]) <= target <= min(30, p["device_max_c"])
+        or (target - p["device_min_c"]) % step
+    ):
+        return {}
+    # Use two real reports before adding any discretion beyond the normal relay.
+    if not any(60 <= age - p["samples"][-1][0] <= 900 for age, _ in p["samples"]):
+        return {}
+    if command:
+        u["options"].append({"setpoint_c": command["to_c"]})
+    elif low <= room <= high:
+        # Keep a comfort reserve. Never increase above the band or lower
+        # through it. A high heating target may unwind one step at a time.
+        middle = (low + high) / 2
+        if (
+            room >= middle
+            and room + u["trend"] >= middle
+            and target - step >= max(low, p["device_min_c"])
+        ):
+            u["options"].append({"setpoint_c": target - step})
+        if (
+            room < middle
+            and target + step <= min(high, p["device_max_c"])
+            and (
+                room + u["trend"] <= low
+                or native.entry.data.get("economic_control") is True
+            )
+        ):
+            u["options"].append({"setpoint_c": target + step})
+    labels = _fan_choices(native, i, u, now)
+    u["options"].extend({"fan": v} for v in labels)
+    return labels
+
+
+class PredictiveControl:
+    """Shared model and forecast, scoped to one native config entry."""
+
+    def __init__(self, native):
+        self.native = native
+        self.hass = native.hass
+        self.config = native.entry.data
+        self.store = mpc_store(self.hass, native.entry.entry_id)
+        self.model, self.history = {}, {}
+        self.forecast = {}
+        self.diagnostics = {"status": "starting"}
+        self.loaded = False
+        self.checkpoint = 0
+        self.inputs = None
+
+    async def load(self):
+        try:
+            saved = await self.store.async_load()
+            if saved is not None:
+                if saved["sources"] != sources(self.config):
+                    _LOGGER.warning(
+                        "ClimatIQ MPC sensor mapping changed, starting a new model"
+                    )
+                else:
+                    if not mpc_learning.valid_state(
+                        saved["model"], self.native.devices
+                    ) or not isinstance(saved["forecast"], dict):
+                        raise ValueError("Invalid MPC model")
+                    self.model, self.history = saved["model"], saved["forecast"]
+                    mpc_learning.reset_pending(self.model)
+                    self.history.pop("sample", None)
+            self.loaded = True
+        except Exception:
+            _LOGGER.exception("MPC restore failed, retaining native heating control")
+
+    async def save(self):
+        if not self.loaded or not self.model:
+            return
+        try:
+            await self.store.async_save(
+                deepcopy(
+                    {
+                        "model": self.model,
+                        "forecast": self.history,
+                        "sources": sources(self.config),
+                    }
+                )
+            )
+            self.checkpoint = dt_util.utcnow().timestamp()
+        except Exception:
+            _LOGGER.exception("Could not save ClimatIQ MPC history")
+
+    def prepare(self, now, power, outdoor, plan, defrost):
+        self.forecast = {}
+        self.diagnostics = {"status": "inactive"}
+        self.inputs = (now, power, outdoor, plan, defrost)
+
+    def _frame(self, units):
+        now, power, outdoor, _, defrost = self.inputs
+        meter = (
+            self.hass.states.get(self.config["power_sensor"])
+            if self.config.get("power_sensor")
+            else None
+        )
+        external = (
+            self.hass.states.get(self.config["outdoor_temperature"])
+            if self.config.get("outdoor_temperature")
+            else None
+        )
+        if (
+            defrost
+            or power is None
+            or outdoor is None
+            or not _verified(meter)
+            or not _verified(external)
+            or not 0 <= power <= 50000
+            or not -60 <= outdoor <= 60
+        ):
+            return None
+        frame = {
+            "ts": now.timestamp(),
+            "power_w": power,
+            "power_reported_ts": meter.last_reported.timestamp(),
+            "power_fresh": (now - meter.last_reported).total_seconds() <= 300,
+            "outdoor_c": outdoor,
+            "units": [],
+        }
+        for i, p in enumerate(units):
+            entity = self.native.devices[i]
+            device = self.hass.states.get(entity)
+            sensor = self.hass.states.get(self.native.units[i]["temperature"])
+            samples = p["samples"]
+            if (
+                not _verified(sensor)
+                or not _verified(device)
+                or not samples
+                or p["mode"] not in ("heat", "off")
+                or p["setpoint_c"] is None
+                or not 16 <= p["setpoint_c"] <= 30
+                or not 5 <= samples[-1][1] <= 35
+                or not 0 <= samples[-1][0] <= 1800
+            ):
+                return None
+            frame["units"].append(
+                {
+                    "entity": entity,
+                    "temperature": self.native.units[i]["temperature"],
+                    "mode": p["mode"],
+                    "room_c": samples[-1][1],
+                    "min_c": p["min_c"],
+                    "max_c": p["max_c"],
+                    "setpoint_c": p["setpoint_c"],
+                    "fan": _level(device.attributes.get("fan_mode")),
+                    "trend": _trend(samples),
+                    "reported_ts": sensor.last_reported.timestamp(),
+                    "fresh": samples[-1][0] <= 300,
+                    "options": [],
+                }
+            )
+        return frame
+
+    def _compute(self, frame, window, eligible):
+        mpc_learning.observe(self.model, frame)
+        plan = (
+            mpc_policy.plan(
+                self.model, frame, window, self.config.get("export_eur_kwh")
+            )
+            if eligible
+            else {}
+        )
+        return plan
+
+    async def decide(self, units, command, priority):
+        """Return (index, change, fan label) or None for native fallback."""
+        if not self.loaded or self.inputs is None:
+            self.diagnostics = {"status": "fallback", "reason": "storage"}
+            return None
+        now, power, _, raw, _ = self.inputs
+        self.diagnostics = {
+            "status": "fallback",
+            "reason": "inputs",
+            "samples": self.model.get("samples", 0),
+        }
+        try:
+            frame = self._frame(units)
+            labels = {}
+            window = (
+                slots(raw, self.config, now)
+                if self.config.get("economic_control") is True
+                else []
+            )
+            if not frame:
+                mpc_learning.reset_pending(self.model)
+                frame = {"ts": now.timestamp(), "power_w": power, "power_fresh": False}
+                plan = {}
+            else:
+                if not priority:
+                    for i, (p, u) in enumerate(zip(units, frame["units"], strict=True)):
+                        labels[i] = _options(self.native, i, p, u, now, command)
+                plan = await self.hass.async_add_executor_job(
+                    self._compute, frame, window, not priority
+                )
+                if priority:
+                    self.diagnostics["reason"] = "native_priority"
+            if plan:
+                i, change = plan["index"], plan["change"]
+                if not (
+                    (i is None and change == {})
+                    or (
+                        type(i) is int
+                        and 0 <= i < len(units)
+                        and change in frame["units"][i]["options"]
+                        and all(
+                            type(v) in (float, int) and isfinite(v)
+                            for v in change.values()
+                        )
+                    )
+                ):
+                    raise ValueError("MPC selected an inadmissible step")
+                if not change and command:
+                    self.diagnostics["reason"] = "comfort_correction"
+                    plan = {}
+            self.forecast = await self.hass.async_add_executor_job(
+                mpc_forecast.forecast, self.history, frame, plan, window
+            )
+            if now.timestamp() - self.checkpoint >= 300:
+                await self.save()
+            if not plan:
+                return None
+            self.diagnostics = {
+                "status": "active",
+                "samples": self.model.get("samples", 0),
+                "power_fresh": frame["power_fresh"],
+                "price_slots": len(window),
+                "entity": self.native.devices[i] if i is not None else None,
+                **{
+                    k: plan[k]
+                    for k in (
+                        "reason",
+                        "change",
+                        "confidence",
+                        "energy_kwh",
+                        "cost_eur",
+                    )
+                    if k in plan
+                },
+            }
+            return i, change, labels[i][change["fan"]] if "fan" in change else None
+        except Exception:
+            self.forecast = {}
+            self.diagnostics["reason"] = "planner_error"
+            _LOGGER.exception("MPC unavailable, falling back to native heat control")
+            return None
