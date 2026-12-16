@@ -1,4 +1,4 @@
-"""Local, explicitly observational comfort suggestions from confirmed reports."""
+"""Local comfort preferences from confirmed reports."""
 
 from datetime import timedelta
 import math
@@ -14,6 +14,9 @@ MIN_C = 16.0
 MAX_C = 28.0
 MAX_SHIFT_C = 0.5
 STEP_C = 0.5
+MAX_RAISE_C = 1.5
+MAX_REDUCTION_C = 1.0
+WARM_DAYS = 4
 DUPLICATE_WINDOW = timedelta(minutes=10)
 
 
@@ -42,11 +45,59 @@ async def load_records(store):
     return records
 
 
-def suggestion(records, climate, low, high, now=None):
+def _learn_band(result, days, low, high):
+    """Replay daily votes, never counting the same complaint for two moves."""
+    shift = 0.0
+    recent = []
+    review = None
+    for day in sorted(days):
+        _, vote, room = days[day]
+        # If control already calls for that correction, the reading alone
+        # says nothing about whether the threshold itself should move.
+        if (vote == 1 and room < low + shift) or (vote == -1 and room > high + shift):
+            vote = 0
+        recent = [*recent[-3:], vote]
+        if recent.count(1) >= REQUIRED_DAYS:
+            direction = 1
+        elif recent.count(-1) >= WARM_DAYS:
+            direction = -1
+        else:
+            continue
+        proposed = shift + direction * STEP_C
+        if not (
+            -MAX_REDUCTION_C <= proposed <= MAX_RAISE_C
+            and MIN_C <= low + proposed < high + proposed <= MAX_C
+        ):
+            review = "upper" if direction > 0 else "lower"
+        else:
+            shift = proposed
+            review = None
+        recent.clear()
+    if review:
+        result["review_limit"] = review
+    return {
+        **result,
+        "mode": "active",
+        "status": "adapted"
+        if shift
+        else "collecting"
+        if len(days) < REQUIRED_DAYS
+        else "balanced",
+        "max_shift_c": MAX_RAISE_C,
+        "max_reduction_c": MAX_REDUCTION_C,
+        "warm_required_days": WARM_DAYS,
+        "effective_min_c": low + shift,
+        "effective_max_c": high + shift,
+        "shift_c": shift,
+        "suggested_target_c": result["baseline_target_c"] + shift if shift else None,
+    }
+
+
+def suggestion(records, climate, low, high, now=None, *, active=False):
     """One latest confirmed thermal vote per local day and time bucket.
 
     Old reports, other bands and fan complaints cannot shift a suggested target.
-    The target stays inside the configured band; nothing is applied to control.
+    Observation keeps the original suggestion. Native control moves both limits together.
     """
     now = dt_util.as_local(now or dt_util.now())
     start_hour = now.hour // BUCKET_HOURS * BUCKET_HOURS
@@ -91,10 +142,12 @@ def suggestion(records, climate, low, high, now=None):
         if local.hour // BUCKET_HOURS != start_hour // BUCKET_HOURS:
             continue
         day = local.date()
-        if day not in days or at > days[day][0]:
-            days[day] = (at, THERMAL[kind])
-    votes = [vote for _, vote in days.values()]
+        if day not in days or at >= days[day][0]:
+            days[day] = (at, THERMAL[kind], record["room_c"])
+    votes = [vote for _, vote, _ in days.values()]
     result["days"] = len(votes)
+    if active:
+        return _learn_band(result, days, low, high)
     if len(votes) < REQUIRED_DAYS:
         return result
     direction = next(

@@ -198,6 +198,21 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
     def native_value(self):
         return self.coordinator.data[self._index]["comfort"]
 
+    def comfort_preference(self):
+        low, high = self.unit["min_c"], self.unit["max_c"]
+        learning = suggestion(
+            self.comfort_records if self.comfort_storage_valid else [],
+            self.climate,
+            low,
+            high,
+            active=bool(self.coordinator.native),
+        )
+        if not self.comfort_storage_valid:
+            learning.update(
+                status="storage_error", suggested_target_c=None, shift_c=None
+            )
+        return learning
+
     @property
     def extra_state_attributes(self):
         result = self.coordinator.data[self._index].copy()
@@ -211,15 +226,11 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
                 "readback", {}
             ).get(self.climate)
         state, until = self.automation
-        learning = suggestion(
-            self.comfort_records, self.climate, self.unit["min_c"], self.unit["max_c"]
-        )
-        if not self.comfort_storage_valid:
-            learning.update(
-                status="storage_error",
-                suggested_target_c=None,
-                shift_c=None,
-            )
+        learning = self.comfort_preference()
+        if self.coordinator.native and self.coordinator.native.heat_requested(
+            self.climate
+        ):
+            result["heat_request"] = "pending"
         last = next(
             (
                 item

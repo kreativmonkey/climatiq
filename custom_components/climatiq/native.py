@@ -622,6 +622,7 @@ class NativeControl:
         self.advance_pending = None
         self.boosts = {}
         self.failed_since = {}
+        self.heat_requests = {}
         self.revision = 0
         self.prepared = None
         self.readback_event = None
@@ -828,6 +829,7 @@ class NativeControl:
                 self.prepared = (entity, settings, now + READBACK)
             self.data["pending"] = None
         elif expired or (old is not None and settings != old):
+            self.cancel_heat(entity)
             self.manual_since[entity] = now
             self.boosts.pop(entity, None)
             self.prepared = None
@@ -906,6 +908,75 @@ class NativeControl:
             return "blocked", None
         until = self._paused(entity)
         return ("paused", until) if until else ("active", None)
+
+    def cancel_heat(self, entity, record_id=None):
+        request = self.heat_requests.get(entity)
+        if request and (record_id is None or request[0] == record_id):
+            del self.heat_requests[entity]
+            self.revision += 1
+
+    def heat_requested(self, entity):
+        request = self.heat_requests.get(entity)
+        return bool(request and dt_util.utcnow() < request[1])
+
+    def request_heat(self, entity, record_id, upper_c):
+        """One explicit, session-only request. Never replay feedback from disk."""
+        index = self.devices.index(entity)
+        if self.status(entity)[0] != "active" or not self._fresh(index):
+            return
+        room = self.hass.states.get(self.units[index]["temperature"])
+        if not 5 <= float(room.state) < upper_c:
+            return
+        self.heat_requests[entity] = (
+            record_id,
+            dt_util.utcnow() + INTERVAL + 2 * READBACK,
+        )
+        self.revision += 1
+
+    def _requested_step(self, units):
+        """A person's direct request replaces the need to infer cold from a trend.
+
+        Select only from the same authorized, unblocked profiles as the planner.
+        Never borrow the extended device margin or use a carried reading.
+        """
+        for entity in tuple(self.heat_requests):
+            i = self.devices.index(entity)
+            unit = units[i]
+            if not self.heat_requested(entity) or self._paused(entity):
+                self.heat_requests.pop(entity, None)
+                continue
+            if unit["blocked"] or unit.get("last_known") or not self._fresh(i):
+                continue
+            source = self.hass.states.get(self.units[i]["temperature"])
+            room = float(source.state)
+            if (
+                source.attributes.get("restored")
+                or source.attributes.get("assumed_state")
+                or not 5 <= room < unit["max_c"]
+                or not unit["samples"]
+                or round(room, 3) != unit["samples"][-1][1]
+            ):
+                continue
+            low, high, current, step = (
+                unit[key]
+                for key in ("device_min_c", "device_max_c", "setpoint_c", "step_c")
+            )
+            if not max(16, low) <= current <= min(30, high) or (current - low) % step:
+                continue
+            command = {"index": i, "from_c": current}
+            if unit["mode"] == "off" and unit.get("allow_heat_start"):
+                midpoint = (unit["min_c"] + unit["max_c"]) / 2
+                target = low + math.ceil((midpoint - low) / step) * step
+                if target <= room:
+                    target = low + (math.floor((room - low) / step) + 1) * step
+                command["hvac_mode"] = "heat"
+            elif unit["mode"] == "heat":
+                target = current + step
+            else:
+                continue
+            if max(16, low) <= target <= min(30, high, unit["max_c"]):
+                return {**command, "to_c": target}
+        return None
 
     async def resume(self, entity, until):
         async with self.lock:
@@ -1188,7 +1259,8 @@ class NativeControl:
                     }
                     for field in ("setpoint_margin_c", "allow_heat_start"):
                         units[index].pop(field, None)
-            if not rollbacks and not waiting and not continuation:
+            requested = None if rollbacks else self._requested_step(units)
+            if not requested and not rollbacks and not waiting and not continuation:
                 self._economic_offer(units, now)
             try:
                 command = await control(
@@ -1248,6 +1320,12 @@ class NativeControl:
                         "Rejected a heating command outside the configured profile"
                     )
                     return
+            # A normal comfort correction or rollback has priority. Only a
+            # successful idle plan permits the local, explicit one-shot action.
+            if command is None and requested is not None:
+                command = requested
+                index = command["index"]
+                rollback = economic = False
             if await self.fan.cycle(
                 profiles,
                 now,
@@ -1256,6 +1334,7 @@ class NativeControl:
                 waiting,
                 bool(
                     rollbacks
+                    or requested
                     or continuation
                     or any(u.get("economic_step") for u in units)
                 ),
@@ -1278,6 +1357,8 @@ class NativeControl:
             if continuation is not None and (
                 not switch or entity != continuation or dt_util.utcnow() >= expires
             ):
+                if command is requested and entity == continuation:
+                    self.cancel_heat(entity)
                 return
             self.prepared = None
             if switch:
@@ -1308,11 +1389,23 @@ class NativeControl:
                 or not self._compatible()
                 or self._paused(entity)
                 or dt_util.utcnow() - now > timedelta(seconds=10)
+                or (command is requested and not self.heat_requested(entity))
             ):
                 self.online = False
                 self.data["pending"] = None
+                self.data["next_at"] = next_at
                 await self._save()
                 return
+            if starting and not switch and entity in self.heat_requests:
+                # The request may finish this handshake, never prepare again
+                # after the 15-minute lockout. No extension survives a reload.
+                record_id, deadline = self.heat_requests[entity]
+                self.heat_requests[entity] = (
+                    record_id,
+                    min(deadline, issued + 2 * READBACK),
+                )
+            elif switch or command["to_c"] > command["from_c"]:
+                self.cancel_heat(entity)
             if economic:
                 self.economic_status[entity] = "requested_" + action
                 if action == "advance":

@@ -16,7 +16,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from . import DOMAIN
-from .comfort import DUPLICATE_WINDOW, load_records, timestamp
+from .comfort import DUPLICATE_WINDOW, THERMAL, load_records, timestamp
 
 KINDS = ("too_cold", "too_warm", "comfortable", "too_loud", "draft")
 HISTORY_LIMIT = 500
@@ -29,6 +29,8 @@ def history(hass, entry_id):
 
 
 def _publish_feedback(sensor, records):
+    if (native := sensor.coordinator.native) and sensor.comfort_records != records:
+        native.revision += 1
     for item in tuple(sensor.hass.data[DOMAIN]):
         if item.coordinator.config_entry is sensor.coordinator.config_entry:
             item.comfort_records = records
@@ -37,6 +39,9 @@ def _publish_feedback(sensor, records):
 
 
 def _storage_failed(sensor):
+    if native := sensor.coordinator.native:
+        native.revision += 1
+        native.heat_requests.clear()
     for item in tuple(sensor.hass.data[DOMAIN]):
         if item.coordinator.config_entry is sensor.coordinator.config_entry:
             item.comfort_storage_valid = False
@@ -62,7 +67,9 @@ async def _save_feedback(sensor, store, records):
     _publish_feedback(sensor, records)
 
 
-async def _feedback(sensor, kind, confirmed=False):
+async def _feedback(sensor, kind, confirmed=False, request_heat=False):
+    if request_heat and (kind != "too_cold" or not confirmed):
+        raise ServiceValidationError("Heating requires a confirmed cold report")
     entry = sensor.coordinator.config_entry
     store = history(sensor.hass, entry.entry_id)
     async with sensor.coordinator.feedback_lock:
@@ -75,20 +82,32 @@ async def _feedback(sensor, kind, confirmed=False):
                 item
                 for item in reversed(records)
                 if item.get("climate") == sensor.climate
-                and item.get("feedback") == kind
+                and (
+                    item.get("feedback") == kind
+                    or (
+                        kind in THERMAL
+                        and isinstance(item.get("feedback"), str)
+                        and item["feedback"] in THERMAL
+                    )
+                )
                 and item.get("confirmed", False) is confirmed
                 and (at := timestamp(item.get("at"))) is not None
                 and timedelta(0) <= now - at < DUPLICATE_WINDOW
             ),
             None,
         )
-        if duplicate is not None:
+        if (
+            duplicate is not None
+            and duplicate["feedback"] == kind
+            and (not request_heat or duplicate.get("request_heat") is True)
+        ):
             _publish_feedback(sensor, records)
             return
         record = {
             "id": uuid4().hex,
             "at": now.isoformat(),
             "confirmed": confirmed,
+            **({"request_heat": True} if request_heat else {}),
             "climate": sensor.climate,
             "feedback": kind,
             "room_c": sensor.native_room_c,
@@ -97,6 +116,20 @@ async def _feedback(sensor, kind, confirmed=False):
         }
         updated = [*records[-(HISTORY_LIMIT - 1) :], record]
         await _save_feedback(sensor, store, updated)
+        native = sensor.coordinator.native
+        if native and confirmed and kind in THERMAL:
+            native.cancel_heat(sensor.climate)
+            if request_heat and sensor.available:
+                native.request_heat(
+                    sensor.climate,
+                    record["id"],
+                    sensor.comfort_preference().get(
+                        "effective_max_c", sensor.unit["max_c"]
+                    ),
+                )
+            sensor.async_write_ha_state()
+    if native and request_heat and native.heat_requested(sensor.climate):
+        await sensor.coordinator.async_request_refresh()
 
 
 async def _remove_feedback(sensor, record_id=None):
@@ -117,6 +150,9 @@ async def _remove_feedback(sensor, record_id=None):
         await _save_feedback(
             sensor, store, [item for item in records if item not in matching]
         )
+        if native := sensor.coordinator.native:
+            native.cancel_heat(sensor.climate, record_id)
+            sensor.async_write_ha_state()
 
 
 async def _resume(sensor, until):
@@ -148,7 +184,12 @@ def register(hass):
         if sensor not in sensors or sensor.entity_id != entity_id:
             raise ServiceValidationError("Room configuration changed")
         if call.service == "feedback":
-            await _feedback(sensor, call.data["feedback"], call.data["confirmed"])
+            await _feedback(
+                sensor,
+                call.data["feedback"],
+                call.data["confirmed"],
+                call.data["request_heat"],
+            )
         elif call.service == "discard_feedback":
             await _remove_feedback(sensor, call.data["record_id"])
         elif call.service == "reset_comfort":
@@ -162,6 +203,7 @@ def register(hass):
             {
                 vol.Required("feedback"): vol.In(KINDS),
                 vol.Optional("confirmed", default=False): cv.boolean,
+                vol.Optional("request_heat", default=False): cv.boolean,
             },
         ),
         ("discard_feedback", {vol.Required("record_id"): str}),

@@ -1090,6 +1090,74 @@ def test_learning_confirmation_and_retraction_are_room_scoped(page):
     assert page.locator("#plus").is_disabled()
 
 
+@pytest.mark.parametrize("language", ["de", "en"])
+def test_native_cold_feedback_requests_heat_only_from_direct_active_vote(
+    page, language
+):
+    page.evaluate(
+        """language => {
+          hass.locale={language};
+          window.comfortState=(state, attributes={}) => {
+            const room=hass.states["sensor.room"];
+            hass.states["sensor.room"]={...room,attributes:{...room.attributes,
+              native_control:true,automation_state:state,comfort_feedback_last_id:"first",
+              comfort_learning:{mode:"active",status:"suggested",days:4,local_hours:"18:00–21:00",
+                suggested_target_c:22.25,effective_min_c:21.5,effective_max_c:23,review_limit:"upper",
+                min_limit_c:20,max_limit_c:21.5,shift_c:1.5},...attributes}};
+            card.hass={...hass,states:{...hass.states}};
+          };
+          comfortState("active");
+        }""",
+        language,
+    )
+    page.locator(".summary").click()
+    expect(page.locator("#feedbackNote")).to_contain_text(
+        "das Heizen starten" if language == "de" else "start heating"
+    )
+    page.locator("#learningLabel").click()
+    expect(page.locator("#learning")).to_contain_text(
+        "Bevorzugter Bereich 21,5 °C – 23 °C · Startbereich 20 °C – 21,5 °C"
+        if language == "de"
+        else "Preferred range 21.5 °C – 23 °C · Initial range 20 °C – 21.5 °C"
+    )
+    page.locator("[data-kind=too_cold]").click()
+    expect(page.locator("#learning")).to_contain_text(
+        "Obergrenze prüfen" if language == "de" else "Review that limit"
+    )
+    vote = {"entity_id": "sensor.room", "feedback": "too_cold", "confirmed": True}
+    assert page.evaluate("calls") == [
+        ["climatiq", "feedback", {**vote, "request_heat": True}]
+    ]
+    page.evaluate("comfortState('active',{heat_request:'pending'})")
+    expect(page.locator("#automation")).to_contain_text(
+        "Heizanfrage wartet" if language == "de" else "Heating request awaiting"
+    )
+    page.locator("#plus").click()
+    page.locator("#confirmReason").click()
+    assert page.evaluate("calls.at(-1)") == ["climatiq", "feedback", vote]
+    page.locator("#discard").click()
+    expect(page.locator("#feedback")).to_contain_text(
+        "Gerätebefehle bleiben wirksam"
+        if language == "de"
+        else "commands already issued remain"
+    )
+    for state, attributes in [
+        ("paused", {}),
+        ("holding", {}),
+        ("active", {"shadow_control": True}),
+        ("active", {"native_control": False, "shadow_control": False}),
+    ]:
+        page.evaluate(
+            "args => comfortState(...args)",
+            [state, {**attributes, "heat_request": None}],
+        )
+        expect(page.locator("#feedbackNote")).to_contain_text(
+            "zur Beobachtung" if language == "de" else "for observation"
+        )
+        page.locator("[data-kind=too_cold]").click()
+        assert page.evaluate("calls.at(-1)") == ["climatiq", "feedback", vote]
+
+
 def plant_activity(page, attributes=None, state="running", plant="abc"):
     page.evaluate(
         """({attributes,state,plant}) => {

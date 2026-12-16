@@ -23,6 +23,11 @@ feedback:
       default: false
       selector:
         boolean:
+    request_heat:
+      required: false
+      default: false
+      selector:
+        boolean:
 discard_feedback:
   fields:
     entity_id:

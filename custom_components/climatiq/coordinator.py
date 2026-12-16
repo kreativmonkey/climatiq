@@ -21,6 +21,7 @@ from homeassistant.util.unit_conversion import (
 )
 from homeassistant.util import dt as dt_util
 
+from . import DOMAIN
 from .api import BackendError, assess, check_backend, preview
 from .inference import PlantEstimator
 from .economic import compare
@@ -542,15 +543,23 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             snapshot = input_snapshot(self.hass, config["units"])
         now = dt_util.utcnow()
         humidity = _reading(self.hass, config["outdoor_humidity"], humidity=True)
+        # Assess, plan and display the same band. Saved votes always refer
+        # to the original configuration so a preference cannot compound.
+        preferences = {
+            sensor.climate: sensor.comfort_preference()
+            for sensor in self.hass.data.get(DOMAIN, ())
+            if sensor.coordinator is self and self.native
+        }
         rooms = []
         for unit in config["units"]:
+            preference = preferences.get(unit["climate"], {})
             sensor = unit["temperature"]
             if sensor:
                 self._quality(unit, now)
             rooms.append(
                 {
-                    "min_c": unit["min_c"],
-                    "max_c": unit["max_c"],
+                    "min_c": preference.get("effective_min_c", unit["min_c"]),
+                    "max_c": preference.get("effective_max_c", unit["max_c"]),
                     "room_c": _reading(
                         self.hass, sensor or unit["climate"], climate=not sensor
                     ),
@@ -626,7 +635,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 if config.get("adaptive_range") and profile["samples"]:
                     direction = (
                         "raise"
-                        if profile["samples"][-1][1] < unit["min_c"]
+                        if profile["samples"][-1][1] < profile["min_c"]
                         else "reduce"
                     )
                     suggestion = self.learning.suggestions.get(unit["climate"], {})

@@ -10,7 +10,7 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 - **You're in control.** Manual setpoint and fan changes pause heating control for 30 minutes. Switching a unit off manually prevents automatic restarts until you return control.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.14.0 · App 0.9.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.15.0 · App 0.9.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 [Feature overview](#feature-overview) · [Get started](#get-started) · [Try heating control](#try-heating-control)
 
@@ -54,7 +54,9 @@ Select **ClimatIQ · Flow** in the visual editor. The centre shows the outdoor t
 
 Tap the outdoor unit for system details or any indoor unit for its room dialog. Orange dots move toward rooms reporting heating. Blue dots reverse direction during reported cooling. A mode alone does not establish a heat flow. The markers show direction only. Motion respects reduced-motion preferences and can be turned off in the editor.
 
-After you raise or lower the setpoint, you can confirm “Too cold” or “Too warm” as a separate feedback action. No reason is recorded automatically. Shadow mode keeps feedback available and disables device controls.
+**Too cold right now?** Tap **Too cold** in the room dialog. With native control active, a direct tap asks for one heating step or an authorized start, even inside the comfort range. A fresh room reading, room and device limits, manual pauses, other rooms' comfort needs and the 15-minute system interval still apply. The request expires after 18 minutes at most or on reload. **Comfortable**, **Too warm** or removing that vote cancels a pending request. Commands already sent remain in effect. ClimatIQ does not automatically switch the unit off.
+
+After you raise or lower the setpoint, you can confirm “Too cold” or “Too warm” as a separate feedback action. Confirming this reason records a vote only. Shadow mode keeps feedback available and disables device controls.
 
 To generate a whole dashboard automatically, paste this optional [template](custom_components/climatiq/dashboard.yaml) into the raw configuration editor of a new dashboard.
 
@@ -82,7 +84,7 @@ strategy:
 | Electrical power | Helps estimate compressor activity and predict room temperature. | Economic heating and fan learning |
 | Electricity consumption and heating degree days | Compares daily use and consumption per heating degree day. | No |
 | Compressor activity and defrost | Shows measured signals or estimates per outdoor unit. | Possible defrost or idle can veto fan increases |
-| Comfort feedback | Suggests a preferred temperature by time of day. | Noise or draft feedback blocks fan increases for 24 hours |
+| Comfort feedback | Learns a preferred range by time of day. | Native control uses that range. Noise or draft feedback blocks fan increases for 24 hours |
 | Room temperature forecasts | Evaluates 30- and 60-minute predictions against actual readings. | Via optional economic heating |
 | Sensor quality | Tracks typical reporting intervals and separates unchanged readings from late, missing and suspicious ones. | A suspected frozen room reading can block heating adjustments. |
 | External sensor failure | Can undo a confirmed increase above the room band in single steps. | Only with native control and continued ownership |
@@ -142,11 +144,11 @@ A lower value means less electricity per degree day. Compare periods with the sa
 
 Daily values use Home Assistant Recorder's five-minute statistics and local midnight. Choose an energy sensor with state class `total` or `total_increasing`. The outdoor sensor needs mean statistics. A dash means the required data is missing or the ratio is undefined because there are no heating degree days. These readings work in shadow mode and do not change control decisions.
 
-## What ClimatIQ learns in observation mode
+## How ClimatIQ learns your comfort range
 
-Open a room and expand **Comfort learning and forecast**. Suggestions stay inside the limits you set. Comfort suggestions remain advisory. Validated room forecasts can influence the optional economic heating decision.
+Open a room and expand **Comfort learning and forecast**. Choose a starting range that usually feels comfortable. The controller can hold anywhere in this range. Its midpoint guides starts. In native mode the range shown on the card also guides heating and economic planning. Observation and shadow mode keep suggestions advisory. Validated room forecasts can influence the optional economic heating decision.
 
-- **Time of day.** Explicit comfort reports count once per local day in each three-hour period. The last confirmed temperature report for that room and period wins. After at least three days with the same comfort band in the past 60 days, a 75% majority can shift the suggested target up or down by up to 0.5 °C from the midpoint. Noise and draft reports have no temperature vote. Remove a mistaken report in the dialog. The Home Assistant action `climatiq.reset_comfort` permanently clears the selected room's feedback.
+- **Time of day.** Explicit comfort reports count once per local day in each three-hour period. The last confirmed temperature report for that room and period wins. Native control shifts both limits by 0.5 °C after three cold votes in up to four reported days, or four consecutive warm votes on separate days. Each move needs new votes. A comfortable vote helps keep the current range. If the room is already too cold or too warm by the controller's own criteria, a matching report does not move the limits further. For example, 21.5–23 °C can become 22–23.5 °C in the morning. The room retains the same temperature span. The last 60 days of votes for your original settings determine the range, up to 1.5 °C warmer or 1 °C cooler, always within 16–28 °C. With no remaining evidence the original settings apply again. Noise and draft reports have no temperature vote. Remove a mistaken report in the dialog. The Home Assistant action `climatiq.reset_comfort` permanently clears the selected room's feedback.
 - **Temperature forecast.** Each room learns from five-minute observations. The integration checks predictions 30 and 60 minutes later. It compares the error of holding the current reading with a basic model and a model that can also use outdoor temperature, system power, room humidity and ventilation. It displays a learned forecast only after validation on at least 12 separate windows. View `thermal_quality` on the comfort sensor for mean absolute errors in °C and the selected model. Home Assistant saves the training observations and validation errors every 30 minutes and on orderly shutdown or reload. Changes to sensor assignments or equipment can invalidate the saved model. Confirmed comfort reports are saved separately. See [local history import](docs/history.md).
 - **Optional measurements.** Under **Ventilation and compressor**, add any available airflow, supply and extract temperature sensors. Use the actual outdoor unit's running and defrost signals for starts, runtime and defrost duration. A frequency sensor in Hz adds a separate measurement. Indoor unit heating mode alone cannot establish that the compressor is running.
 
@@ -211,7 +213,7 @@ Use the room sensor's history to compare the actual setpoint (`shadow_observed_c
 
 ## Try heating control
 
-Start by checking the readings and recording comfort feedback. Feedback stays in Home Assistant and informs comfort suggestions. It never directly changes temperatures. The optional heating preview runs a separate simulation and can differ from actual commands.
+Start by checking the readings and recording comfort feedback. Home Assistant keeps individual votes local. To request heat through climatiq.feedback, send too_cold with both confirmed and request_heat set to true. Both default to false. The optional heating preview runs a separate simulation and can differ from actual commands.
 
 1. Verify that each indoor unit accepts its advertised **0.5 or 1 °C** step. Choose a separate room temperature sensor for each controlled room and use Celsius in Home Assistant.
 2. Open **Settings → Devices & services → ClimatIQ → Reconfigure → Switch control mode only**. Existing room assignments, sensors and comfort bands stay in place.
@@ -219,7 +221,7 @@ Start by checking the readings and recording comfort feedback. Feedback stays in
 4. Disable all other writers. Choose **Native**, review the device list, start permissions and enable signal, then confirm. ClimatIQ blocks heating if a unit is cooling or has an unknown operating mode. It cannot detect every third-party automation.
 5. Check the first readback. To stop, switch back to **Shadow** before restoring the previous controller. This clears start permissions and leaves the current device settings in place.
 
-ClimatIQ selects one adjustment per outdoor unit every 15 minutes at most. A start needs at least five minutes of sustained cold without recovery. If needed, Home Assistant first sets a target near the middle of the comfort band while the unit is off. Only a matching readback and renewed demand permit the second call to switch to Heat. A shared room sensor cannot start another unit while one using that sensor is heating. ClimatIQ does not switch units off automatically. Devices that cannot confirm a setpoint while off may need a manual start.
+ClimatIQ selects one adjustment per outdoor unit every 15 minutes at most. An automatic start needs at least five minutes of sustained cold without recovery. An explicit cold request supplies the demand directly. If needed, Home Assistant first sets a target near the middle of the comfort band while the unit is off. Only a matching readback and renewed demand permit the second call to switch to Heat. A shared room sensor cannot start another unit while one using that sensor is heating. ClimatIQ does not switch units off automatically. Devices that cannot confirm a setpoint while off may need a manual start.
 
 ### Follow the planner
 

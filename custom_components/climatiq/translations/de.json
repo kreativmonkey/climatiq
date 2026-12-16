@@ -47,7 +47,7 @@
       },
       "room": {
         "title": "Innengerät {current} von {total}",
-        "description": "{climate} ({entity_id}) · Wähle Komfortgrenzen in °C und einen externen Raumfühler. Ohne Raumfühler ist nur die Anzeige verfügbar. Für die Regelung gelten Grenzen zwischen 16 und 28 °C. Auto nutzt die gemeldete Schrittweite. Wähle 1 K, wenn das Gerät halbe Grad rundet.",
+        "description": "{climate} ({entity_id}) · Wähle einen externen Raumfühler und einen angenehmen Startbereich. Die native Regelung kann beide Grenzen je Tageszeit gemeinsam um bis zu 1,5 K anheben oder 1 K senken. Ohne Raumfühler ist nur die Anzeige verfügbar. Für die Regelung gelten Grenzen zwischen 16 und 28 °C. Auto nutzt die gemeldete Schrittweite. Wähle 1 K, wenn das Gerät halbe Grad rundet.",
         "data": {
           "temperature": "Raumtemperatursensor (optional)",
           "min_c": "Untere Komforttemperatur (°C)",
@@ -308,7 +308,7 @@
   "services": {
     "feedback": {
       "name": "Komfort melden",
-      "description": "Speichert die Wahrnehmung im Raum ohne Geräteeingriff.",
+      "description": "Speichert die Rückmeldung lokal. Bestätigte Meldungen beeinflussen die native Heizregelung.",
       "fields": {
         "entity_id": {
           "name": "Komfortsensor",
@@ -320,7 +320,11 @@
         },
         "confirmed": {
           "name": "Persönliche Meldung bestätigen",
-          "description": "Nur bestätigte Meldungen fließen in Vorschläge ein. Für automatische Aufrufe ausgeschaltet lassen."
+          "description": "Für automatische Aufrufe ausgeschaltet lassen. Bestätigte Meldungen zählen für die bevorzugte Temperatur."
+        },
+        "request_heat": {
+          "name": "Wärme anfordern",
+          "description": "Bei bestätigtem „Zu kühl“ einen Heizstart oder eine Erhöhung anfordern. Freigaben und Wartezeiten gelten weiterhin."
         }
       }
     },

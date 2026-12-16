@@ -346,3 +346,47 @@ async def test_learning_actions_require_existing_permissions(
             blocking=True,
             context=Context(user_id="missing"),
         )
+
+
+def learned(kinds, room=21.95, low=21.5, high=23):
+    now = dt_util.now().replace(hour=8, minute=0)
+    records = [
+        report(now, day, kind, room_c=room, min_c=low, max_c=high)
+        for day, kind in enumerate(reversed(kinds))
+    ]
+    return comfort.suggestion(records, "climate.a", low, high, now, active=True)
+
+
+def test_native_feedback_moves_the_band_and_keeps_confirmed_comfort():
+    cold, ok, warm = "too_cold", "comfortable", "too_warm"
+    assert learned([cold, ok, cold])["shift_c"] == 0
+    assert learned([cold, ok, cold, cold])["shift_c"] == 0.5
+    assert learned([cold] * 3 + [ok] * 5)["shift_c"] == 0.5
+    assert learned([warm] * 3)["shift_c"] == 0
+    assert learned([warm] * 4)["shift_c"] == -0.5
+    # Once below the new floor, the same temperature cannot ratchet it higher.
+    result = learned([cold] * 12)
+    assert (result["effective_min_c"], result["effective_max_c"]) == (22, 23.5)
+
+
+@pytest.mark.parametrize(
+    "kind,room,shift,limit",
+    [("too_cold", 23, 1.5, "upper"), ("too_warm", 21.5, -1, "lower")],
+)
+def test_native_preferences_require_new_days_per_step_and_limit_drift(
+    kind, room, shift, limit
+):
+    assert learned([kind] * 5, room)["shift_c"] == (0.5 if shift > 0 else -0.5)
+    result = learned([kind] * 12, room)
+    assert result["shift_c"] == shift
+    assert result["review_limit"] == limit
+    assert result["effective_max_c"] - result["effective_min_c"] == 1.5
+
+
+@pytest.mark.parametrize(
+    "kind,room,low,high", [("too_cold", 27, 26.5, 28), ("too_warm", 17, 16, 17.5)]
+)
+def test_native_hard_limits_do_not_squeeze_the_band(kind, room, low, high):
+    result = learned([kind] * 4, room, low, high)
+    assert (result["effective_min_c"], result["effective_max_c"]) == (low, high)
+    assert result["shift_c"] == 0

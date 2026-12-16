@@ -47,7 +47,7 @@
       },
       "room": {
         "title": "Indoor unit {current} of {total}",
-        "description": "{climate} ({entity_id}) · Choose comfort limits in °C and an external room sensor. Without a room sensor, only monitoring is available. Heating control requires limits between 16 and 28 °C. Auto follows the reported step. Select 1 K if the unit rounds half degrees.",
+        "description": "{climate} ({entity_id}) · Choose an external room sensor and a comfortable starting range. Native control can shift both limits together by up to 1.5 K warmer or 1 K cooler by time of day. Without a room sensor, only monitoring is available. Heating control requires limits between 16 and 28 °C. Auto follows the reported step. Select 1 K if the unit rounds half degrees.",
         "data": {
           "temperature": "Room temperature sensor (optional)",
           "min_c": "Minimum comfortable temperature (°C)",
@@ -308,7 +308,7 @@
   "services": {
     "feedback": {
       "name": "Record comfort feedback",
-      "description": "Saves a room observation without adjusting the device.",
+      "description": "Saves feedback locally. Confirmed reports influence native heating control.",
       "fields": {
         "entity_id": {
           "name": "Comfort sensor",
@@ -320,7 +320,11 @@
         },
         "confirmed": {
           "name": "Confirm personal feedback",
-          "description": "Only confirmed feedback contributes to suggestions. Leave off for automated calls."
+          "description": "Leave off for automated calls. Confirmed reports count towards temperature preferences."
+        },
+        "request_heat": {
+          "name": "Request heat",
+          "description": "Request one start or increase for a confirmed cold report. Permissions and waiting periods still apply."
         }
       }
     },

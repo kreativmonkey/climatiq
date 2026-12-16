@@ -126,8 +126,8 @@ async def compare(hass, config, plan, rooms, profiles, learning, now, watts):
             units.append(
                 {
                     "room_c": room["room_c"] if usable else None,
-                    "min_c": unit["min_c"],
-                    "max_c": unit["max_c"],
+                    "min_c": profile.get("min_c", unit["min_c"]),
+                    "max_c": profile.get("max_c", unit["max_c"]),
                     "forecast_30_c": forecast(room, 30) if usable else None,
                     "forecast_60_c": forecast(room, 60) if usable else None,
                     "power_kw": watts / 1000

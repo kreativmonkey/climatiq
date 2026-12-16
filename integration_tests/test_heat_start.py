@@ -555,3 +555,156 @@ async def test_start_logs_mode_and_only_confirmed_phases_once(hass, heat_plant):
     assert [r["action"] for r in readbacks] == ["prepare_heat", "start_heat"]
     assert all(r["result"] == "confirmed" and r["unit"] == 1 for r in readbacks)
     assert CLIMATE not in str(headers)
+
+
+def feedback_sensor(hass):
+    return next(sensor for sensor in hass.data["climatiq"] if sensor.climate == CLIMATE)
+
+
+async def comfort_feedback(hass, feedback="too_cold", **data):
+    await hass.services.async_call(
+        "climatiq",
+        "feedback",
+        {
+            "entity_id": feedback_sensor(hass).entity_id,
+            "feedback": feedback,
+            "confirmed": True,
+            **data,
+        },
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+
+async def set_feedback_room(hass, entry, value="21.95"):
+    hass.states.async_set(ROOM, value, ROOM_ATTRS)
+    await refresh(hass, entry)
+
+
+async def test_confirmed_cold_feedback_starts_heat_inside_band(hass, heat_plant):
+    entry, writes, _, responses, _ = heat_plant
+    await set_feedback_room(hass, entry)
+    assert writes == []
+
+    await comfort_feedback(hass, request_heat=True)
+    assert writes == [temperature_write()]
+    assert responses[-1]["command"] is None
+
+    await comfort_feedback(hass, request_heat=True)
+    await refresh(hass, entry)
+    assert writes == [temperature_write()]
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, "temperature": 22.5})
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    assert writes == [temperature_write(), mode_write()]
+
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 22.5})
+    await hass.async_block_till_done()
+    await comfort_feedback(hass, request_heat=True)
+    await refresh(hass, entry)
+    assert writes == [temperature_write(), mode_write()]
+
+
+@pytest.mark.parametrize("cancel", ["comfortable", "too_warm", "discard"])
+async def test_feedback_cancellation_prevents_mode_switch(
+    hass, heat_plant, freezer, cancel
+):
+    entry, writes, _, _, _ = heat_plant
+    await set_feedback_room(hass, entry)
+    await comfort_feedback(hass, request_heat=True)
+    assert writes == [temperature_write()]
+
+    if cancel == "discard":
+        sensor = feedback_sensor(hass)
+        await hass.services.async_call(
+            "climatiq",
+            "discard_feedback",
+            {
+                "entity_id": sensor.entity_id,
+                "record_id": sensor.extra_state_attributes["comfort_feedback_last_id"],
+            },
+            blocking=True,
+        )
+    else:
+        await comfort_feedback(hass, feedback=cancel)
+
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, "temperature": 22.5})
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    assert writes == [temperature_write()]
+
+    # Cooldown is still in effect after the cancellation. At fourteen
+    # minutes the new vote is outside feedback deduplication.
+    freezer.tick(timedelta(minutes=14))
+    await set_feedback_room(hass, entry)
+    await comfort_feedback(hass, request_heat=True)
+    await refresh(hass, entry)
+    assert writes == [temperature_write()]
+
+
+async def test_feedback_without_heat_request_only_records_vote(hass, heat_plant):
+    entry, writes, _, _, _ = heat_plant
+    await set_feedback_room(hass, entry)
+    await comfort_feedback(hass)
+    await refresh(hass, entry)
+    assert feedback_sensor(hass).extra_state_attributes["comfort_feedback_last_id"]
+    assert writes == []
+
+
+@pytest.mark.parametrize("boundary", ["stale", "upper_bound", "paused"])
+async def test_feedback_heat_respects_local_start_guards(
+    hass, heat_plant, freezer, boundary
+):
+    entry, writes, _, _, _ = heat_plant
+    await set_feedback_room(hass, entry, "23" if boundary == "upper_bound" else "21.95")
+    if boundary == "stale":
+        freezer.tick(timedelta(seconds=301))
+    if boundary == "paused":
+        hass.states.async_set(CLIMATE, "off", {**ATTRS, "temperature": 20.5})
+        await hass.async_block_till_done()
+        await refresh(hass, entry)
+        assert entry.runtime_data.native.status(CLIMATE)[0] == "paused"
+
+    await comfort_feedback(hass, request_heat=True)
+    await refresh(hass, entry)
+    assert writes == []
+
+
+@pytest.mark.parametrize("heat_plant", [{"permission": []}], indirect=True)
+async def test_feedback_heat_requires_automatic_start_permission(hass, heat_plant):
+    entry, writes, _, _, _ = heat_plant
+    await set_feedback_room(hass, entry)
+    await comfort_feedback(hass, request_heat=True)
+    await refresh(hass, entry)
+    assert writes == []
+
+
+async def test_observation_does_not_swallow_direct_request_or_cancellation(
+    hass, heat_plant
+):
+    entry, writes, *_ = heat_plant
+    await set_feedback_room(hass, entry)
+    await comfort_feedback(hass, "comfortable")
+    await comfort_feedback(hass)
+    await comfort_feedback(hass, request_heat=True)
+    assert writes == [temperature_write()]
+    await comfort_feedback(hass, "comfortable")
+    assert "heat_request" not in feedback_sensor(hass).extra_state_attributes
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, "temperature": 22.5})
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    assert writes == [temperature_write()]
+
+
+async def test_expired_preparation_cannot_restart_a_feedback_request(
+    hass, heat_plant, freezer
+):
+    entry, writes, *_ = heat_plant
+    await set_feedback_room(hass, entry)
+    await comfort_feedback(hass, request_heat=True)
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, "temperature": 22.5})
+    await hass.async_block_till_done()
+    await set_feedback_room(hass, entry, "22.51")
+    freezer.tick(timedelta(minutes=16))
+    await set_feedback_room(hass, entry)
+    assert writes == [temperature_write()]

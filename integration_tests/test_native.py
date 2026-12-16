@@ -1011,3 +1011,81 @@ async def test_last_known_consumed_across_heads_sharing_room_sensor(
         hass.states.async_set(ROOM, "19", {"unit_of_measurement": "°C"})
         assert native._unused_report(0)
     native.data.get(event, {}).pop(peer, None)
+
+
+async def test_direct_cold_vote_raises_only_once_inside_band(hass, plant, freezer):
+    entry, writes, requests = plant
+    hass.states.async_set(ROOM, "21.95", {"unit_of_measurement": "°C"})
+    await refresh(hass, entry)
+    sensor = next(s for s in hass.data["climatiq"] if s.climate == CLIMATE)
+    payload = {
+        "entity_id": sensor.entity_id,
+        "confirmed": True,
+        "feedback": "too_cold",
+        "request_heat": True,
+    }
+    await hass.services.async_call("climatiq", "feedback", payload, blocking=True)
+    assert writes == [{"entity_id": CLIMATE, "temperature": 22.5}]
+    assert "heat_request" not in sensor.extra_state_attributes
+    assert "feedback" not in str(requests[-1])
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 22.5})
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    await hass.services.async_call("climatiq", "feedback", payload, blocking=True)
+    freezer.tick(timedelta(minutes=16))
+    hass.states.async_set(ROOM, "21.95", {"unit_of_measurement": "°C"})
+    await refresh(hass, entry)
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize(
+    "kind,room,limits,target",
+    [
+        ("too_cold", 20.4, (20.5, 24.5), 22.5),
+        ("too_warm", 23.6, (19.5, 23.5), 21.5),
+        ("comfortable", 20.4, (20, 24), None),
+    ],
+)
+async def test_learned_limits_drive_real_planner_without_changing_configuration(
+    hass, plant, freezer, kind, room, limits, target
+):
+    from custom_components.climatiq.actions import history
+
+    entry, writes, requests = plant
+    now = dt_util.now()
+    records = [
+        {
+            "id": str(day),
+            "climate": CLIMATE,
+            "confirmed": True,
+            "feedback": kind,
+            "room_c": room,
+            "min_c": 20,
+            "max_c": 24,
+            "at": (now - timedelta(days=day)).isoformat(),
+        }
+        for day in (1, 2, 3, 4)
+    ]
+    await history(hass, entry.entry_id).async_save(records)
+    hass.states.async_set(ROOM, str(room), {"unit_of_measurement": "°C"})
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(seconds=90))
+    hass.states.async_set(ROOM, str(room), {"unit_of_measurement": "°C"})
+    await refresh(hass, entry)
+    profile = requests[-1]["units"][0]
+    assert (profile["min_c"], profile["max_c"]) == limits
+    sensor = next(s for s in hass.data["climatiq"] if s.climate == CLIMATE)
+    attrs = sensor.extra_state_attributes
+    assert (attrs["min_c"], attrs["max_c"]) == limits
+    assert (sensor.unit["min_c"], sensor.unit["max_c"]) == (20, 24)
+    assert attrs["comfort_learning"]["mode"] == "active"
+    assert writes == (
+        [] if target is None else [{"entity_id": CLIMATE, "temperature": target}]
+    )
+    await hass.services.async_call(
+        "climatiq", "reset_comfort", {"entity_id": sensor.entity_id}, blocking=True
+    )
+    await refresh(hass, entry)
+    profile = requests[-1]["units"][0]
+    assert (profile["min_c"], profile["max_c"]) == (20, 24)

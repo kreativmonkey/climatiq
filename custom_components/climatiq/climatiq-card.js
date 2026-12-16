@@ -25,11 +25,15 @@
       expand: "Komfort und Bedienung öffnen", collapse: "Komfort und Bedienung schließen",
       source: "Messung am Innengerät", external: "Raumfühler",
       limits: "Bereich", step: "Schritt",
-      feeling: "Wie fühlt es sich an?", feedbackNote: "Deine Meldung bleibt lokal und ändert den Sollwert nicht.",
+      feeling: "Wie fühlt es sich an?", feedbackNote: "Deine Meldung wird lokal zur Beobachtung gespeichert.",
+      feedbackHeat: "Bei „Zu kühl“ kann die Automatik das Heizen starten oder den Gerätesollwert um einen Schritt erhöhen. Die Schutzregeln gelten weiterhin.",
+      heatPending: "Heizanfrage wartet auf die Regelung.",
       too_cold: "Zu kühl", too_warm: "Zu warm", comfortable: "Angenehm", too_loud: "Zu laut", draft: "Zugluft",
-      feedbackSaved: "Feedback lokal gespeichert. Kein unmittelbares Schalten.",
+      feedbackSaved: "Feedback lokal gespeichert.",
       feedbackFailed: "Feedback nicht gespeichert. Bitte erneut versuchen.",
-      discarded: "Letzte Meldung entfernt.", discardFailed: "Meldung konnte nicht entfernt werden.",
+      discarded: "Letzte Meldung entfernt.",
+      discardedNative: "Letzte Meldung entfernt. Bereits ausgeführte Gerätebefehle bleiben wirksam.",
+      discardFailed: "Meldung konnte nicht entfernt werden.",
       automation: "Automatik", disconnected: "Nicht verbunden", paused: "Manuell pausiert",
       preview: "Heizvorschau ohne Schaltung", noPreview: "Kein Sollwertvorschlag", conflict: "Betriebsarten der Anlage prüfen",
       shadow: "Schattenregelung", shadowWaiting: "Wartet auf Messwerte", shadowBlocked: "Gesperrt",
@@ -60,11 +64,15 @@
       expand: "Open comfort and controls", collapse: "Close comfort and controls",
       source: "Indoor unit reading", external: "Room sensor",
       limits: "Range", step: "Step",
-      feeling: "How does it feel?", feedbackNote: "Feedback stays local and leaves the setpoint unchanged.",
+      feeling: "How does it feel?", feedbackNote: "Feedback is stored locally for observation.",
+      feedbackHeat: "With ‘Too cold’, automation may start heating or raise the device setpoint by one step. Heating safeguards still apply.",
+      heatPending: "Heating request awaiting the controller.",
       too_cold: "Too cold", too_warm: "Too warm", comfortable: "Comfortable", too_loud: "Too loud", draft: "Draft",
-      feedbackSaved: "Feedback stored locally. No immediate device changes.",
+      feedbackSaved: "Feedback stored locally.",
       feedbackFailed: "Feedback not saved. Please try again.",
-      discarded: "Last report removed.", discardFailed: "Could not remove the report.",
+      discarded: "Last report removed.",
+      discardedNative: "Last report removed. Any device commands already issued remain in effect.",
+      discardFailed: "Could not remove the report.",
       automation: "Automation", disconnected: "Not connected", paused: "Paused",
       preview: "Heating preview only", noPreview: "No proposed setpoint", conflict: "Check system operating modes",
       shadow: "Shadow control", shadowWaiting: "Waiting for readings", shadowBlocked: "Blocked",
@@ -282,7 +290,7 @@
       this._el.plus.addEventListener("click", () => this._adjust(1));
       this._el.feelings.addEventListener("click", event => {
         const kind = event.target.closest("button[data-kind]")?.dataset.kind;
-        if (kind) this._comfortAction("feedback", kind);
+        if (kind) this._comfortAction("feedback", kind, kind === "too_cold");
       });
       this._el.resume.addEventListener("click", () => this._comfortAction("resume"));
       this._el.discard.addEventListener("click", () => this._comfortAction("discard_feedback"));
@@ -350,7 +358,12 @@
         device.temperature >= device.min_temp && device.temperature <= device.max_temp;
       const rawState = sensor?.state;
       const state = ["below", "within", "above", "unavailable"].includes(rawState) ? rawState : "unknown";
-      return { sensor, attrs, climateId, climate, device, unit, step, canAdjust, state };
+      const canRequestHeat = attrs.native_control === true && attrs.automation_state === "active" &&
+        attrs.shadow_control !== true && attrs.control_requires_confirmation !== true &&
+        state !== "unavailable" && attrs.comfort_learning?.mode === "active" &&
+        attrs.comfort_learning.status !== "storage_error" &&
+        (climate?.state === "heat" || (climate?.state === "off" && attrs.automatic_heat === true));
+      return { sensor, attrs, climateId, climate, device, unit, step, canAdjust, canRequestHeat, state };
     }
 
     _next(model, direction) {
@@ -376,7 +389,7 @@
       const displayUnit = this._hass?.config?.unit_system?.temperature === "°F" ? "°F" : "°C";
       const comfort = value => temp(finite(value) && displayUnit === "°F" ? value * 9 / 5 + 32 : value, displayUnit);
       const set = (id, value) => { if (this._el[id].textContent !== value) this._el[id].textContent = value; };
-      for (const id of ["feeling", "feedbackNote", "resume"]) set(id, labels[id]);
+      for (const id of ["feeling", "resume"]) set(id, labels[id]);
       const canFeedback = !!model.attrs.climatiq_system && !!model.sensor &&
         typeof this._hass?.callService === "function";
       for (const button of this._el.feelings.querySelectorAll("button")) {
@@ -386,6 +399,7 @@
       const needsConfirmation = model.attrs.control_requires_confirmation === true;
       const automation = needsConfirmation ? "blocked" : model.attrs.native_control === true ? model.attrs.automation_state : "disconnected";
       const learning = model.attrs.comfort_learning;
+      set("feedbackNote", model.canRequestHeat ? labels.feedbackHeat : labels.feedbackNote);
       this._el.insights.hidden = !learning;
       if (learning) {
         set("learningLabel", de ? "Komfortlernen und Prognose" : "Comfort learning and forecast");
@@ -393,9 +407,19 @@
         const target = finite(learning.suggested_target_c) ?
           (de ? "Vorschlag " : "Suggestion ") + comfort(learning.suggested_target_c) :
           (de ? "Noch kein Vorschlag" : "No suggestion yet");
+        const preferred = learning.mode === "active" && finite(learning.effective_min_c) && finite(learning.effective_max_c)
+          ? (de ? "Bevorzugter Bereich " : "Preferred range ") +
+            `${comfort(learning.effective_min_c)} – ${comfort(learning.effective_max_c)}` : target;
+        const original = learning.mode === "active" && learning.shift_c && finite(learning.min_limit_c) && finite(learning.max_limit_c)
+          ? (de ? " · Startbereich " : " · Initial range ") +
+            `${comfort(learning.min_limit_c)} – ${comfort(learning.max_limit_c)}` : "";
+        const review = learning.review_limit === "upper"
+          ? (de ? " · Anpassungsgrenze erreicht. Obergrenze prüfen." : " · Upper adjustment limit reached. Review that limit.")
+          : learning.review_limit === "lower"
+            ? (de ? " · Anpassungsgrenze erreicht. Untergrenze prüfen." : " · Lower adjustment limit reached. Review that limit.") : "";
         set("learning", learning.status === "storage_error" ?
           (de ? "Meldungen nicht lesbar" : "Reports unavailable") :
-          `${learning.local_hours} · ${progress} · ${target}`);
+          `${learning.local_hours} · ${progress} · ${preferred}${original}${review}`);
         const forecasts = [30, 60].map(minutes => {
           const value = model.attrs[`thermal_forecast_${minutes}_c`];
           const selected = model.attrs.thermal_quality?.[minutes]?.selected_model;
@@ -425,7 +449,8 @@
         (automation === "paused" && model.attrs.resume_required ? (de ? " · Rückgabe erforderlich" : " · Resume required") :
           automation === "paused" && validPause ? ` · ${labels.until} ${new Intl.DateTimeFormat(this.lang,
           {dateStyle:"short", timeStyle:"short"}).format(new Date(pause))}` : "") +
-        (carriedAge !== null ? (de ? ` · letzter Messwert vor ${carriedAge} min` : ` · last reading ${carriedAge} min ago`) : ""));
+        (carriedAge !== null ? (de ? ` · letzter Messwert vor ${carriedAge} min` : ` · last reading ${carriedAge} min ago`) : "") +
+        (model.attrs.heat_request === "pending" ? ` · ${labels.heatPending}` : ""));
       if (shadow) {
         const shadowState = model.state !== "unavailable" &&
           ["waiting", "blocked", "hold", "proposed"].includes(model.attrs.shadow_state)
@@ -513,15 +538,16 @@
       this._el.feelings.setAttribute("aria-busy", String(this._pending));
     }
 
-    async _comfortAction(service, kind) {
+    async _comfortAction(service, kind, requestHeat = false) {
       if (this._pending || typeof this._hass?.callService !== "function") return;
-      const { attrs, sensor } = this._model();
+      const { attrs, sensor, canRequestHeat } = this._model();
       if (!sensor || !attrs.climatiq_system) return;
       const data = { entity_id:this._config.entity };
       if (service === "feedback") {
         if (!["too_cold", "too_warm", "comfortable", "too_loud", "draft"].includes(kind)) return;
         data.feedback = kind;
         if (attrs.comfort_learning) data.confirmed = true;
+        if (requestHeat && canRequestHeat) data.request_heat = true;
       } else if (service === "discard_feedback") {
         if (!attrs.comfort_feedback_last_id || !attrs.comfort_learning) return;
         data.record_id = attrs.comfort_feedback_last_id;
@@ -537,7 +563,9 @@
       try {
         await this._hass.callService("climatiq", service, data);
         if (generation === this._generation) this._message = {
-          feedback:"feedbackSaved", discard_feedback:"discarded", resume:"resumed"
+          feedback:"feedbackSaved",
+          discard_feedback:attrs.native_control === true ? "discardedNative" : "discarded",
+          resume:"resumed"
         }[service];
       } catch (_) {
         if (generation === this._generation) this._message = {
