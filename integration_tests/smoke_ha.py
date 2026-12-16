@@ -219,7 +219,14 @@ async def exercise_control(hass, entry, backend, sensor_id):
     )
     key = result["flow_id"]
     result = await flow.async_configure(
-        key, {"url": backend, "name": "Test", "native_control": True}
+        key,
+        {
+            "url": backend,
+            "name": "Test",
+            "native_control": True,
+            "power_sensor": "sensor.power",
+            "outdoor_temperature": "sensor.outdoor",
+        },
     )
     assert result["step_id"] == "room", result
     result = await flow.async_configure(
@@ -258,6 +265,34 @@ async def exercise_control(hass, entry, backend, sensor_id):
     assert hass.states.get(sensor_id).attributes["automation_state"] == "active"
     assert len(writes) == 1
     print("OK: opt-in, HTTP heating command, device readback, pause and resume")
+
+    result = await flow.async_init(
+        "climatiq",
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "entry_id": entry.entry_id,
+        },
+    )
+    key = result["flow_id"]
+    result = await flow.async_configure(
+        key, {"url": backend, "name": "Test", "learning_only": True}
+    )
+    assert result["step_id"] == "learning_options"
+    result = await flow.async_configure(key, {"mpc_control": True})
+    assert result["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    decision = hass.states.get(sensor_id).attributes["mpc_decision"]
+    assert decision["status"] == "active", decision
+    (forecast,) = [
+        s
+        for s in hass.states.async_all("sensor")
+        if s.attributes.get("climatiq_metric") == "consumption_forecast"
+    ]
+    assert forecast.attributes["sources"][0] == "mpc"
+    assert len(forecast.attributes["power_w"]) == 192 and len(writes) == 1
+    print("OK: live MPC reconfiguration and quarter-hour load forecast")
 
 
 def main():

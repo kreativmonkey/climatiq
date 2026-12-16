@@ -1367,6 +1367,15 @@ class NativeControl:
                     else {}
                 )
                 if index is None:
+                    if self.entry.data.get(
+                        "fan_exploration"
+                    ) is True and await self.fan.cycle(
+                        profiles, now, snapshot, None, waiting, False, explore_only=True
+                    ):
+                        self.mpc.diagnostics.update(
+                            status="fallback", reason="fan_trial"
+                        )
+                        self.mpc.forecast = {}
                     return
                 entity = self.devices[index]
                 if waiting or self._paused(entity) or not self._fresh(index):

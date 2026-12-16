@@ -385,7 +385,9 @@ class FanControl:
         await self._issue(entity, owned["before"], {"action": "return"}, now, snapshot)
         return True
 
-    async def cycle(self, profiles, now, snapshot, command, waiting, priority):
+    async def cycle(
+        self, profiles, now, snapshot, command, waiting, priority, *, explore_only=False
+    ):
         parent = self.parent
         if self.config.get("fan_control") is not True:
             return False
@@ -447,7 +449,7 @@ class FanControl:
             if cooldown or learned == "negative":
                 info["reason"] = "cooldown" if cooldown else "negative_trial"
                 continue
-            assist = _evidence(p, False)
+            assist = not explore_only and _evidence(p, False)
             explore = bool(
                 not command
                 and key

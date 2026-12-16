@@ -84,6 +84,7 @@ def main():
             "docs/ac/flow-card.png",
             "docs/ac/room-dialog.png",
             "docs/ac/INTEGRATION.md",
+            "docs/EOS.md",
             "app/DOCS.md",
         ):
             integration[path] = path

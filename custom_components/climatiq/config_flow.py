@@ -657,7 +657,11 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     },
                     "optional_max_age_s": previous.get("optional_max_age_s", 600),
                     "adaptive_range": previous.get("adaptive_range", False),
-                    "mpc_control": previous.get("mpc_control", False),
+                    **(
+                        {"mpc_control": True}
+                        if previous.get("mpc_control") is True
+                        else {}
+                    ),
                     **(
                         {"economic_control": True}
                         if previous.get("economic_control") is True

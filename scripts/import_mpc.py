@@ -16,6 +16,7 @@ from statistics import mean
 import time
 
 from custom_components.climatiq import mpc_learning
+from custom_components.climatiq.mpc import sources
 from custom_components.climatiq.mpc_forecast import observe_power
 
 
@@ -204,6 +205,7 @@ if __name__ == "__main__":
         rows,
         start,
     )
+    seed["sources"] = sources(json.loads(args.entry.read_text())["data"])
     raw = json.dumps(seed, allow_nan=False, separators=(",", ":"))
     args.output.touch(mode=0o600, exist_ok=False)
     args.output.write_text(raw)

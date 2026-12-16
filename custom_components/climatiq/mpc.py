@@ -3,14 +3,16 @@
 from copy import deepcopy
 import logging
 from math import isfinite
+from pathlib import Path
 
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from . import DOMAIN, mpc_forecast, mpc_learning, mpc_policy
+from . import DOMAIN, fan_trials, mpc_forecast, mpc_learning, mpc_policy
 from .economic_slots import slots
-from .fan_control import _modes, _window
+from .fan_control import _evidence, _modes, _window
 from .fan_levels import _percent
+from .learning import _read_seed
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,7 +49,7 @@ def _level(label):
     return int(pct) if pct and int(pct) == pct else 0
 
 
-def _fan_choices(native, i, u, now):
+def _fan_choices(native, i, p, u, now):
     entity = u["entity"]
     fan = native.fan
     if (
@@ -59,11 +61,17 @@ def _fan_choices(native, i, u, now):
         return {}
     current = native.data["observed"][entity][2]
     choices = {}
-    if u["room_c"] < u["min_c"] and u["trend"] <= 0 and not fan._quiet(entity, now):
+    if (
+        u["room_c"] < u["min_c"]
+        and fan._eligible(i, p, now) == "observing"
+        and _evidence(p, False)
+    ):
         target = fan._next(entity, current)
         last = native.data.get("fan_assists", {}).get(entity, {})
         if target and _level(target) and now.timestamp() >= last.get("retry_at", 0):
-            choices[_level(target)] = target
+            key = fan._trial_key(entity, current, target, p)
+            if fan_trials.status(fan.ledger, key)["last_result"] != "negative":
+                choices[_level(target)] = target
     if u["room_c"] >= (u["min_c"] + u["max_c"]) / 2 and u["room_c"] <= u["max_c"] + 0.3:
         for label in _modes(native.hass.states.get(entity)) or ():
             if _level(label) and fan._next(entity, label) == current:
@@ -114,7 +122,7 @@ def _options(native, i, p, u, now, command):
             )
         ):
             u["options"].append({"setpoint_c": target + step})
-    labels = _fan_choices(native, i, u, now)
+    labels = _fan_choices(native, i, p, u, now)
     u["options"].extend({"fan": v} for v in labels)
     return labels
 
@@ -128,6 +136,7 @@ class PredictiveControl:
         self.config = native.entry.data
         self.store = mpc_store(self.hass, native.entry.entry_id)
         self.model, self.history = {}, {}
+        self.imported = 0
         self.forecast = {}
         self.diagnostics = {"status": "starting"}
         self.loaded = False
@@ -137,6 +146,14 @@ class PredictiveControl:
     async def load(self):
         try:
             saved = await self.store.async_load()
+            initial = saved is None
+            if initial:
+                path = Path(
+                    self.hass.config.path(
+                        "climatiq_import", self.native.entry.entry_id + ".mpc.json"
+                    )
+                )
+                saved = await self.hass.async_add_executor_job(_read_seed, path)
             if saved is not None:
                 if saved["sources"] != sources(self.config):
                     _LOGGER.warning(
@@ -145,23 +162,36 @@ class PredictiveControl:
                 else:
                     if not mpc_learning.valid_state(
                         saved["model"], self.native.devices
-                    ) or not isinstance(saved["forecast"], dict):
+                    ):
                         raise ValueError("Invalid MPC model")
-                    self.model, self.history = saved["model"], saved["forecast"]
+                    self.model = saved["model"]
+                    self.imported = (
+                        self.model.get("samples", 0)
+                        if initial
+                        else saved.get("imported", 0)
+                    )
+                    self.history = (
+                        saved.get("forecast")
+                        if isinstance(saved.get("forecast"), dict)
+                        else {}
+                    )
                     mpc_learning.reset_pending(self.model)
                     self.history.pop("sample", None)
             self.loaded = True
+            if initial and self.imported:
+                await self.save()
         except Exception:
             _LOGGER.exception("MPC restore failed, retaining native heating control")
 
     async def save(self):
-        if not self.loaded or not self.model:
+        if not self.loaded or not (self.model or self.history):
             return
         try:
             await self.store.async_save(
                 deepcopy(
                     {
                         "model": self.model,
+                        "imported": self.imported,
                         "forecast": self.history,
                         "sources": sources(self.config),
                     }
@@ -174,10 +204,6 @@ class PredictiveControl:
     def prepare(self, now, power, outdoor, plan, defrost):
         self.forecast = {}
         self.diagnostics = {"status": "inactive"}
-        self.inputs = (now, power, outdoor, plan, defrost)
-
-    def _frame(self, units):
-        now, power, outdoor, _, defrost = self.inputs
         meter = (
             self.hass.states.get(self.config["power_sensor"])
             if self.config.get("power_sensor")
@@ -188,24 +214,39 @@ class PredictiveControl:
             if self.config.get("outdoor_temperature")
             else None
         )
-        if (
-            defrost
-            or power is None
-            or outdoor is None
-            or not _verified(meter)
-            or not _verified(external)
-            or not 0 <= power <= 50000
-            or not -60 <= outdoor <= 60
-        ):
-            return None
-        frame = {
+        self.meter = {
             "ts": now.timestamp(),
-            "power_w": power,
-            "power_reported_ts": meter.last_reported.timestamp(),
-            "power_fresh": (now - meter.last_reported).total_seconds() <= 300,
-            "outdoor_c": outdoor,
-            "units": [],
+            "power_w": power if _verified(meter) else None,
+            "power_fresh": bool(
+                _verified(meter)
+                and power is not None
+                and 0 <= (now - meter.last_reported).total_seconds() <= 300
+            ),
         }
+        self.inputs = (now, outdoor if _verified(external) else None, plan, defrost)
+
+    async def publish(self, plan=None, window=None):
+        """Keep metering independent from command eligibility and model health."""
+        try:
+            self.forecast = await self.hass.async_add_executor_job(
+                mpc_forecast.forecast,
+                self.history,
+                self.meter,
+                plan or {},
+                window or [],
+            )
+        except Exception:
+            self.forecast = {}
+            self.history = {}
+            _LOGGER.exception("Discarding invalid MPC meter profile")
+        if self.meter["ts"] - self.checkpoint >= 300:
+            await self.save()
+
+    def _frame(self, units):
+        _, outdoor, _, defrost = self.inputs
+        if defrost or outdoor is None or not -60 <= outdoor <= 60:
+            return None
+        frame = {**self.meter, "outdoor_c": outdoor, "units": []}
         for i, p in enumerate(units):
             entity = self.native.devices[i]
             device = self.hass.states.get(entity)
@@ -256,7 +297,7 @@ class PredictiveControl:
         if not self.loaded or self.inputs is None:
             self.diagnostics = {"status": "fallback", "reason": "storage"}
             return None
-        now, power, _, raw, _ = self.inputs
+        now, _, raw, _ = self.inputs
         self.diagnostics = {
             "status": "fallback",
             "reason": "inputs",
@@ -272,14 +313,16 @@ class PredictiveControl:
             )
             if not frame:
                 mpc_learning.reset_pending(self.model)
-                frame = {"ts": now.timestamp(), "power_w": power, "power_fresh": False}
                 plan = {}
             else:
-                if not priority:
+                if not priority and frame["power_fresh"]:
                     for i, (p, u) in enumerate(zip(units, frame["units"], strict=True)):
                         labels[i] = _options(self.native, i, p, u, now, command)
                 plan = await self.hass.async_add_executor_job(
-                    self._compute, frame, window, not priority
+                    self._compute,
+                    frame,
+                    window,
+                    not priority and frame["power_w"] is not None,
                 )
                 if priority:
                     self.diagnostics["reason"] = "native_priority"
@@ -301,17 +344,15 @@ class PredictiveControl:
                 if not change and command:
                     self.diagnostics["reason"] = "comfort_correction"
                     plan = {}
-            self.forecast = await self.hass.async_add_executor_job(
-                mpc_forecast.forecast, self.history, frame, plan, window
-            )
-            if now.timestamp() - self.checkpoint >= 300:
-                await self.save()
+            await self.publish(plan, window)
             if not plan:
                 return None
             self.diagnostics = {
                 "status": "active",
                 "samples": self.model.get("samples", 0),
                 "power_fresh": frame["power_fresh"],
+                "imported": self.imported,
+                "target_samples": list(self.model.get("target_samples", [])),
                 "price_slots": len(window),
                 "entity": self.native.devices[i] if i is not None else None,
                 **{

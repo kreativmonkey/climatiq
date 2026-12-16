@@ -119,6 +119,18 @@ For example, the room remains below 21.5 °C with the indoor unit already set to
 
 See the room sensor's `fan_decision` attribute for the reason, device readback, previous assistance and learning budget. A negative result blocks the same combination of room, speed pair, target and outdoor temperature bin. Positive results also retire that trial. Uncertain results require more observation before a retry.
 
+### Predictive heating and load forecast
+
+Enable native control first. Under **Reconfigure → Edit learning options only**, enable **Model predictive control (MPC)**. Use external room thermometers, outdoor temperature and a meter for the whole split system. Fan and economic permissions are separate. Turning MPC off restores the conventional controller and retains the learned model.
+
+Every 30 seconds the integration considers eight 15-minute intervals for the complete installation. It compares holding the current settings with permitted changes, including one adjacent fan level or one device temperature step. It executes only the first move and checks the device echo. When the room is comfortably warm it can lower the fan, even if the previous speed was selected manually before control resumed. A quieter setting persists. A cold assist is temporary. Manual pauses, fan limits, quiet hours, feedback, defrost and the shared 15-minute change interval still apply. The existing controller owns heat starts, explicit heat requests, protected returns and fallback corrections. MPC cannot switch a device off. An old power reading can support a forecast for up to 30 minutes. New predictive adjustments require a meter report no older than five minutes.
+
+The local model predicts room changes and one shared electrical load. It learns from observed settings and their transitions, including interactions between outdoor temperature, fan level and setpoint steps. A missing measurement is excluded as a learning target. Sparse observations carry uncertainty. Historical associations do not demonstrate savings. Data survive a tariff change. A different sensor mapping starts a new model.
+
+Each room sensor exposes the joint decision in `mpc_decision`. The two-hour energy and cost estimates describe one scenario for the whole installation. Do not sum values across rooms or cycles. An incomplete price forecast suppresses the euro total. See [the EOS load interface](docs/EOS.md) for the quarter-hour power forecast and how to avoid counting the AC twice.
+
+For migration, run `.venv/bin/python -m scripts.import_mpc ENTRY.json LEGACY.json SEED.json EXPORTS...` from the repository with the HA test environment. Supply a local, sanitized entry containing its `data` mapping, the former selection configuration and aligned five-minute gzip JSON exports in chronological order. Before first activation, place the generated file in `/config/climatiq_import/<entry_id>.mpc.json`. A saved model takes precedence over a seed. Only matching plant and sensor mappings are imported. Keep the files private.
+
 ### Planned features
 
 | Feature | Intended use |

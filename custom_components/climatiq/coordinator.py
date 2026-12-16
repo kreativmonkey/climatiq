@@ -773,6 +773,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         if self.native:
             await self.native.cycle(profiles, payload["outdoor_c"], snapshot)
             if isinstance(self.native, NativeControl) and self.native.mpc:
+                if not self.native.mpc.forecast:
+                    await self.native.mpc.publish()
                 self.mpc_forecast = self.native.mpc.forecast
                 for result in results:
                     result["mpc_decision"] = self.native.mpc.diagnostics

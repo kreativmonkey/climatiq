@@ -96,3 +96,80 @@ async def test_mpc_never_bypasses_gate_or_profile(hass, fan_plant, freezer):
         await observe(hass, entry, freezer, 200, "22.25")
         assert not writes
         assert entry.runtime_data.data[0]["mpc_decision"]["status"] == "fallback"
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_real_native_seed_reload_and_no_data_leak(
+    hass, fan_plant, freezer, tmp_path
+):
+    import json
+    from custom_components.climatiq.mpc import PredictiveControl, sources
+
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    hass.states.async_set(ROOM, "22.2", ROOM_ATTRS)
+    await refresh(hass, entry)
+    mpc = entry.runtime_data.native.mpc
+    assert mpc.model["pending"]["origin"]["units"][0]["temperature"] == ROOM
+    for _ in range(3):
+        meters(hass)
+        await observe(hass, entry, freezer, 300, "22.2")
+    assert mpc.model["samples"] == 1
+    seed = {"model": mpc.model, "forecast": mpc.history, "sources": sources(entry.data)}
+    path = tmp_path / "test.mpc.json"
+    await hass.async_add_executor_job(path.write_text, json.dumps(seed))
+    await mpc.store.async_remove()
+    check = PredictiveControl(entry.runtime_data.native)
+    from custom_components.climatiq.learning import _read_seed
+
+    with patch(
+        "custom_components.climatiq.mpc._read_seed",
+        side_effect=lambda _: _read_seed(path),
+    ):
+        await check.load()
+    assert check.loaded and check.imported == 1 and "pending" not in check.model
+    after = PredictiveControl(entry.runtime_data.native)
+    with patch("custom_components.climatiq.mpc._read_seed", side_effect=AssertionError):
+        await after.load()
+    assert after.loaded and after.model == check.model and after.imported == 1
+    assert not any(c[0] == "set_hvac_mode" for c in writes)
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_old_meter_observation_does_not_authorize_mpc(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    hass.states.async_set(ROOM, "22.1", ROOM_ATTRS)
+    await refresh(hass, entry)
+    await observe(hass, entry, freezer, 360, "22.2")
+    assert not writes
+    assert entry.runtime_data.data[0]["mpc_decision"]["power_fresh"] is False
+    assert entry.runtime_data.mpc_forecast["sources"][0] == "mpc"
+    hass.states.async_set(GATE, "off")
+    meters(hass)
+    await refresh(hass, entry)
+    assert entry.runtime_data.mpc_forecast["sources"][0] == "persistence"
+    assert not writes
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_mpc_conventional_heating_survives_solver_exception(
+    hass, fan_plant, freezer
+):
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    hass.states.async_set(ROOM, "22.7", ROOM_ATTRS)
+    await refresh(hass, entry)
+    with (
+        patch(
+            "custom_components.climatiq.native.control",
+            return_value={"index": 0, "from_c": 24, "to_c": 23.5},
+        ),
+        patch(
+            "custom_components.climatiq.mpc_policy.plan",
+            side_effect=ValueError("not feasible"),
+        ),
+    ):
+        await observe(hass, entry, freezer, 180, "22.8")
+    assert writes == [("set_temperature", {"entity_id": CLIMATE, "temperature": 23.5})]
+    assert entry.runtime_data.data[0]["mpc_decision"]["status"] == "fallback"
