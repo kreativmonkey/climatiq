@@ -1,6 +1,7 @@
 """HA boundary for predictive heating. The native relay remains the sole writer."""
 
 from copy import deepcopy
+from datetime import UTC, datetime
 import logging
 from math import isfinite
 from pathlib import Path
@@ -127,6 +128,36 @@ def _options(native, i, p, u, now, command):
     return labels
 
 
+def _room_plans(frame, plan):
+    """Replay the winning joint path. Each move precedes its temperature endpoint."""
+    steps, endpoints = plan["steps"], plan["rooms_c"]
+    if len(steps) != mpc_policy.HORIZON or len(endpoints) != mpc_policy.HORIZON:
+        return {}
+    generated = datetime.fromtimestamp(frame["ts"], UTC).isoformat()
+    settings = [unit.copy() for unit in frame["units"]]
+    traces = {
+        unit["entity"]: {
+            "generated_at": generated,
+            "interval_minutes": int(mpc_policy.STEP_HOURS * 60),
+            "room_c": [],
+            "setpoint_c": [],
+            "fan_percent": [],
+            "mode": [],
+        }
+        for unit in settings
+    }
+    for move, temps in zip(steps, endpoints, strict=True):
+        if move["index"] is not None:
+            settings[move["index"]].update(move["change"])
+        for unit, temp in zip(settings, temps, strict=True):
+            trace = traces[unit["entity"]]
+            trace["room_c"].append(temp)
+            trace["setpoint_c"].append(unit["setpoint_c"])
+            trace["fan_percent"].append(unit["fan"] or None)
+            trace["mode"].append(unit["mode"])
+    return traces
+
+
 class PredictiveControl:
     """Shared model and forecast, scoped to one native config entry."""
 
@@ -138,6 +169,7 @@ class PredictiveControl:
         self.model, self.history = {}, {}
         self.imported = 0
         self.forecast = {}
+        self.rollout = None
         self.diagnostics = {"status": "starting"}
         self.loaded = False
         self.checkpoint = 0
@@ -203,6 +235,7 @@ class PredictiveControl:
 
     def prepare(self, now, power, outdoor, plan, defrost):
         self.forecast = {}
+        self.rollout = None
         self.diagnostics = {"status": "inactive"}
         meter = (
             self.hass.states.get(self.config["power_sensor"])
@@ -225,6 +258,15 @@ class PredictiveControl:
         }
         self.inputs = (now, outdoor if _verified(external) else None, plan, defrost)
 
+    def room_plans(self):
+        if self.rollout is None or self.diagnostics["status"] != "active":
+            return {}
+        try:
+            return _room_plans(*self.rollout)
+        except (IndexError, KeyError, TypeError, ValueError):
+            _LOGGER.exception("Could not display the MPC room plan")
+            return {}
+
     async def publish(self, plan=None, window=None):
         """Keep metering independent from command eligibility and model health."""
         try:
@@ -244,7 +286,14 @@ class PredictiveControl:
 
     def _frame(self, units):
         _, outdoor, _, defrost = self.inputs
-        if defrost or outdoor is None or not -60 <= outdoor <= 60:
+        if defrost:
+            self.diagnostics["input_issue"] = "defrost"
+            return None
+        if outdoor is None or not -60 <= outdoor <= 60:
+            self.diagnostics.update(
+                input_issue="outdoor",
+                input_entity=self.config.get("outdoor_temperature"),
+            )
             return None
         frame = {**self.meter, "outdoor_c": outdoor, "units": []}
         for i, p in enumerate(units):
@@ -254,14 +303,21 @@ class PredictiveControl:
             samples = p["samples"]
             if (
                 not _verified(sensor)
-                or not _verified(device)
                 or not samples
-                or p["mode"] not in ("heat", "off")
-                or p["setpoint_c"] is None
-                or not 16 <= p["setpoint_c"] <= 30
                 or not 5 <= samples[-1][1] <= 35
                 or not 0 <= samples[-1][0] <= 1800
             ):
+                self.diagnostics.update(
+                    input_issue="room", input_entity=self.native.units[i]["temperature"]
+                )
+                return None
+            if (
+                not _verified(device)
+                or p["mode"] not in ("heat", "off")
+                or p["setpoint_c"] is None
+                or not 16 <= p["setpoint_c"] <= 30
+            ):
+                self.diagnostics.update(input_issue="climate", input_entity=entity)
                 return None
             frame["units"].append(
                 {
@@ -326,6 +382,11 @@ class PredictiveControl:
                 )
                 if priority:
                     self.diagnostics["reason"] = "native_priority"
+                elif frame["power_w"] is None:
+                    self.diagnostics.update(
+                        input_issue="power",
+                        input_entity=self.config.get("power_sensor"),
+                    )
             if plan:
                 i, change = plan["index"], plan["change"]
                 if not (
@@ -367,7 +428,9 @@ class PredictiveControl:
                     if k in plan
                 },
             }
-            return i, change, labels[i][change["fan"]] if "fan" in change else None
+            selection = i, change, labels[i][change["fan"]] if "fan" in change else None
+            self.rollout = frame, plan
+            return selection
         except Exception:
             self.forecast = {}
             self.diagnostics["reason"] = "planner_error"

@@ -1,8 +1,12 @@
 """HA lifecycle, single-writer arbitration and hardware echoes for live MPC."""
 
+from copy import deepcopy
 from unittest.mock import patch
 
 import pytest
+from homeassistant.util import dt as dt_util
+
+from custom_components.climatiq.mpc import _room_plans
 
 from integration_tests.test_fan_native import (
     CLIMATE,
@@ -28,6 +32,48 @@ CONFIG = {
     "power_sensor": "sensor.mpc_meter",
 }
 PLANT = {"config": CONFIG, "attrs": {"fan_mode": "40%"}}
+
+
+def test_planned_settings_persist_per_head_through_other_rooms_moves():
+    frame = {
+        "ts": 123.0,
+        "units": [
+            {"entity": "climate.a", "fan": 0, "setpoint_c": 22.0, "mode": "off"},
+            {"entity": "climate.b", "fan": 40, "setpoint_c": 23.0, "mode": "heat"},
+        ],
+    }
+    plan = {
+        "steps": [
+            {"index": 1, "change": {"fan": 20}},
+            {"index": 0, "change": {"mode": "heat"}},
+            {"index": 1, "change": {"setpoint_c": 22.5}},
+            {"index": 0, "change": {"setpoint_c": 22.5}},
+            {"index": None, "change": {}},
+            {"index": 1, "change": {"fan": 40}},
+            {"index": 0, "change": {"setpoint_c": 22.0}},
+            {"index": None, "change": {}},
+        ],
+        "rooms_c": [[20 + i / 10, 23 - i / 10] for i in range(8)],
+    }
+    original = deepcopy(frame)
+    traces = _room_plans(frame, plan)
+    assert frame == original
+    assert traces["climate.a"] == {
+        "generated_at": "1970-01-01T00:02:03+00:00",
+        "interval_minutes": 15,
+        "room_c": [row[0] for row in plan["rooms_c"]],
+        "fan_percent": [None] * 8,
+        "setpoint_c": [22.0] * 3 + [22.5] * 3 + [22.0] * 2,
+        "mode": ["off"] + ["heat"] * 7,
+    }
+    assert traces["climate.b"] == {
+        "generated_at": "1970-01-01T00:02:03+00:00",
+        "interval_minutes": 15,
+        "room_c": [row[1] for row in plan["rooms_c"]],
+        "fan_percent": [20] * 5 + [40] * 3,
+        "setpoint_c": [23.0] * 2 + [22.5] * 6,
+        "mode": ["heat"] * 8,
+    }
 
 
 async def test_mpc_opt_in(hass, learning_plant):
@@ -63,6 +109,17 @@ async def test_mpc_down_readback_and_handback(hass, fan_plant, freezer):
     await refresh(hass, entry)
     await observe(hass, entry, freezer, 240, "22.22")
     assert writes == [DOWN]
+    (sensor,) = hass.data["climatiq"]
+    state = hass.states.get(sensor.entity_id)
+    assert "mpc_plan" in state.state_info["unrecorded_attributes"]
+    plan = state.attributes["mpc_plan"]
+    assert plan["generated_at"] == dt_util.utcnow().isoformat()
+    assert plan["interval_minutes"] == 15
+    assert plan["fan_percent"][0] == 20
+    assert len(plan["fan_percent"]) == len(plan["room_c"]) == 8
+    assert all(isinstance(temp, float) for temp in plan["room_c"])
+    assert plan["setpoint_c"][0] == 24
+    assert plan["mode"] == ["heat"] * 8
     await echo(hass, entry, "20%")
     native = entry.runtime_data.native
     assert native.data["fan_readback"][CLIMATE]["result"] == "confirmed"
@@ -145,10 +202,33 @@ async def test_old_meter_observation_does_not_authorize_mpc(hass, fan_plant, fre
     assert not writes
     assert entry.runtime_data.data[0]["mpc_decision"]["power_fresh"] is False
     assert entry.runtime_data.mpc_forecast["sources"][0] == "mpc"
+    (sensor,) = hass.data["climatiq"]
+    assert "mpc_plan" in hass.states.get(sensor.entity_id).attributes
     hass.states.async_set(GATE, "off")
     meters(hass)
     await refresh(hass, entry)
     assert entry.runtime_data.mpc_forecast["sources"][0] == "persistence"
+    assert "mpc_plan" not in hass.states.get(sensor.entity_id).attributes
+    assert not writes
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+@pytest.mark.parametrize(
+    ("entity", "issue"),
+    [("sensor.mpc_meter", "power"), ("sensor.mpc_outdoor", "outdoor")],
+)
+async def test_missing_plan_reports_unavailable_input(hass, fan_plant, entity, issue):
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    hass.states.async_set(entity, "unavailable")
+    await refresh(hass, entry)
+    (sensor,) = hass.data["climatiq"]
+    attrs = hass.states.get(sensor.entity_id).attributes
+    decision = attrs["mpc_decision"]
+    assert decision["status"] == "fallback" and decision["reason"] == "inputs"
+    assert decision["input_issue"] == issue
+    assert decision["input_entity"] == entity
+    assert "mpc_plan" not in attrs
     assert not writes
 
 
@@ -173,3 +253,5 @@ async def test_mpc_conventional_heating_survives_solver_exception(
         await observe(hass, entry, freezer, 180, "22.8")
     assert writes == [("set_temperature", {"entity_id": CLIMATE, "temperature": 23.5})]
     assert entry.runtime_data.data[0]["mpc_decision"]["status"] == "fallback"
+    (sensor,) = hass.data["climatiq"]
+    assert "mpc_plan" not in hass.states.get(sensor.entity_id).attributes

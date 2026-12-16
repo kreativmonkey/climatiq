@@ -776,8 +776,11 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 if not self.native.mpc.forecast:
                     await self.native.mpc.publish()
                 self.mpc_forecast = self.native.mpc.forecast
-                for result in results:
+                plans = self.native.mpc.room_plans()
+                for result, unit in zip(results, config["units"], strict=True):
                     result["mpc_decision"] = self.native.mpc.diagnostics
+                    if unit["climate"] in plans:
+                        result["mpc_plan"] = plans[unit["climate"]]
             for room, unit, profile in zip(
                 results, config["units"], profiles, strict=True
             ):
