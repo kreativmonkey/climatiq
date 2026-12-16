@@ -259,3 +259,32 @@ def test_repeated_mode_switches_are_not_a_valid_way_to_exploit_prices():
     assert result["steps"][0]["change"] == {"mode": "heat"}
     assert result["steps"][1]["change"] == {}
     assert result["steps"][2]["change"] == {"mode": "off"}
+
+
+def test_stale_power_is_replaced_by_the_model_in_later_steps():
+    freshness = []
+
+    def forecast(state, current, actions):
+        freshness.append(current["power_fresh"])
+        return steady(state, current, actions)
+
+    current = {**frame(room()), "power_fresh": False}
+    plan({}, current, [], None, predictor=forecast)
+    assert freshness == [False] + [True] * 7
+    assert not current["power_fresh"]
+
+
+def test_prefer_quieter_fan_when_returning_from_slight_overheating():
+    def forecast(state, current, actions):
+        # Both options bring the room into band. A fan change is less
+        # well represented than holding, so it has a larger risk reserve.
+        return {
+            "rooms_c": [min(22.94, actions[0]["room_c"] - 0.1)],
+            "power_w": 400,
+            "confidence": 0.0
+            if actions[0]["fan"] != current["units"][0]["fan"]
+            else 1.0,
+        }
+
+    current = frame(room(room_c=23.1, options=[{"fan": 20}]))
+    assert plan({}, current, [], None, predictor=forecast)["change"] == {"fan": 20}
