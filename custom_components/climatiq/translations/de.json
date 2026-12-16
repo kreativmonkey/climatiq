@@ -295,6 +295,9 @@
           "no_data": "Keine aktuellen Werte"
         }
       },
+      "consumption_forecast": {
+        "name": "Verbrauchsprognose Klimaanlage"
+      },
       "energy_outlook": {
         "name": "Energieausblick",
         "state": {

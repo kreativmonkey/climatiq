@@ -295,6 +295,9 @@
           "no_data": "No current readings"
         }
       },
+      "consumption_forecast": {
+        "name": "AC consumption forecast"
+      },
       "energy_outlook": {
         "name": "Energy outlook",
         "state": {

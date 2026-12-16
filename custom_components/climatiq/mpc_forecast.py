@@ -1,0 +1,142 @@
+"""Forecast metered plant power on the UTC quarter hours used by energy planners."""
+
+from collections import defaultdict
+from datetime import UTC, datetime
+import math
+from statistics import median
+
+from homeassistant.util import dt as dt_util
+
+QUARTER = 900
+HORIZON = 48 * 4
+HISTORY_SECONDS = 14 * 86400
+MAX_SAMPLE_GAP = 600
+
+
+def _watts(value):
+    return type(value) in (float, int) and 0 <= value <= 100_000
+
+
+def _timestamp(value):
+    # Bound timestamps before converting to local wall time for the profile.
+    return type(value) in (float, int) and 0 <= value < 4_102_444_800
+
+
+def observe_power(state, frame):
+    """Integrate one plant meter, including standby. Break intervals across gaps."""
+    now = frame.get("ts")
+    if not _timestamp(now):
+        return
+    watts = frame.get("power_w") if frame.get("power_fresh", True) else None
+    previous = state.get("sample")
+    if previous and now < previous[0]:
+        return
+    state["sample"] = [now, watts if _watts(watts) else None]
+    if (
+        not _watts(watts)
+        or not previous
+        or not _watts(previous[1])
+        or not 0 < now - previous[0] <= MAX_SAMPLE_GAP
+    ):
+        return
+    history = state.setdefault("quarters", {})
+    start, previous_w = previous
+    while start < now:
+        boundary = int(start // QUARTER) * QUARTER
+        end = min(boundary + QUARTER, now)
+        seconds = end - start
+        bucket = history.setdefault(str(boundary), [0, 0])
+        bucket[0] += previous_w * seconds
+        bucket[1] += seconds
+        start = end
+    if state.get("trim_day") != now // 86400:
+        state["trim_day"] = int(now // 86400)
+        state["quarters"] = {
+            key: value
+            for key, value in history.items()
+            if int(key) >= now - HISTORY_SECONDS
+        }
+
+
+def _local_quarter(stamp):
+    local = datetime.fromtimestamp(stamp, dt_util.DEFAULT_TIME_ZONE)
+    return local.date(), local.hour * 4 + local.minute // 15
+
+
+def _profile(state, start):
+    daily = defaultdict(dict)
+    for key, (watt_seconds, seconds) in state.get("quarters", {}).items():
+        stamp = int(key)
+        if (
+            start - HISTORY_SECONDS <= stamp < start
+            and 0.75 * QUARTER <= seconds <= QUARTER
+        ):
+            watts = watt_seconds / seconds
+            if _watts(watts):
+                day, quarter = _local_quarter(stamp)
+                # During the autumn clock change both occurrences count as one day.
+                daily[quarter].setdefault(day, []).append(watts)
+    profile = {}
+    for quarter, by_date in daily.items():
+        if len(by_date) < 2:
+            continue
+        values = {day: median(readings) for day, readings in by_date.items()}
+        for weekend in (False, True):
+            same_day_type = [
+                value
+                for day, value in values.items()
+                if (day.weekday() >= 5) == weekend
+            ]
+            profile[weekend, quarter] = median(
+                same_day_type if len(same_day_type) >= 2 else values.values()
+            )
+    return profile
+
+
+def forecast(state, frame, plan, slots):
+    """Publish mean W for the remaining current quarter and each following full quarter."""
+    observe_power(state, frame)
+    now = frame.get("ts")
+    measured = frame.get("power_w")
+    if not _timestamp(now) or now < state["sample"][0]:
+        return {}
+    start = int(now // QUARTER) * QUARTER
+    profile = _profile(state, start)
+    planned = plan.get("power_w") or []
+    # MPC intervals start at observation time. The consumer's intervals start
+    # on the wall clock, so a single quarter can overlap two MPC intervals.
+    power, sources = [], []
+    for i in range(HORIZON):
+        quarter = start + i * QUARTER
+        left, right = max(quarter, now), quarter + QUARTER
+        day, local_quarter = _local_quarter(quarter)
+        historical = profile.get((day.weekday() >= 5, local_quarter))
+        elapsed = left
+        watt_seconds = 0
+        used = set()
+        while elapsed < right:
+            j = math.floor((elapsed - now) / QUARTER)
+            end = min(right, now + (j + 1) * QUARTER)
+            if j < len(planned) and _watts(planned[j]):
+                watts, source = planned[j], "mpc"
+            elif historical is not None:
+                watts, source = historical, "profile"
+            elif i == 0 and frame.get("power_fresh", True) and _watts(measured):
+                watts, source = measured, "persistence"
+            else:
+                used.clear()
+                break
+            watt_seconds += watts * (end - elapsed)
+            used.add(source)
+            elapsed = end
+        power.append(round(watt_seconds / (right - left), 1) if used else None)
+        sources.append("+".join(sorted(used)) if used else None)
+    if power[0] is None:
+        return {}
+    return {
+        "generated_at": datetime.fromtimestamp(now, UTC).isoformat(),
+        "start": datetime.fromtimestamp(start, UTC).isoformat(),
+        "interval_minutes": 15,
+        "power_w": power,
+        "sources": sources,
+    }
