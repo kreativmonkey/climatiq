@@ -157,7 +157,13 @@ def _advance(path, move, predict, state, slot, export, terminal):
         units.append({**u, "room_c": t, "trend": delta})
 
     return _Path(
-        frame={**frame, "ts": frame["ts"] + 900, "units": units, "power_w": watts},
+        frame={
+            **frame,
+            "ts": frame["ts"] + 900,
+            "units": units,
+            "power_w": watts,
+            "power_fresh": True,
+        },
         steps=(*path.steps, move),
         power=(*path.power, watts),
         rooms=(*path.rooms, list(rooms)),
@@ -178,7 +184,7 @@ def _immediate_comfort(candidate, baseline, initial):
     # don't delay a more effective correction of imminent overheating.
     if (
         change.get("fan", unit["fan"]) < unit["fan"]
-        and unit["min_c"] <= temp <= unit["max_c"]
+        and unit["min_c"] <= temp <= unit["max_c"] + 0.3
         and predicted <= unit["max_c"]
         and all(u["room_c"] >= u["min_c"] or not u["options"] for u in initial)
         and predicted + 2 * min(0, predicted - temp) >= unit["min_c"] + 0.1
