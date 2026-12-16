@@ -114,20 +114,24 @@ async def exercise(config_dir, backend):
         )
         assert hass.states.get("climate.test").attributes["temperature"] == 22
         async with aiohttp.ClientSession() as session:
-            (resource,) = [
-                path
-                for path in hass.data[DATA_EXTRA_MODULE_URL].urls
-                if path.startswith("/climatiq/")
+            resources = [
+                url
+                for url in hass.data[DATA_EXTRA_MODULE_URL].urls
+                if url.startswith("/climatiq/")
             ]
-            async with session.get(f"http://127.0.0.1:18173{resource}") as response:
-                body = await response.read()
-                assert (
-                    response.status == 200 and b"ll-strategy-dashboard-climatiq" in body
-                )
-                assert (
-                    resource
-                    == f"/climatiq/climatiq-card.js?v={sha256(body).hexdigest()[:16]}"
-                )
+            expected = {
+                "/climatiq/climatiq-card.js": b"ll-strategy-dashboard-climatiq",
+                "/climatiq/climatiq-history.js": b"climatiq-history-card",
+            }
+            assert sorted(url.partition("?")[0] for url in resources) == sorted(
+                expected
+            )
+            for url in resources:
+                path, _, query = url.partition("?")
+                async with session.get(f"http://127.0.0.1:18173{url}") as response:
+                    body = await response.read()
+                    assert response.status == 200 and expected[path] in body
+                    assert query == f"v={sha256(body).hexdigest()[:16]}"
         await exercise_control(hass, result["result"], backend, sensor.entity_id)
         assert await hass.config_entries.async_unload(result["result"].entry_id)
         history_file = (
@@ -137,7 +141,9 @@ async def exercise(config_dir, backend):
         await hass.config_entries.async_remove(result["result"].entry_id)
         await hass.async_block_till_done()
         assert not history_file.exists()
-        print("OK: config flow, HTTP assessment, sensor, card resource and unload")
+        print(
+            "OK: config flow, HTTP assessment, sensor, both card resources and unload"
+        )
     finally:
         await hass.async_stop()
 

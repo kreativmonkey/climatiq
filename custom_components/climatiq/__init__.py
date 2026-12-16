@@ -14,14 +14,18 @@ PLATFORMS = [Platform.SENSOR]
 
 async def async_setup(hass, config):
     """Load cards once, including when several installations use the same backend."""
-    path = "/climatiq/climatiq-card.js"
-    script = Path(__file__).with_name("climatiq-card.js")
+    scripts = [
+        Path(__file__).with_name(name)
+        for name in ("climatiq-card.js", "climatiq-history.js")
+    ]
     await hass.http.async_register_static_paths(
-        [StaticPathConfig(path, str(script), False)]
+        [StaticPathConfig(f"/climatiq/{s.name}", str(s), False) for s in scripts]
     )
-    # A new module URL forces browsers to load changed card code on next load.
-    digest = sha256(await hass.async_add_executor_job(script.read_bytes)).hexdigest()
-    frontend.add_extra_js_url(hass, f"{path}?v={digest[:16]}")
+    # Each module URL changes when that file's contents change.
+    for script in scripts:
+        content = await hass.async_add_executor_job(script.read_bytes)
+        digest = sha256(content).hexdigest()[:16]
+        frontend.add_extra_js_url(hass, f"/climatiq/{script.name}?v={digest}")
     from .actions import register
 
     register(hass)

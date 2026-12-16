@@ -46,6 +46,7 @@ INTEGRATION = (
     "translations/de.json",
     "translations/en.json",
     "climatiq-card.js",
+    "climatiq-history.js",
     "dashboard.yaml",
 )
 APP = (
