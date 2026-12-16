@@ -11,7 +11,7 @@ from .actions import history
 from .comfort import load_records, suggestion
 from .performance import plant_metrics
 from .coordinator import VENTILATION_INPUTS
-from homeassistant.const import EntityCategory
+from homeassistant.const import EntityCategory, UnitOfPower
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -26,6 +26,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
         sensors.append(VentilationInputs(entry.runtime_data))
     if entry.runtime_data.planning.configured:
         sensors.append(EnergyOutlook(entry.runtime_data))
+    if entry.data.get("mpc_control"):
+        sensors.append(ConsumptionForecast(entry.runtime_data))
     current = {sensor.unique_id for sensor in sensors}
     registry = er.async_get(hass)
     for existing in er.async_entries_for_config_entry(registry, entry.entry_id):
@@ -112,6 +114,39 @@ class EnergyOutlook(CoordinatorEntity, SensorEntity):
                 for k, v in self.coordinator.planning.summary.items()
                 if k != "status"
             },
+        }
+
+
+class ConsumptionForecast(CoordinatorEntity, SensorEntity):
+    """Expected electrical demand of the complete outdoor system."""
+
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_native_unit_of_measurement = UnitOfPower.WATT
+    _attr_translation_key = "consumption_forecast"
+    _attr_has_entity_name = True
+    _unrecorded_attributes = frozenset({"generated_at", "start", "power_w", "sources"})
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        entry_id = coordinator.config_entry.entry_id
+        self._attr_unique_id = f"{entry_id}_monitor_consumption_forecast"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry_id)})
+
+    @property
+    def available(self):
+        return super().available and bool(self.coordinator.mpc_forecast.get("power_w"))
+
+    @property
+    def native_value(self):
+        curve = self.coordinator.mpc_forecast.get("power_w")
+        return curve[0] if curve else None
+
+    @property
+    def extra_state_attributes(self):
+        return {
+            "climatiq_plant": self.coordinator.config_entry.entry_id,
+            "climatiq_metric": "consumption_forecast",
+            **(self.coordinator.mpc_forecast if self.available else {}),
         }
 
 
