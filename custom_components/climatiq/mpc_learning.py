@@ -1,0 +1,350 @@
+"""Joint 15-minute response of a heating multi-split, with no I/O.
+
+One recursive ridge regression predicts all room deltas and *one* meter.
+Features describe the observed controls, their changes and interactions. They
+are associations in closed-loop operation, not causal estimates. Unsupported
+settings retain conservative priors. Only stable, disjoint intervals train.
+"""
+
+from collections import defaultdict
+from math import sumprod
+
+STEP = 900
+MAX_GAP = 330
+MAX_SUPPORT = 2048
+RIDGE = 12.0
+
+
+def _clip(x, lo, hi):
+    return min(hi, max(x, lo))
+
+
+def _number(x, lo, hi):
+    return type(x) in (float, int) and lo <= x <= hi
+
+
+def _dimension(n):
+    return 6 + 15 * n + n * (n - 1) // 2
+
+
+def valid_state(state, entities):
+    """Check durable fields before restore. Always discard pending on reload."""
+    if state == {}:
+        return True
+    entities = sorted(entities)
+    n = len(entities)
+    size = _dimension(n)
+
+    def matrix(rows, count, bound):
+        return (
+            isinstance(rows, list)
+            and len(rows) == count
+            and all(
+                isinstance(row, list)
+                and len(row) == size
+                and all(_number(v, -bound, bound) for v in row)
+                for row in rows
+            )
+        )
+
+    return (
+        isinstance(state, dict)
+        and state.get("schema") == 1
+        and state.get("entities") == entities
+        and type(state.get("samples")) is int
+        and state["samples"] >= 0
+        and isinstance(state.get("target_samples"), list)
+        and len(state["target_samples"]) == n + 1
+        and all(
+            type(v) is int and 0 <= v <= state["samples"]
+            for v in state["target_samples"]
+        )
+        and matrix(state.get("weights"), n + 1, 100)
+        and matrix(state.get("covariance"), size, 1)
+        and all(0 < row[i] <= 1 / RIDGE for i, row in enumerate(state["covariance"]))
+        and isinstance(state.get("support"), dict)
+        and len(state["support"]) <= MAX_SUPPORT
+        and all(
+            isinstance(k, str)
+            and len(k) <= 256
+            and type(v) is int
+            and 0 < v <= state["samples"]
+            for k, v in state["support"].items()
+        )
+    )
+
+
+def reset_pending(state):
+    """A restart or a missing measurement breaks the attribution chain."""
+    state.pop("pending", None)
+
+
+def _new(entities):
+    n = len(entities)
+    size = _dimension(n)
+    covariance = [[0.0] * size for _ in range(size)]
+    for i, row in enumerate(covariance):
+        row[i] = 1 / RIDGE
+    return dict(
+        schema=1,
+        entities=entities,
+        samples=0,
+        target_samples=[0] * (n + 1),
+        support={},
+        covariance=covariance,
+        weights=[[0.0] * size for _ in range(n + 1)],
+    )
+
+
+def _features(frame, actions):
+    """Inputs at origin only. Canonical order keeps device identity stable."""
+    old = {u["entity"]: u for u in frame["units"]}
+    outdoor = frame["outdoor_c"]
+    cold = _clip((10 - outdoor) / 15, -1, 2)
+    metered = frame.get("power_fresh", True) and frame["power_w"] is not None
+    power = _clip(frame["power_w"] / 1000, 0, 6) if metered else 0.0
+    mask = [float(a["mode"] == "heat") for a in actions]
+    count = sum(mask)
+    running = float(count > 0)
+    x = [1.0, cold, power, running, running * cold, float(not metered)]
+    started = not any(u["mode"] == "heat" for u in old.values())
+    watts = 15 if not count else 320 + 160 * cold + 110 * count + 280 * started
+    prior = []
+    contexts = ["m" + "".join(str(int(v)) for v in mask)]
+    for i, a in enumerate(actions):
+        u = old[a["entity"]]
+        t = u["room_c"]
+        trend = _clip(u["trend"], -0.6, 0.6)
+        on = mask[i]
+        was = float(u["mode"] == "heat")
+        fan = on * a["fan"] / 100
+        gap = on * _clip(a["setpoint_c"] - t, -4, 5)
+        step = _clip(a["setpoint_c"] - u["setpoint_c"], -2, 2) if on and was else 0
+        speed = (fan - u["fan"] / 100) if on and was and a["fan"] and u["fan"] else 0
+        # Opposite directions have separate coefficients. Joint features allow
+        # the same setpoint move to act differently at other fan levels/weather.
+        x.extend(
+            (
+                (t - 22) / 3,
+                trend * 3,
+                on,
+                on - was,
+                gap / 2,
+                fan,
+                fan * gap,
+                max(step, 0),
+                min(step, 0),
+                step * fan,
+                step * cold,
+                step * fan * cold,
+                max(speed, 0) * 2,
+                min(speed, 0) * 2,
+                speed * cold,
+            )
+        )
+        x.extend(on * other for other in mask[:i])
+        heat = on * _clip(0.10 + 0.04 * gap + 0.07 * (fan or 0.2), 0.015, 0.35)
+        prior.append(0.25 * trend + 0.004 * (outdoor - t) + heat)
+        watts += on * (100 * max(0, gap) + 60 * (fan or 0.2))
+        contexts.append(
+            f"{i}/{int(on)}/{int(on - was)}/{round(fan * 10)}/{step:g}/{round(speed * 10)}/{int(outdoor // 5)}"
+        )
+    if count and not started and metered:
+        watts = 0.65 * watts + 0.35 * frame["power_w"]
+    prior.append(watts / 1000)
+    return x, prior, contexts
+
+
+def _estimate(state, x, prior, contexts):
+    support = state.get("support", {})
+    least = min(support.get(k, 0) for k in contexts)
+    if state:
+        least = min(least, *state["target_samples"])
+    confidence = least / (least + 12)
+    values = list(prior)
+    for i, weights in enumerate(state.get("weights", ())):
+        values[i] += sumprod(weights, x)
+    return values, confidence
+
+
+def predict(state, frame, actions):
+    """Forecast the next 15 minutes in caller order, without mutating state."""
+    ordered = sorted(actions, key=lambda a: a["entity"])
+    entities = [a["entity"] for a in ordered]
+    if state and state["entities"] != entities:
+        raise ValueError("Mismatched multi-split model")
+    values, confidence = _estimate(state, *_features(frame, ordered))
+    units = frame["units"]
+    changes = {key: _clip(values[i], -0.65, 0.65) for i, key in enumerate(entities)}
+    # Two heads can serve the same physical sensor. Feedback into the next
+    # rollout step must keep a single temperature for that probe.
+    rooms = defaultdict(list)
+    for u in units:
+        rooms[u.get("temperature") or u["entity"]].append(
+            u["room_c"] + changes[u["entity"]]
+        )
+    predicted = {key: sum(temps) / len(temps) for key, temps in rooms.items()}
+    watts = 1000 * values[-1]
+    if (
+        frame.get("power_fresh", True)
+        and frame["power_w"] is not None
+        and all(u["mode"] == a["mode"] for u, a in zip(units, actions, strict=True))
+    ):
+        # The compressor has inertia. Temper the regression toward the latest
+        # reading when no head has joined or left the active combination.
+        watts = 0.6 * watts + 0.4 * frame["power_w"]
+    return {
+        "rooms_c": [predicted[u.get("temperature") or u["entity"]] for u in units],
+        "power_w": _clip(watts, 0, 12000),
+        "confidence": confidence,
+    }
+
+
+def _update(state, x, prior, contexts, targets):
+    """Sherman-Morrison rank-one update shared by all response variables."""
+    cov = state["covariance"]
+    px = [sumprod(row, x) for row in cov]
+    denominator = 1.0 + sumprod(px, x)
+    if denominator < 1:
+        raise ValueError("Invalid MPC covariance")
+    gain = [v / denominator for v in px]
+    for i, row in enumerate(cov):
+        row[:] = [v - gain[i] * w for v, w in zip(row, px, strict=True)]
+    for i, row in enumerate(state["weights"]):
+        # Mask missing responses: shared design matrix, zero innovation for
+        # that output. No target is inferred from a carried sensor value.
+        if targets[i] is None:
+            continue
+        state["target_samples"][i] += 1
+        error = targets[i] - prior[i] - sumprod(row, x)
+        row[:] = [v + error * w for v, w in zip(row, gain, strict=True)]
+    state["samples"] += 1
+    support = state["support"]
+    for k in contexts:
+        support[k] = support.pop(k, 0) + 1
+        if len(support) > MAX_SUPPORT:
+            del support[next(iter(support))]
+
+
+def _snapshot(frame):
+    ts = frame["ts"]
+    if not (
+        _number(ts, 0, 1e11)
+        and _number(frame["outdoor_c"], -60, 60)
+        and (frame["power_w"] is None or _number(frame["power_w"], 0, 50000))
+        and frame["units"]
+    ):
+        return None
+    units = []
+    for u in sorted(frame["units"], key=lambda u: u["entity"]):
+        if not (
+            u["mode"] in ("off", "heat")
+            and _number(u["setpoint_c"], 16, 30)
+            and _number(u["room_c"], -20, 60)
+            and _number(u["trend"], -3, 3)
+            and _number(u["fan"], 0, 100)
+            and _number(u["reported_ts"], ts - 1800, ts)
+        ):
+            return None
+        units.append(
+            {
+                k: u.get(k)
+                for k in (
+                    "temperature",
+                    "entity",
+                    "mode",
+                    "setpoint_c",
+                    "fan",
+                    "room_c",
+                    "trend",
+                    "reported_ts",
+                )
+            }
+        )
+    return dict(
+        ts=ts,
+        outdoor_c=frame["outdoor_c"],
+        power_w=frame["power_w"] if frame.get("power_fresh", True) else None,
+        units=units,
+    )
+
+
+def _signature(units):
+    return [(u["setpoint_c"], u["fan"]) if u["mode"] == "heat" else None for u in units]
+
+
+def _finish(state, pending, current, elapsed):
+    origin, actions = pending["origin"], pending["actions"]
+    deltas = []
+    for u, v in zip(current["units"], origin["units"], strict=True):
+        delta = u["room_c"] - v["room_c"]
+        usable = (
+            abs(delta) <= 1.5
+            and u["reported_ts"] > v["reported_ts"]
+            and current["ts"] - u["reported_ts"] <= 900
+            and origin["ts"] - v["reported_ts"] <= 900
+        )
+        deltas.append(delta if usable else None)
+    energy = pending["energy_ws"]
+    average = energy / elapsed if energy is not None else None
+    if average is None and all(d is None for d in deltas):
+        return None
+    prediction = predict(state, origin, actions)
+    _update(
+        state,
+        *_features(origin, actions),
+        [*deltas, average / 1000 if average is not None else None],
+    )
+    return dict(
+        origin=origin,
+        actions=actions,
+        prediction=prediction,
+        deltas=deltas,
+        power_w=average,
+    )
+
+
+def observe(state, frame):
+    """Train after a stable quarter hour. Return pre-update predictions for audit."""
+    current = _snapshot(frame)
+    if not current:
+        reset_pending(state)
+        return None
+    units = current["units"]
+    entities = [u["entity"] for u in units]
+    if not state:
+        state.update(_new(entities))
+    if state["entities"] != entities:
+        raise ValueError("Mismatched multi-split model")
+    ts = current["ts"]
+    pending = state.get("pending")
+    previous = units
+    result = None
+    if pending and ts <= pending["last"]:
+        return None
+    if pending and ts - pending["last"] <= MAX_GAP:
+        previous = pending["actions"]
+        elapsed = ts - pending["origin"]["ts"]
+        changed = _signature(units) != _signature(previous)
+        if current["power_w"] is None or changed:
+            # At a boundary switch the last meter bin may already reflect
+            # the new setting. The room endpoint remains usable.
+            pending["energy_ws"] = None
+        elif pending["energy_ws"] is not None:
+            pending["energy_ws"] += (ts - pending["last"]) * current["power_w"]
+        pending["last"] = ts
+        if elapsed < STEP and not changed:
+            return None
+        if STEP <= elapsed <= STEP + 60:
+            result = _finish(state, pending, current, elapsed)
+    # Use the measured settings before the transition, but temperatures and
+    # meter at its origin. Never train from a requested or simulated action.
+    origin = {
+        **current,
+        "units": [
+            {**u, "mode": v["mode"], "setpoint_c": v["setpoint_c"], "fan": v["fan"]}
+            for u, v in zip(units, previous, strict=True)
+        ],
+    }
+    state["pending"] = dict(origin=origin, actions=units, last=ts, energy_ws=0.0)
+    return result
