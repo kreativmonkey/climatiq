@@ -1,0 +1,284 @@
+"""Receding-horizon heat control for one multi-split, with no HA or device I/O.
+
+Search eight 15-minute moves. Only the first move is proposed to the caller.
+Future moves use the same device options plus returns to the measured settings.
+Each branch forecasts the whole outdoor unit, so neither its power nor the
+available PV is allocated independently to every indoor unit.
+"""
+
+from dataclasses import dataclass
+from math import isfinite
+from statistics import median
+
+HORIZON = 8
+STEP_HOURS = 0.25
+# Bound work in the HA executor even with many rooms and admissible actions.
+BEAM_WIDTH = 5
+MAX_CHANGES = 16
+
+
+@dataclass
+class _Path:
+    frame: dict
+    steps: tuple = ()
+    power: tuple = ()
+    rooms: tuple = ()
+    confidence: float = 1.0
+    score: float = 0.0
+    cost: float = 0.0
+
+
+def _number(value, low, high):
+    return type(value) in (float, int) and low <= value <= high
+
+
+def _valid_change(unit, change):
+    if not isinstance(change, dict) or len(change) != 1:
+        return False
+    if "mode" in change:
+        return change["mode"] in ("off", "heat")
+    if unit["mode"] != "heat":
+        return False
+    if "fan" in change:
+        return unit["fan"] > 0 and _number(change["fan"], 1, 100)
+    if "setpoint_c" in change:
+        return _number(change["setpoint_c"], 16, 30) and abs(
+            change["setpoint_c"] - unit["setpoint_c"]
+        ) in (0.5, 1)
+    return False
+
+
+def _direction(key, target, unit):
+    if key == "mode":
+        return 1 if target == "heat" else -1
+    return 1 if target > unit[key] else -1
+
+
+def _moves(path, initial):
+    """Offer one change per slot, with a 30-minute mode dwell in the rollout."""
+    yield None, {}
+    units = path.frame["units"]
+
+    # Prefer rooms already outside their band if the branch limit is reached.
+    def urgency(i):
+        u = units[i]
+        return max(u["min_c"] - u["room_c"], u["room_c"] - u["max_c"], 0)
+
+    count = 0
+    for i in sorted(range(len(units)), key=urgency, reverse=True):
+        u, original = units[i], initial[i]
+        options = list(original["options"])
+        for key in ("fan", "setpoint_c", "mode"):
+            if u[key] != original[key]:
+                options.append({key: original[key]})
+        for change in options:
+            if not _valid_change(u, change):
+                continue
+            key, target = next(iter(change.items()))
+            # Never jump straight between opposite options via a double step.
+            if target == u[key] or original[key] not in (target, u[key]):
+                continue
+            if (
+                key == "mode"
+                and path.steps
+                and path.steps[-1][0] == i
+                and "mode" in path.steps[-1][1]
+            ):
+                continue
+            direction = _direction(key, target, u)
+            if (direction < 0 and u["room_c"] < u["min_c"]) or (
+                direction > 0 and u["room_c"] > u["max_c"]
+            ):
+                continue
+            yield i, change
+            count += 1
+            if count >= MAX_CHANGES:
+                return
+
+
+def _comfort(unit, temp, confidence):
+    """Asymmetric discomfort, with a reserve for uncertain forecasts near the band."""
+    # The reserve is capped for narrow comfort bands. Penalize the cold side
+    # more heavily, especially when a deficit persists over several slots.
+    reserve = min(0.15 * (1 - confidence), (unit["max_c"] - unit["min_c"]) / 4)
+    cold = max(0.0, unit["min_c"] + reserve - temp)
+    hot = max(0.0, temp - unit["max_c"] + reserve)
+    return 8 * cold + 4 * cold**2 + 4 * hot + 2 * hot**2
+
+
+def _advance(path, move, predict, state, slot, export, terminal):
+    frame = path.frame
+    index, change = move
+    actions = list(frame["units"])
+    if index is not None:
+        actions[index] = {**actions[index], **change}
+    weather = slot.get("outdoor_c")
+    if _number(weather, -60, 60):
+        frame = {**frame, "outdoor_c": weather}
+    result = predict(state, frame, actions)
+    if not result:
+        return None
+    rooms, watts, confidence = (
+        result["rooms_c"],
+        result["power_w"],
+        result["confidence"],
+    )
+    if (
+        len(rooms) != len(actions)
+        or not _number(watts, 0, 50000)
+        or not _number(confidence, 0, 1)
+        or any(
+            not _number(t, -20, 60) or abs(t - u["room_c"]) > 3
+            for t, u in zip(rooms, actions, strict=True)
+        )
+    ):
+        return None
+
+    # Charge all solar consumption at the forgone export tariff. In the
+    # objective, bound price leverage and never reward wasting electricity.
+    kw = watts / 1000
+    solar = min(kw, slot["solar_kw"]) if export is not None else 0
+    price = slot["price"]
+    cost = STEP_HOURS * ((kw - solar) * price + solar * (export or 0))
+    score = path.score + min(kw * STEP_HOURS, max(0, cost)) + 0.04 * kw * STEP_HOURS
+    if change:
+        # Keep a reversible quiet fan reduction cheaper than a temperature
+        # change. Mode transitions also incur a compressor cycling penalty.
+        score += 0.05 if "mode" in change else 0.005 if "fan" in change else 0.015
+        score += 0.008 * (1 - confidence)
+
+    units = []
+    for u, t in zip(actions, rooms, strict=True):
+        delta = t - u["room_c"]
+        score += (STEP_HOURS + (0.5 if terminal else 0)) * _comfort(u, t, confidence)
+        score += 0.04 * abs(delta)
+        if u["mode"] == "heat":
+            score += STEP_HOURS * 0.18 * (u["fan"] / 100) ** 2
+        units.append({**u, "room_c": t, "trend": delta})
+
+    return _Path(
+        frame={**frame, "ts": frame["ts"] + 900, "units": units, "power_w": watts},
+        steps=(*path.steps, move),
+        power=(*path.power, watts),
+        rooms=(*path.rooms, list(rooms)),
+        confidence=min(confidence, path.confidence),
+        score=score,
+        cost=path.cost + cost,
+    )
+
+
+def _immediate_comfort(candidate, baseline, initial):
+    """Value immediate relief separately from sustained heat and fan noise."""
+    index, change = candidate.steps[0]
+    unit = initial[index]
+    temp = unit["room_c"]
+    predicted = candidate.rooms[0][index]
+    # At the transition to holding, prefer the quieter step first. Require
+    # headroom for another 30 minutes at the predicted cooling rate, and
+    # don't delay a more effective correction of imminent overheating.
+    if (
+        change.get("fan", unit["fan"]) < unit["fan"]
+        and unit["min_c"] <= temp <= unit["max_c"]
+        and predicted <= unit["max_c"]
+        and all(u["room_c"] >= u["min_c"] or not u["options"] for u in initial)
+        and predicted + 2 * min(0, predicted - temp) >= unit["min_c"] + 0.1
+    ):
+        return 0.12
+    if (
+        temp < unit["min_c"]
+        and unit["trend"] <= 0
+        and predicted >= baseline.rooms[0][index]
+        and baseline.rooms[0][index] < unit["min_c"]
+    ):
+        # _moves already rules out heat reductions below the lower limit.
+        # The credit is bounded and disappears as evidence accumulates.
+        return 0.1 * (1 - candidate.confidence)
+    return 0
+
+
+def plan(state, frame, slots, export_eur_kwh, *, predictor=None):
+    """Return one admissible move and its joint forecast. Replan on new evidence.
+
+    Prices are EUR/kWh. With incomplete prices use the median known price for
+    ranking uncovered slots, or just energy when none are known. In both cases
+    suppress the total EUR estimate. Unsupported model branches are discarded.
+    """
+    if predictor is None:
+        from .mpc_learning import predict as predictor
+
+    initial = frame["units"]
+    if (
+        not initial
+        or len({u["entity"] for u in initial}) != len(initial)
+        or not _number(frame["ts"], 0, 1e11)
+        or not _number(frame["power_w"], 0, 50000)
+        or not _number(frame["outdoor_c"], -60, 60)
+        or any(
+            u["mode"] not in ("heat", "off")
+            or not _number(u["room_c"], -20, 60)
+            or not _number(u["trend"], -3, 3)
+            or not _number(u["fan"], 0, 100)
+            or not _number(u["setpoint_c"], 16, 30)
+            or not 16 <= u["min_c"] < u["max_c"] <= 28
+            for u in initial
+        )
+    ):
+        raise ValueError("invalid multi-split state")
+    window = list(slots[:HORIZON])
+    if any(
+        not _number(s["price"], -100, 100) or not _number(s["solar_kw"], 0, 100000)
+        for s in window
+    ):
+        raise ValueError("invalid economic forecast")
+    complete = len(window) == HORIZON
+    fallback = median(s["price"] for s in window) if window else 0
+    window.extend([{"price": fallback, "solar_kw": 0}] * (HORIZON - len(window)))
+    export = export_eur_kwh if _number(export_eur_kwh, -100, 100) else None
+
+    baseline = _Path(frame)
+    paths = [baseline]
+    for step, slot in enumerate(window):
+        candidates = []
+        unchanged = None
+        for path in paths:
+            for move in _moves(path, initial):
+                candidate = _advance(
+                    path, move, predictor, state, slot, export, step == HORIZON - 1
+                )
+                if candidate is not None and isfinite(candidate.score):
+                    if path is baseline and move[0] is None:
+                        unchanged = candidate
+                    elif not step and unchanged:
+                        candidate.score -= _immediate_comfort(
+                            candidate, unchanged, initial
+                        )
+                    candidates.append(candidate)
+        if not candidates:
+            raise ValueError("no physically plausible forecast")
+        paths = sorted(candidates, key=lambda p: p.score)[:BEAM_WIDTH]
+        # Never discard the no-intervention reference on the strength of a
+        # short-lived advantage. A change can have a delayed thermal cost.
+        if step < HORIZON - 1 and unchanged and all(p is not unchanged for p in paths):
+            paths[-1] = unchanged
+        baseline = unchanged
+
+    best = paths[0]
+    index, change = best.steps[0]
+    reason = "hold"
+    if change:
+        key, target = next(iter(change.items()))
+        increasing = _direction(key, target, initial[index]) > 0
+        reason = (
+            "more_heat" if increasing else "quieter" if key == "fan" else "less_heat"
+        )
+    return {
+        "index": index,
+        "change": change,
+        "reason": reason,
+        "steps": [{"index": i, "change": c} for i, c in best.steps],
+        "power_w": list(best.power),
+        "rooms_c": list(best.rooms),
+        "energy_kwh": sum(best.power) * STEP_HOURS / 1000,
+        "cost_eur": best.cost if complete else None,
+        "confidence": best.confidence,
+    }

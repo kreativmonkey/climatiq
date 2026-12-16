@@ -1,0 +1,261 @@
+"""Known-answer joint rollouts. No device I/O, clock, or training data needed."""
+
+from copy import deepcopy
+
+import pytest
+
+from custom_components.climatiq.mpc_policy import plan
+
+
+def room(**changes):
+    return {
+        "entity": "climate.living",
+        "room_c": 22.0,
+        "min_c": 21.0,
+        "max_c": 23.0,
+        "mode": "heat",
+        "setpoint_c": 22.0,
+        "fan": 40,
+        "trend": 0.0,
+        "reported_ts": 1000.0,
+        "options": [],
+        **changes,
+    }
+
+
+def frame(*rooms):
+    return {"ts": 1000.0, "units": list(rooms), "outdoor_c": 0.0, "power_w": 500.0}
+
+
+def slots(*prices, solar=0):
+    return [{"price": p, "solar_kw": solar, "outdoor_c": None} for p in prices]
+
+
+def steady(state, current, actions):
+    return {
+        "rooms_c": [u["room_c"] for u in actions],
+        "power_w": 600,
+        "confidence": 0,
+    }
+
+
+def test_joint_power_solar_and_tariff_counted_once_without_actions():
+    current = frame(room(), room(entity="climate.bed"))
+    initial = deepcopy(current)
+    window = slots(*([0.3] * 8), solar=0.4)
+    result = plan({}, current, window, 0.08, predictor=steady)
+    assert current == initial
+    assert result["power_w"] == [600] * 8
+    assert result["energy_kwh"] == pytest.approx(1.2)
+    assert result["cost_eur"] == pytest.approx((0.2 * 0.3 + 0.4 * 0.08) * 2)
+    assert result["index"] is None and result["change"] == {}
+    assert result["steps"] == [{"index": None, "change": {}}] * 8
+    assert result["rooms_c"] == [[22, 22]] * 8
+    assert result["confidence"] == 0
+    assert plan({}, current, window, None, predictor=steady)[
+        "cost_eur"
+    ] == pytest.approx(0.36)
+    assert plan({}, current, window[:2], 0.08, predictor=steady)["cost_eur"] is None
+
+
+def test_forecast_advances_measurements_without_mutating_the_initial_frame():
+    calls = []
+
+    def forecast(state, current, actions):
+        calls.append(
+            (
+                current["ts"],
+                current["power_w"],
+                current["outdoor_c"],
+                actions[0]["trend"],
+            )
+        )
+        return {
+            "rooms_c": [actions[0]["room_c"] - 0.125],
+            "power_w": current["power_w"] + 100,
+            "confidence": 0.6,
+        }
+
+    window = slots(0.2, 0.2)
+    window[1]["outdoor_c"] = -5
+    result = plan({}, frame(room()), window, None, predictor=forecast)
+    assert calls[:3] == [
+        (1000, 500, 0, 0),
+        (1900, 600, -5, -0.125),
+        (2800, 700, -5, -0.125),
+    ]
+    assert result["rooms_c"][-1] == [21]
+    assert result["power_w"][-1] == 1300
+
+
+def test_prefers_fan_reduction_inside_band_even_with_no_history():
+    current = frame(room(options=[{"setpoint_c": 21.5}, {"fan": 20}]))
+    result = plan({}, current, [], None, predictor=steady)
+    assert (result["index"], result["change"], result["reason"]) == (
+        0,
+        {"fan": 20},
+        "quieter",
+    )
+    assert result["cost_eur"] is None
+    assert all(not s["change"] for s in result["steps"][1:])
+
+
+def heating(state, current, actions):
+    def delta(u):
+        if u["mode"] == "off":
+            return -0.1
+        return (u["setpoint_c"] - 22) * 0.2 + (u["fan"] - 40) * 0.005
+
+    return {
+        "rooms_c": [u["room_c"] + delta(u) for u in actions],
+        "power_w": 500 + sum(delta(u) * 1000 for u in actions),
+        "confidence": 0.9,
+    }
+
+
+@pytest.mark.parametrize(
+    "change", [{"setpoint_c": 22.5}, {"fan": 60}, {"mode": "heat"}]
+)
+def test_cold_room_has_priority_over_noise_and_high_prices(change):
+    current = frame(
+        room(options=[{"fan": 20}]),
+        room(
+            entity="climate.office",
+            mode="off" if "mode" in change else "heat",
+            room_c=20.5,
+            options=[change],
+        ),
+    )
+    result = plan({}, current, slots(*([5.0] * 8)), None, predictor=heating)
+    assert result["index"] == 1
+    assert result["change"] == change
+    assert result["reason"] == "more_heat"
+
+
+def test_replan_from_measurement_and_hold_fan_if_it_would_get_too_cold():
+    current = frame(room(options=[{"fan": 20}]))
+    assert plan({}, current, [], None, predictor=heating)["change"] == {"fan": 20}
+    current["units"][0]["room_c"] = 21.05
+    assert plan({}, current, [], None, predictor=heating)["change"] == {}
+
+
+def test_preheat_ahead_of_higher_prices_instead_of_waiting_for_a_deficit():
+    def predict(state, current, actions):
+        u = actions[0]
+        boost = u["setpoint_c"] > 22
+        return {
+            "rooms_c": [u["room_c"] + (0.25 if boost else -0.125)],
+            "power_w": 1000 if boost else 300,
+            "confidence": 1,
+        }
+
+    current = frame(room(room_c=21.5, options=[{"setpoint_c": 22.5}]))
+    cheap = slots(0.05, 0.05, *([0.8] * 6))
+    result = plan({}, current, cheap, 0, predictor=predict)
+    assert result["change"] == {"setpoint_c": 22.5}
+    assert min(t[0] for t in result["rooms_c"]) >= 21
+    assert result["steps"][2]["change"] == {"setpoint_c": 22}
+    later = slots(0.8, 0.8, *([0.05] * 6))
+    assert plan({}, current, later, 0, predictor=predict)["change"] == {}
+    pv = slots(*([0.8] * 8))
+    pv[0]["solar_kw"] = pv[1]["solar_kw"] = 1.0
+    assert plan({}, current, pv, 0.05, predictor=predict)["change"] == {
+        "setpoint_c": 22.5
+    }
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"power_w": -30},
+        {"power_w": float("nan")},
+        {"rooms_c": [26]},
+        {"rooms_c": []},
+        {"confidence": 1.1},
+    ],
+)
+def test_reject_invalid_plant_predictions(bad):
+    def predict(*args):
+        return {**steady(*args), **bad}
+
+    with pytest.raises(ValueError):
+        plan({}, frame(room()), [], None, predictor=predict)
+
+
+def test_no_mixed_modes_or_unsupported_commands():
+    with pytest.raises(ValueError):
+        plan({}, frame(room(), room(mode="cool")), [], None, predictor=steady)
+    invalid = [
+        {"mode": "cool"},
+        {"fan": -1},
+        {"setpoint_c": 28},
+        {"fan": 20, "setpoint_c": 21.5},
+    ]
+    result = plan({}, frame(room(options=invalid)), [], None, predictor=steady)
+    assert result["change"] == {}
+
+
+def test_stalled_cold_room_receives_approved_help_even_with_untrained_model():
+    current = frame(
+        room(room_c=20.6, options=[{"setpoint_c": 22.5}]),
+        room(entity="climate.bed", options=[{"fan": 20}]),
+    )
+    result = plan({}, current, [], None, predictor=steady)
+    assert result["index"] == 0
+    assert result["change"] == {"setpoint_c": 22.5}
+
+
+def test_keep_hold_baseline_even_when_many_changes_seem_cheaper_initially():
+    def delayed_loss(state, current, actions):
+        # A fan decrease looks beneficial for a slot. Loss of delivered heat
+        # only appears after 15 min and persists through immediate reversal.
+        return {
+            "rooms_c": [
+                u["room_c"] - (0.5 if u["fan"] < 80 else 0) for u in current["units"]
+            ],
+            "power_w": 500,
+            "confidence": 1,
+        }
+
+    current = frame(
+        *[
+            room(entity=f"climate.{i}", fan=80, room_c=21.25, options=[{"fan": 60}])
+            for i in range(5)
+        ]
+    )
+    result = plan({}, current, [], None, predictor=delayed_loss)
+    assert result["change"] == {}
+
+
+def test_real_model_during_warmup_prefers_the_quieter_first_move():
+    current = frame(
+        room(
+            room_c=22.22,
+            trend=0.4,
+            setpoint_c=24,
+            min_c=21.5,
+            max_c=22.5,
+            options=[{"setpoint_c": 23.5}, {"fan": 20}],
+        )
+    )
+    current.update(outdoor_c=10, power_w=370)
+    result = plan({}, current, [], None)
+    assert result["change"] == {"fan": 20}
+    assert result["steps"][1]["change"] == {"setpoint_c": 23.5}
+
+
+def test_repeated_mode_switches_are_not_a_valid_way_to_exploit_prices():
+    current = frame(room(mode="off", room_c=20.9, options=[{"mode": "heat"}]))
+
+    def predict(state, current, actions):
+        on = actions[0]["mode"] == "heat"
+        return {
+            "rooms_c": [actions[0]["room_c"] + (0.25 if on else -0.05)],
+            "power_w": 1000 if on else 20,
+            "confidence": 1.0,
+        }
+
+    result = plan({}, current, slots(0, *([0.85] * 7)), None, predictor=predict)
+    assert result["steps"][0]["change"] == {"mode": "heat"}
+    assert result["steps"][1]["change"] == {}
+    assert result["steps"][2]["change"] == {"mode": "off"}
