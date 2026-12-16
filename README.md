@@ -42,7 +42,7 @@ Create one entry per outdoor unit. Select its indoor units, check the suggested 
 
 ### 4. Add cards to your dashboard
 
-Refresh Home Assistant, edit a dashboard and choose **Add card**. Search for **ClimatIQ** and pick a room or system from the dropdown. All cards follow your Home Assistant language. No YAML is needed.
+Refresh Home Assistant, edit a dashboard and choose **Add card**. Search for **ClimatIQ** and pick a room or system from the dropdown. The visual editor cards follow your Home Assistant language. No YAML is needed.
 
 | Card | What it shows |
 | --- | --- |
@@ -64,6 +64,27 @@ To generate a whole dashboard automatically, paste this optional [template](cust
 strategy:
   type: custom:climatiq
 ```
+
+#### Room history and MPC schedule
+
+For a read-only German overview, create a panel view and add a manual card. Substitute your entity IDs. The four meters below use W, kWh, °C and EUR/kWh respectively.
+
+```yaml
+type: custom:climatiq-history-card
+rooms:
+  - name: Wohnzimmer
+    entity: sensor.living_room_comfort
+  - name: Büro
+    entity: sensor.office_comfort
+power: sensor.heat_pump_power
+today: sensor.heat_pump_energy_today
+outdoor: sensor.outdoor_temperature
+price: sensor.electricity_price
+```
+
+Select a room and 6, 12 or 24 hours. Solid lines use the external thermometer and climate entity in Home Assistant History. Include both in Recorder. The shaded band uses the current comfort limits. Off periods hide idle device settings. Tap, hover or use the arrow keys to inspect values.
+
+Dashed lines show the latest two-hour MPC plan. Each 15-minute interval starts with its device settings and ends with a predicted room temperature. The intermediate temperature line is interpolated. The plan updates as the controller runs. It is omitted from Recorder and disappears if unavailable or three minutes old. The dashboard never sends commands.
 
 ## Feature overview
 

@@ -1843,3 +1843,77 @@ def test_flow_layout_extra_height_spreads_indoor_nodes(page):
     expanded = vertical_spread(660)
     assert expanded > compact + 20, (compact, expanded)
     assert page.evaluate("calls") == []
+
+
+def history_card(page):
+    page.add_script_tag(path=str(SCRIPT.with_name("climatiq-history.js")))
+    page.evaluate("""() => {
+      card.remove();
+      window.panel = document.createElement('climatiq-history-card');
+      document.body.append(panel);
+      window.requests = [];
+      const now = Date.now(), iso = ms => new Date(now + ms).toISOString();
+      const p = {generated_at:iso(0),interval_minutes:15,room_c:[21,21.2,21.3,21.4,21.6,21.8,22,22.2],
+        mode:Array(8).fill("heat"),setpoint_c:[23,23,23,22.5,22.5,22.5,22.5,22.5],
+        fan_percent:[40,20,20,20,20,20,20,20]};
+      const climate = {entity_id:"climate.ac",state:"heat",last_updated:iso(-600000),
+        last_changed:iso(-3600000), attributes:{temperature:23, fan_mode:"40%"}};
+      const temp = {entity_id:"sensor.temp",state:"20.8",last_updated:iso(-600000)};
+      const attrs = {climate_entity:"climate.ac",temperature_entity:"sensor.temp",
+        min_c:20,max_c:22,native_control:true,automation_state:"active",
+        mpc_plan:p,mpc_decision:{status:"active"}};
+      hass.states={"sensor.first":{attributes:attrs}, "sensor.temp":temp, "climate.ac":climate,
+        "sensor.second":{attributes:{...attrs,climate_entity:"climate.other",
+           mpc_decision:{status:"fallback",input_issue:"power"}}},
+        "climate.other":{state:"off",attributes:{temperature:26,fan_mode:"60%"}}};
+      hass.callApi=async(method,url)=>{
+        requests.push([method,url]);
+        return [[{...climate,last_updated:iso(-3600000),attributes:{temperature:24,fan_mode:"60%"}},climate],
+                [{...temp,last_updated:iso(-3600000),state:"20.0"},temp]];
+      };
+      panel.setConfig({rooms:[{name:"EG",entity:"sensor.first"},{name:"OG",entity:"sensor.second"}]});
+      panel.hass=hass;
+    }""")
+
+
+def test_history_card_controls_and_plan(page):
+    history_card(page)
+    expect(page.locator("#readout")).to_contain_text("22,2 °C")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    requests = page.evaluate("requests")
+    assert len(requests) == 1 and requests[0][0] == "GET"
+    assert "significant_changes_only=0" in requests[0][1]
+    assert "climate.ac" in requests[0][1]
+    expect(page.locator("path[stroke-dasharray]")).to_have_count(3)
+    svg = page.locator("svg")
+    svg.press("ArrowRight")
+    expect(page.locator("#readout")).to_contain_text("Raum 21,0 °C")
+    expect(page.locator("#readout")).to_contain_text("Lüfter 20 %")
+    svg.press("ArrowLeft")
+    svg.press("ArrowLeft")
+    expect(page.locator("#readout")).to_contain_text("Soll 24,0 °C")
+    expect(page.locator("#readout")).to_contain_text("Lüfter 60 %")
+    page.get_by_text("24 h", exact=True).click()
+    page.locator("[data-room='1']").click()
+    expect(page.locator("#readout")).to_contain_text("Leistungsmessung")
+    expect(page.locator("path[stroke-dasharray]")).to_have_count(0)
+    expect(page.locator("[data-room='1']")).to_contain_text("Aus")
+    expect(page.locator("[data-room='1']")).not_to_contain_text("26,0")
+    page.locator("[data-room='0']").click()
+    assert len(page.evaluate("requests")) == 3
+    assert page.evaluate("calls") == []
+
+
+def test_history_card_stale_plan_and_recorder_failure(page):
+    history_card(page)
+    page.evaluate("""() => {
+      hass.states["sensor.first"]={attributes:{...hass.states["sensor.first"].attributes,
+        mpc_plan:{...hass.states["sensor.first"].attributes.mpc_plan,generated_at:"2020-01-01"}}};
+      hass.callApi = async()=>{throw new Error("recorder offline")};
+      panel.hass=hass;
+    }""")
+    page.get_by_text("12 h", exact=True).click()
+    expect(page.locator("footer")).to_contain_text("nicht geladen")
+    expect(page.locator("#readout")).to_contain_text("zu alt")
+    expect(page.locator("path[stroke-dasharray]")).to_have_count(0)
+    assert page.evaluate("calls") == []
