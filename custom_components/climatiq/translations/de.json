@@ -15,12 +15,14 @@
           "shadow_control": "Schattenbetrieb (keine Gerätebefehle)",
           "energy_sensor": "Stromverbrauchszähler der Anlage (optional)",
           "power_sensor": "Elektrische Leistung der Anlage (optional)",
-          "reference_c": "Heizgrad-Bezugstemperatur (°C)"
+          "reference_c": "Heizgrad-Bezugstemperatur (°C)",
+          "heated_area_m2": "Beheizte Fläche (m²)"
         },
         "data_description": {
           "energy_sensor": "Kumulativer Energiezähler mit Geräteklasse Energie und Zustandsklasse total oder total_increasing in Wh, kWh oder MWh. Leer lassen oder die Auswahl löschen, um energieabhängige Kennzahlen auszulassen. Keine von ClimatIQ berechneten Sensoren verwenden.",
           "power_sensor": "Leistung der gesamten Klimaanlage in W, kW oder MW. Ermöglicht auch ohne Verdichtersensor eine Schätzung. Keinen Hauszähler wählen.",
-          "reference_c": "Bezugstemperatur für Heizgrade: 5 bis 35 °C, standardmäßig 20 °C. Auch 22 °C und Dezimalwerte sind möglich. Ändert keine Geräte- oder Raum-Sollwerte."
+          "reference_c": "Bezugstemperatur für Heizgrade: 5 bis 35 °C, standardmäßig 20 °C. Auch 22 °C und Dezimalwerte sind möglich. Ändert keine Geräte- oder Raum-Sollwerte.",
+          "heated_area_m2": "Optional. Nur die von dieser Anlage beheizte Fläche für den Verbrauchsvergleich angeben."
         },
         "sections": {
           "observations": {
@@ -56,10 +58,14 @@
           "remove": "Dieses Innengerät aus der Anlage entfernen",
           "step_override_c": "Sollwert-Schrittweite des Geräts",
           "humidity": "Relative Raumfeuchte (optional)",
-          "setpoint_margin_c": "Zusätzlicher Gerätesollwertbereich (K, optional)"
+          "setpoint_margin_c": "Zusätzlicher Gerätesollwertbereich (K, optional)",
+          "local_ventilation_flow": "Dezentrale Lüftung · Volumenstrom",
+          "local_supply_temperature": "Dezentrale Lüftung · Zuluft",
+          "local_extract_temperature": "Dezentrale Lüftung · Abluft"
         },
         "data_description": {
-          "setpoint_margin_c": "0 deaktiviert diese Option. Mit externem Raumfühler darf der Gerätesollwert eines bereits heizenden Geräts um diesen Betrag über der oberen oder unter der unteren Komfortgrenze liegen. Die Raum-Komfortgrenzen ändern sich nicht; Geräteraster und harte Grenzen von 16–30 °C gelten weiterhin. Benötigt ClimatIQ App ≥0.4.0."
+          "setpoint_margin_c": "0 deaktiviert diese Option. Mit externem Raumfühler darf der Gerätesollwert eines bereits heizenden Geräts um diesen Betrag über der oberen oder unter der unteren Komfortgrenze liegen. Die Raum-Komfortgrenzen ändern sich nicht; Geräteraster und harte Grenzen von 16–30 °C gelten weiterhin. Benötigt ClimatIQ App ≥0.4.0.",
+          "local_ventilation_flow": "Optional je Raumfühler einmal. Für ein dezentrales Gerät mit Zulufttemperatur. Ohne Abluftfühler dient die Raumtemperatur als Näherung."
         }
       },
       "reconfigure": {
@@ -78,14 +84,16 @@
           "power_sensor": "Elektrische Leistung der Anlage (optional)",
           "reference_c": "Heizgrad-Bezugstemperatur (°C)",
           "control_only": "Nur Steuerungsmodus wechseln (alle Zuordnungen behalten)",
-          "learning_only": "Nur Lernoptionen bearbeiten (Steuerfreigaben erhalten)"
+          "learning_only": "Nur Lernoptionen bearbeiten (Steuerfreigaben erhalten)",
+          "heated_area_m2": "Beheizte Fläche (m²)"
         },
         "data_description": {
           "energy_sensor": "Kumulativer Energiezähler mit Geräteklasse Energie und Zustandsklasse total oder total_increasing in Wh, kWh oder MWh. Leer lassen oder die Auswahl löschen, um energieabhängige Kennzahlen auszulassen. Keine von ClimatIQ berechneten Sensoren verwenden.",
           "power_sensor": "Leistung der gesamten Klimaanlage in W, kW oder MW. Ermöglicht auch ohne Verdichtersensor eine Schätzung. Keinen Hauszähler wählen.",
           "reference_c": "Bezugstemperatur für Heizgrade: 5 bis 35 °C, standardmäßig 20 °C. Auch 22 °C und Dezimalwerte sind möglich. Ändert keine Geräte- oder Raum-Sollwerte.",
           "control_only": "Öffnet den Schnellwechsel. Alle anderen Eingaben auf dieser Seite werden dabei ignoriert. Räume, Fühler und Komfortgrenzen bleiben erhalten.",
-          "learning_only": "Öffnet optionale Kontextquellen und Empfehlungen. Andere Änderungen auf dieser Seite werden ignoriert. Keine erneute Steuerfreigabe."
+          "learning_only": "Öffnet optionale Kontextquellen und Empfehlungen. Andere Änderungen auf dieser Seite werden ignoriert. Keine erneute Steuerfreigabe.",
+          "heated_area_m2": "Optional. Nur die von dieser Anlage beheizte Fläche für den Verbrauchsvergleich angeben."
         },
         "sections": {
           "observations": {
@@ -221,7 +229,8 @@
       "invalid_fan_control": "Lüfterregelung ausdrücklich ein- oder ausschalten.",
       "invalid_fan_exploration": "Lüfter-Lernversuche ausdrücklich ein- oder ausschalten.",
       "fan_exploration_requires_control": "Lüfter-Lernversuche erfordern die Lüfterregelung.",
-      "invalid_fan_schedule": "Ganzzahlige Lüfterwerte im zulässigen Bereich eingeben; der Start muss vor dem Ende liegen."
+      "invalid_fan_schedule": "Ganzzahlige Lüfterwerte im zulässigen Bereich eingeben; der Start muss vor dem Ende liegen.",
+      "invalid_heated_area": "Gib eine beheizte Fläche von 1 bis 100.000 m² ein."
     },
     "abort": {
       "duplicate_climate": "Ein Innengerät wurde während der Einrichtung einem anderen ClimatIQ-Eintrag zugeordnet. Starte die Einrichtung erneut.",
@@ -308,6 +317,30 @@
           "partial": "Teildaten",
           "unavailable": "Keine Daten"
         }
+      },
+      "intensity_7d": {
+        "name": "Strom je Heizgradtag 7 Tage"
+      },
+      "area_intensity_7d": {
+        "name": "Strom je Fläche und Heizgradtag 7 Tage"
+      },
+      "counterfactual_energy_7d": {
+        "name": "Wetterbereinigter Vergleichsverbrauch 7 Tage"
+      },
+      "savings_7d": {
+        "name": "Geschätzte Stromeinsparung 7 Tage"
+      },
+      "comfort_24h": {
+        "name": "Zeit im Komfortbereich 24 Stunden"
+      },
+      "zone_comfort_24h": {
+        "name": "{zone} Zeit im Komfortbereich 24 Stunden"
+      },
+      "building_model_60m": {
+        "name": "Prognosefehler nach einer Stunde"
+      },
+      "zone_building_model_60m": {
+        "name": "{zone} Prognosefehler nach einer Stunde"
       }
     },
     "select": {
@@ -331,6 +364,9 @@
       },
       "trip_max_recovery_minutes": {
         "name": "Maximale Aufheizdauer"
+      },
+      "heated_area_m2": {
+        "name": "Beheizte Fläche"
       }
     }
   },

@@ -158,7 +158,8 @@ def _advance(path, move, predict, state, slot, export, terminal):
         score += 0.04 * abs(delta)
         if u["mode"] == "heat":
             score += STEP_HOURS * 0.18 * (u["fan"] / 100) ** 2
-        units.append({**u, "room_c": t, "trend": delta})
+        # No forecast of the next ventilation stage. Use the measured impulse once.
+        units.append({**u, "room_c": t, "trend": delta, "air_k_h": 0})
 
     return _Path(
         frame={

@@ -671,6 +671,13 @@
             </table>
             <small id="reference" hidden></small>
           </section>
+          <section class="metrics meta" id="results" aria-labelledby="resultsTitle" hidden>
+            <h3 id="resultsTitle"></h3>
+            <div id="comfortResult"></div><small id="coverageResult"></small>
+            <div id="modelResult"></div>
+            <div id="areaResult"></div>
+            <div id="comparisonResult"></div><small id="errorResult"></small>
+          </section>
         </ha-card>`;
     }
 
@@ -707,6 +714,7 @@
       element("estimate").hidden = true;
       element("activity").hidden = true;
       element("metrics").hidden = true;
+      element("results").hidden = true;
       if (!available) {
         write("summary", de ? "Anlagendaten nicht verfügbar" : "System data unavailable");
         return;
@@ -717,11 +725,42 @@
       const summary = de ? `${within} von ${rooms.length} im Komfortbereich` : `${within} of ${rooms.length} in comfort band`;
       write("summary", summary + (unknown ? ` · ${unknown} ${de ? "unbekannt" : "unknown"}` : ""));
       const number = (value, digits = 2) => new Intl.NumberFormat(languageCode, {maximumFractionDigits:digits}).format(value);
+      const plant = Object.values(states).filter(item => entityId(item.entity_id, "sensor") &&
+        item.attributes?.climatiq_plant === attrs.climatiq_system && item.attributes.scope !== "zone");
+      const find = name => {
+        const matches = plant.filter(item => item.attributes.climatiq_metric === name);
+        return matches.length === 1 && matches[0].state !== "unavailable" ? matches[0] : null;
+      };
+      const comfort = find("comfort_24h"), quality = find("building_model_60m");
+      const area = find("area_intensity_7d"), savings = find("savings_7d");
+      if (this._config.show_metrics !== false && (comfort || quality || area || savings)) {
+        const fmt = (v, unit, digits = 1) => finite(v) ? number(v, digits) + " " + unit : "—";
+        const text = (g, e) => de ? g : e;
+        element("results").hidden = false;
+        write("resultsTitle", text("Komfort und Verbrauch", "Comfort and electricity"));
+        write("comfortResult", comfort ? text("Zu Hause im Bereich (24 h) ", "In band at home (24 h) ") +
+          fmt(comfort.attributes.home?.within_pct, "%") : "");
+        write("coverageResult", comfort ? text("Messabdeckung ", "Coverage ") + fmt(comfort.attributes.coverage_pct, "%") : "");
+        const q = quality?.attributes;
+        write("modelResult", q ? text("Fehler nach 1 h ", "1 h error ") + fmt(q.mae_c, "K", 2) +
+          text(" · ohne Modell ", " · unchanged ") + fmt(q.persistence_mae_c, "K", 2) : "");
+        const unit = "Wh/(m²·Kd)";
+        write("areaResult", area && area.attributes.unit_of_measurement === unit && area.state?.trim() && finite(Number(area.state))
+          ? text("Strom (7 Tage) ", "Electricity (7 days) ") + fmt(Number(area.state), unit, 2) : "");
+        const data = savings?.attributes, change = data?.savings_kwh_7d;
+        let result = text("Noch kein belastbarer Wochenvergleich", "No reliable weekly comparison yet");
+        if (data?.comparison_quality === "within_validation_error") {
+          result = text("Unterschied innerhalb des Modellfehlers", "Difference within model error");
+        } else if (data?.comparison_quality === "estimated" && finite(change)) {
+          result = fmt(Math.abs(change), "kWh") + (change > 0 ? text(" weniger", " less") : text(" mehr", " more"));
+        }
+        write("comparisonResult", data ? text("Wettervergleich (7 Tage) · ", "Weather comparison (7 days) · ") + result : "");
+        write("errorResult", data && finite(data.validation_error_kwh_7d)
+          ? text("Typischer Vergleichsfehler ", "Typical comparison error ") + fmt(data.validation_error_kwh_7d, "kWh") : "");
+      }
       const metricUnits = {power:"W", energy_today:"kWh", energy_yesterday:"kWh",
         degree_days_today:"Kd", degree_days_yesterday:"Kd", intensity_today:"kWh/Kd", intensity_yesterday:"kWh/Kd"};
-      const metrics = Object.values(states).filter(item => entityId(item.entity_id, "sensor") &&
-        item.attributes?.climatiq_plant === attrs.climatiq_system &&
-        Object.hasOwn(metricUnits, item.attributes.climatiq_metric));
+      const metrics = plant.filter(item => Object.hasOwn(metricUnits, item.attributes.climatiq_metric));
       element("metrics").hidden = this._config.show_metrics === false || metrics.length === 0;
       if (!element("metrics").hidden) {
         const labels = de ? {

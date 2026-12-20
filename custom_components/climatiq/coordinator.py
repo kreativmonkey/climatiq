@@ -417,6 +417,44 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         self.input_quality[source] = q
         return value
 
+    def _air_frame(self, config, now):
+        """Keep stale or restored air data out of both learning and control."""
+
+        def stream(mapping, prefix):
+            sources = [mapping.get(prefix + key) for key in VENTILATION_INPUTS]
+            if not any(sources):
+                return {}
+            result = {"source_id": "|".join(s or "" for s in sources)}
+            for source, (key, kind) in zip(
+                sources, VENTILATION_INPUTS.values(), strict=True
+            ):
+                if not source:
+                    continue
+                result["flow_m3_h" if kind == "flow" else key] = None
+                state = self.hass.states.get(source)
+                if (
+                    not state
+                    or state.attributes.get("restored")
+                    or state.attributes.get("assumed_state")
+                ):
+                    continue
+                value = self._optional(source, now, kind)
+                if value is not None:
+                    result["flow_m3_h" if kind == "flow" else key] = value
+            return result
+
+        data = {}
+        if central := stream(config, ""):
+            data["ventilation"] = central
+        local = {
+            u["temperature"]: air
+            for u in config["units"]
+            if u.get("temperature") and (air := stream(u, "local_"))
+        }
+        if local:
+            data["local_ventilation"] = local
+        return data
+
     async def _async_thermal(self, config, now):
         """Keep optional ML inputs separate from all control and backend payloads."""
         common = {
@@ -599,6 +637,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     ),
                     self.planning.plan,
                     self.native,
+                    self._air_frame(config, now),
                 )
             except Exception:
                 _LOGGER.exception(
@@ -753,6 +792,14 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             self.native.economics = economics
             if self.native.mpc:
                 current = dt_util.utcnow()
+                self.native.mpc.air = {
+                    u["climate"]: info["building_model"]["ventilation"]
+                    for u, info in zip(config["units"], diagnostics, strict=True)
+                    if info.get("building_model", {})
+                    .get("ventilation", {})
+                    .get("status")
+                    == "validated"
+                }
                 self.native.mpc.return_bands = {
                     unit["climate"]: detail["occupancy_plan"]
                     for unit, detail in zip(config["units"], diagnostics, strict=True)

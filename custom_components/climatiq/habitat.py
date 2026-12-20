@@ -99,7 +99,7 @@ class Habitat:
             _LOGGER.exception("Could not save thermal zones")
 
     async def update(
-        self, now, rooms, profiles, suspect, outside, watts, energy, native
+        self, now, rooms, profiles, suspect, outside, watts, energy, native, air=None
     ):
         """Apply validated temporary bands to this poll only. Never edit entry.data."""
         if not self.loaded:
@@ -148,6 +148,7 @@ class Habitat:
             "units": units,
             "outdoor_c": outside,
             "power_w": watts,
+            **(air or {}),
         }
         async with self.lock:
             result = await self.hass.async_add_executor_job(

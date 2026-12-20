@@ -141,7 +141,8 @@ class BenchmarkStatistics(DataUpdateCoordinator):
             self._schedule(now)
 
     async def _async_update_data(self):
-        boundaries = comparison_boundaries(dt_util.start_of_local_day())
+        end = dt_util.start_of_local_day()
+        boundaries = comparison_boundaries(end, 56)
         # Some time zones have local midnights between Recorder's UTC hours.
         # Short-term bins preserve exact accounting there, within their retention.
         width = (
@@ -176,13 +177,25 @@ class BenchmarkStatistics(DataUpdateCoordinator):
         else:
             failure = "recorder_unavailable"
         statistics = (response or {}).get("statistics", {})
-        result = benchmark_metrics(
-            statistics.get(self.energy, []),
-            statistics.get(self.outdoor, []),
-            boundaries=boundaries,
-            width=width,
-            reference_c=self.reference_c,
-        )
+
+        def compare(days):
+            return benchmark_metrics(
+                statistics.get(self.energy, []),
+                statistics.get(self.outdoor, []),
+                boundaries=days,
+                width=width,
+                reference_c=self.reference_c,
+            )
+
+        # Prefer recent operating conditions. Expand on coverage failures
+        # only, never because the estimated savings or fit look unfavourable.
+        result = compare(comparison_boundaries(end))
+        if result.attributes["comparison_quality"] in {
+            "insufficient_weather_overlap",
+            "insufficient_weather_variation",
+            "insufficient_baseline",
+        }:
+            result = compare(boundaries)
         if failure is not None:
             result.attributes["comparison_quality"] = failure
         return result

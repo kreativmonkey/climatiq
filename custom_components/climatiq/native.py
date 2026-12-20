@@ -704,6 +704,23 @@ class NativeControl:
             input_snapshot(self.hass, self.units),
             enabled.last_changed if enabled else None,
             trip_settings(self.hass, self.entry.entry_id),
+            # Ignore repeat reports but replan on a changed ventilation reading
+            # or a sensor outage during an awaited device operation.
+            tuple(
+                (state.last_changed, state.attributes.get("unit_of_measurement"))
+                if (state := self.hass.states.get(source))
+                else None
+                for cfg, prefix in [
+                    (self.entry.data, ""),
+                    *((u, "local_") for u in self.units),
+                ]
+                for role in (
+                    "ventilation_flow",
+                    "supply_temperature",
+                    "extract_temperature",
+                )
+                if (source := cfg.get(prefix + role))
+            ),
         )
 
     @callback

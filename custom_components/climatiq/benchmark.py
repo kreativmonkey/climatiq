@@ -36,11 +36,11 @@ class Benchmark:
     attributes: dict[str, str | int | float]
 
 
-def comparison_boundaries(end: datetime) -> list[datetime]:
+def comparison_boundaries(end: datetime, baseline_days=BASELINE_DAYS) -> list[datetime]:
     """Use local calendar days, including 23- and 25-hour DST days."""
     return [
         datetime.combine(end.date() - timedelta(days=offset), time(), end.tzinfo)
-        for offset in range(BASELINE_DAYS + MEASURED_DAYS, -1, -1)
+        for offset in range(baseline_days + MEASURED_DAYS, -1, -1)
     ]
 
 

@@ -175,8 +175,9 @@ async def test_no_recorder_does_not_break_comfort_or_power(
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
+@pytest.mark.parametrize("extend", [False, True])
 async def test_heating_comparison_refreshes_in_background_and_tracks_area(
-    hass, enable_custom_integrations, freezer
+    hass, enable_custom_integrations, freezer, extend
 ):
     freezer.move_to("2026-01-15T12:00:00+00:00")
     calls = []
@@ -190,12 +191,16 @@ async def test_heating_comparison_refreshes_in_background_and_tracks_area(
             await hourly_read_ready.wait()
             start = call.data["start_time"]
             end = call.data["end_time"]
-            assert end - start == timedelta(days=35, hours=1)
+            assert end - start == timedelta(days=63, hours=1)
             assert call.data["units"] == {"energy": "kWh", "temperature": "°C"}
             total = 100.0
             while start < end:
                 finish = start + timedelta(hours=1)
                 load = 8.0 if start >= end - timedelta(days=7) else 6.0 + start.day % 5
+                if extend and end - timedelta(days=35) <= start < end - timedelta(
+                    days=7
+                ):
+                    load += 6
                 total += (load * 0.9 if start >= end - timedelta(days=7) else load) / 24
                 interval = {"start": start.isoformat(), "end": finish.isoformat()}
                 source[meter].append({**interval, "sum": total})
@@ -223,7 +228,7 @@ async def test_heating_comparison_refreshes_in_background_and_tracks_area(
     assert attrs["comparison_quality"] == "estimated"
     assert attrs["comparison_start"] == "2026-01-08"
     assert attrs["comparison_end"] == "2026-01-15"
-    assert attrs["baseline_days"] == 28
+    assert attrs["baseline_days"] == (56 if extend else 28)
     assert states["area_intensity_7d"].state == "unknown"
 
     hass.config_entries.async_update_entry(
