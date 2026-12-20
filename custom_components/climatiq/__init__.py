@@ -9,7 +9,12 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.exceptions import ConfigEntryError
 
 DOMAIN = "climatiq"
-PLATFORMS = [Platform.SENSOR]
+NATIVE_PLATFORMS = [
+    Platform.SENSOR,
+    Platform.SELECT,
+    Platform.DATETIME,
+    Platform.NUMBER,
+]
 
 
 async def async_setup(hass, config):
@@ -48,6 +53,9 @@ async def async_setup_entry(hass, entry):
 
     coordinator = ClimatIQCoordinator(hass, entry)
     if coordinator.native:
+        from .trip import async_setup_trip
+
+        trip = await async_setup_trip(hass, entry, coordinator)
         await coordinator.native.load()
         if coordinator.native.mpc:
             await coordinator.native.mpc.load()
@@ -63,8 +71,11 @@ async def async_setup_entry(hass, entry):
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, checkpoint)
     )
     entry.runtime_data = coordinator
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    await hass.config_entries.async_forward_entry_setups(
+        entry, NATIVE_PLATFORMS if coordinator.native else [Platform.SENSOR]
+    )
     if coordinator.native:
+        trip.schedule()
         coordinator.native.start()
     return True
 
@@ -73,7 +84,9 @@ async def async_unload_entry(hass, entry):
     native = entry.runtime_data.native
     if native:
         await native.stop()
-    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(
+        entry, NATIVE_PLATFORMS if native else [Platform.SENSOR]
+    )
     if native and not unloaded:
         native.running = True
     if unloaded:
@@ -87,7 +100,9 @@ async def async_remove_entry(hass, entry):
     from .actions import history
     from .native import controller_store
     from .thermal_store import store
+    from .trip import trip_store
 
+    await trip_store(hass, entry.entry_id).async_remove()
     await store(hass, entry.entry_id).async_remove()
     await history(hass, entry.entry_id).async_remove()
     await controller_store(hass, entry.entry_id).async_remove()

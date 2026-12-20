@@ -309,6 +309,29 @@
           "unavailable": "Keine Daten"
         }
       }
+    },
+    "select": {
+      "trip_mode": {
+        "name": "Anwesenheit",
+        "state": {
+          "home": "Zu Hause",
+          "away": "Abwesend",
+          "vacation": "Urlaub"
+        }
+      }
+    },
+    "datetime": {
+      "trip_return_ts": {
+        "name": "Geplante Rückkehr"
+      }
+    },
+    "number": {
+      "trip_floor_c": {
+        "name": "Mindesttemperatur bei Abwesenheit"
+      },
+      "trip_max_recovery_minutes": {
+        "name": "Maximale Aufheizdauer"
+      }
     }
   },
   "services": {
@@ -399,6 +422,15 @@
   "exceptions": {
     "legacy_entry": {
       "message": "Dieser Eintrag gehört zur früheren Geräteintegration. Deaktiviere ihn und füge eine neue ClimatIQ-Anlage hinzu. Die alten Einstellungen bleiben erhalten."
+    },
+    "invalid_trip": {
+      "message": "Prüfe Anwesenheit, Mindesttemperatur und Aufheizdauer."
+    },
+    "trip_return_required": {
+      "message": "Lege vor dem Urlaub eine gültige Rückkehrzeit in der Zukunft fest."
+    },
+    "trip_save_failed": {
+      "message": "Die Abwesenheitseinstellungen konnten nicht gespeichert werden. Prüfe den Speicher von Home Assistant."
     }
   }
 }
