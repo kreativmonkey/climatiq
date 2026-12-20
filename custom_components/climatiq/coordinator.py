@@ -25,6 +25,7 @@ from . import DOMAIN
 from .api import BackendError, assess, check_backend, preview
 from .inference import PlantEstimator
 from .economic import compare
+from .habitat import Habitat
 from .learning import Learning
 from .quality import QualityTracker, SiblingEvidence, LAST_KNOWN_MAX_AGE_S
 from .planning import Planning
@@ -153,6 +154,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         }
         self.learning = Learning(hass, entry, self.thermal_models)
         self.planning = Planning(hass, entry)
+        self.habitat = Habitat(hass, entry) if self.native else None
         self.trackers = {}
         self.room_quality = {}
         self.input_quality = {}
@@ -576,6 +578,33 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 self._profile(unit, room, now)
                 for unit, room in zip(config["units"], rooms, strict=True)
             ]
+        await self.planning.update(now)
+        diagnostics = [{} for _ in rooms]
+        if self.habitat:
+            try:
+                diagnostics = await self.habitat.update(
+                    now,
+                    rooms,
+                    profiles,
+                    self.suspect,
+                    _thermal_reading(
+                        self.hass,
+                        config.get("outdoor_temperature"),
+                        now,
+                        "temperature",
+                        1800,
+                    ),
+                    _thermal_reading(
+                        self.hass, config.get("power_sensor"), now, "power", 300
+                    ),
+                    self.planning.plan,
+                    self.native,
+                )
+            except Exception:
+                _LOGGER.exception(
+                    "Building planner failed, using normal comfort limits"
+                )
+                diagnostics = [{"building_status": "error"} for _ in rooms]
         try:
             states, rate = await assess(self.hass, config["url"], payload)
         except BackendError as exc:
@@ -583,13 +612,14 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         results = [
             {
                 **room,
+                **info,
                 "comfort": state,
                 "outdoor_c": payload["outdoor_c"],
                 "humidity_pct": humidity,
                 "defrost_per_hour": rate,
                 "humidity_missing": humidity is None,
             }
-            for room, state in zip(rooms, states, strict=True)
+            for room, state, info in zip(rooms, states, diagnostics, strict=True)
         ]
         if self.shadow or self.native:
             for unit, profile in zip(config["units"], profiles, strict=True):
@@ -633,6 +663,10 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     self.shadow or self.native.status(unit["climate"])[0] == "active"
                 )
                 original = unit
+                away = result.get("occupancy_plan", {}).get("mode") in (
+                    "away",
+                    "vacation",
+                )
                 if config.get("adaptive_range") and profile["samples"]:
                     direction = (
                         "raise"
@@ -649,6 +683,13 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                         **unit,
                         "setpoint_margin_c": min(supported, unit["setpoint_margin_c"]),
                     }
+                if (
+                    away
+                    and profile["samples"]
+                    and profile["samples"][-1][1] > profile["max_c"]
+                ):
+                    # Never extend a reduction beyond the temporary lower bound.
+                    unit = {**unit, "setpoint_margin_c": 0}
                 result["setpoint_margin_status"] = self.guard.apply(
                     unit, profile, now, compatible and active
                 )
@@ -671,7 +712,6 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             if key in self.room_quality:
                 result["room_sensor_quality"] = self.room_quality[key]
             result.update(self.learning.diagnostics(key, payload["outdoor_c"]))
-        await self.planning.update(dt_util.utcnow())
         economics = []
         if self.planning.configured and (self.native or self.shadow):
             current = dt_util.utcnow()
@@ -713,6 +753,12 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             self.native.economics = economics
             if self.native.mpc:
                 current = dt_util.utcnow()
+                self.native.mpc.return_bands = {
+                    unit["climate"]: detail["occupancy_plan"]
+                    for unit, detail in zip(config["units"], diagnostics, strict=True)
+                    if detail.get("occupancy_plan", {}).get("resume_ts")
+                    and detail["occupancy_plan"]["resume_ts"] > current.timestamp()
+                }
                 self.native.mpc.prepare(
                     current,
                     _thermal_reading(

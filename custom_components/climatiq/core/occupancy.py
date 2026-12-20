@@ -15,21 +15,21 @@ def _valid(value, low, high):
 
 
 def _window(hours, slots, outdoor, export, count):
-    """First day and final eight hours at 15 min, at most 24 steps between."""
-    fine_end = min(hours, 24)
+    """First two days and final eight hours at 15 min, at most 24 steps between."""
+    fine_end = min(hours, 48 if len(slots) > 96 else 24)
     tail = max(fine_end, hours - 8)
-    edges = [i / 4 for i in range(96) if i / 4 < fine_end]
+    edges = [i / 4 for i in range(192) if i / 4 < fine_end]
     if tail > fine_end:
         edges.extend(fine_end + (tail - fine_end) * i / 24 for i in range(24))
     edges.extend(tail + i / 4 for i in range(32) if tail + i / 4 < hours)
     edges.append(hours)
     # Price gaps outside the forecast use its mean, with no assumed PV.
-    prices = [s.get("price") for s in slots[:96] if _valid(s.get("price"), -100, 100)]
+    prices = [s.get("price") for s in slots[:192] if _valid(s.get("price"), -100, 100)]
     fallback = sum(prices) / len(prices) if prices else 1.0
     steps = []
     for start, end in zip(edges, edges[1:]):
         index = int(start * 4)
-        slot = slots[index] if index < min(len(slots), 96) else {}
+        slot = slots[index] if index < min(len(slots), 192) else {}
         air = slot.get("outdoor_c")
         price = slot.get("price")
         solar = slot.get("solar_kw")
@@ -112,7 +112,7 @@ def _zone(units, profile, now, outdoor, floor, budget, hours, steps):
     if low <= floor or low >= high or room < floor:
         return dict(band, reason="floor_or_limits")
     confidence = profile.get("confidence")
-    heat = profile.get("heat_k_h")
+    heat = profile.get("recovery_k_h", profile.get("heat_k_h"))
     loss = profile.get("loss_per_h")
     if not (
         _valid(confidence, 0.5, 1)
@@ -121,6 +121,15 @@ def _zone(units, profile, now, outdoor, floor, budget, hours, steps):
         and _valid(loss, 1e-6, 2)
     ):
         return dict(band, reason="cold_start")
+    # Do not let a long unvalidated rollout justify deep cooling. Check
+    # published errors before each decision, never the current outcome.
+    quality = profile.get("quality", {})
+    hour = quality.get("60", {})
+    if (
+        hour.get("samples", 0) >= 12
+        and hour["mae_c"] > hour["persistence_mae_c"] + 0.05
+    ):
+        return dict(band, reason="forecast_error")
     margin = (1 - confidence) * 0.5
     heat *= 1 - margin
     loss *= 1 + margin
@@ -134,6 +143,13 @@ def _zone(units, profile, now, outdoor, floor, budget, hours, steps):
         if hours is not None
         else min(low - floor, 1, net * budget / 60)
     )
+    if quality and hours is not None:
+        lead = next(
+            (h for h in (15, 30, 60, 120, 240, 480, 1440) if hours * 60 <= h), 1440
+        )
+        error = quality.get(str(lead), {})
+        if error.get("samples", 0) < 12 or error["mae_c"] >= error["persistence_mae_c"]:
+            depth = min(depth, 1, net * budget / 60)
     if depth < 0.1 or (hours is None and room < low - depth):
         return dict(band, reason="recovery_limit")
     starts = [

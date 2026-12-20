@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from custom_components.climatiq.mpc_policy import plan
+from custom_components.climatiq.core.mpc_policy import plan
 
 
 def room(**changes):

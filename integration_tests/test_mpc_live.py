@@ -141,7 +141,7 @@ async def test_mpc_never_bypasses_gate_or_profile(hass, fan_plant, freezer):
     assert not writes
     hass.states.async_set(GATE, "on")
     with patch(
-        "custom_components.climatiq.mpc_policy.plan",
+        "custom_components.climatiq.core.mpc_policy.plan",
         return_value={
             "index": 0,
             "change": {"setpoint_c": 30},
@@ -246,7 +246,7 @@ async def test_mpc_conventional_heating_survives_solver_exception(
             return_value={"index": 0, "from_c": 24, "to_c": 23.5},
         ),
         patch(
-            "custom_components.climatiq.mpc_policy.plan",
+            "custom_components.climatiq.core.mpc_policy.plan",
             side_effect=ValueError("not feasible"),
         ),
     ):

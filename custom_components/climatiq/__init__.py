@@ -56,6 +56,7 @@ async def async_setup_entry(hass, entry):
         from .trip import async_setup_trip
 
         trip = await async_setup_trip(hass, entry, coordinator)
+        await coordinator.habitat.load()
         await coordinator.native.load()
         if coordinator.native.mpc:
             await coordinator.native.mpc.load()
@@ -64,6 +65,8 @@ async def async_setup_entry(hass, entry):
 
     async def checkpoint(_):
         await coordinator.learning.save(force=True)
+        if coordinator.habitat:
+            await coordinator.habitat.save()
         if coordinator.native and coordinator.native.mpc:
             await coordinator.native.mpc.save()
 
@@ -91,6 +94,8 @@ async def async_unload_entry(hass, entry):
         native.running = True
     if unloaded:
         await entry.runtime_data.learning.save(force=True)
+        if entry.runtime_data.habitat:
+            await entry.runtime_data.habitat.save()
         if native and native.mpc:
             await native.mpc.save()
     return unloaded
@@ -100,8 +105,10 @@ async def async_remove_entry(hass, entry):
     from .actions import history
     from .native import controller_store
     from .thermal_store import store
+    from .habitat import building_store
     from .trip import trip_store
 
+    await building_store(hass, entry.entry_id).async_remove()
     await trip_store(hass, entry.entry_id).async_remove()
     await store(hass, entry.entry_id).async_remove()
     await history(hass, entry.entry_id).async_remove()

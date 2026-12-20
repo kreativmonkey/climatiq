@@ -142,13 +142,14 @@ def _fit(home, window, room):
     exchange = sum(rate * peers.get(k, 0) for k, rate in links.items())
     delivered = sum(home["devices"][k]["gain"] * load for k, load in loads.items())
     error = slope - passive - exchange - delivered
+    home["trend"] = 0.45 * home.get("trend", 0) + 0.55 * slope
     home["samples"] += 1
     home["rate_mae"] += 0.08 * (abs(error) - home["rate_mae"])
     residual = min(2, max(-2, error))
     if sum(loads.values()) >= 0.1:
         heating.learn(home["devices"], loads, residual)
     elif sum(loads.values()) < 0.02 and abs(gradient) >= 3:
-        home["loss"] = min(0.3, max(0.001, home["loss"] + 0.06 * residual / gradient))
+        home["loss"] = min(0.3, max(0.001, home["loss"] + 0.03 * residual / gradient))
         home["passive"] += 1
         for peer, delta in peers.items():
             if abs(delta) < 1:
@@ -218,10 +219,32 @@ def _advance(home, current, previous, neighbors, outdoor, seconds):
         del home["window"]
 
 
+def _calibrate(home, horizon, room, physics):
+    """Fit the response of the *occupied, controlled* room at each lead time.
+
+    The physical rollout holds device commands fixed. Real thermostats change
+    output and users intervene. Fit bounded corrections from previously scored
+    deltas only. A ridge prior shrinks noisy forecasts toward persistence.
+    """
+    delta = physics - room
+    trend = home.get("trend", 0)
+    x = (delta, trend)
+    stats = home.get("calibration", {}).get(horizon)
+    if not stats or stats[0] < 12:
+        return physics, x
+    _, aa, ab, bb, ay, by = stats
+    aa += 0.25
+    bb += 0.25
+    det = aa * bb - ab * ab
+    a = min(1.25, max(0, (ay * bb - by * ab) / det))
+    b = min(1, max(-1, (by * aa - ay * ab) / det))
+    return round(room + a * delta + b * trend, 4), x
+
+
 def _score(home, group, ts):
     for horizon, pending in home["pending"].items():
         while pending and pending[0][0] <= ts:
-            due, forecast, baseline = pending.pop(0)
+            due, forecast, baseline, (a, b) = pending.pop(0)
             if ts - due > 300 or abs(group["report"] - due) > 300:
                 continue
             errors = home["errors"].setdefault(horizon, [])
@@ -229,6 +252,10 @@ def _score(home, group, ts):
                 [abs(group["room_c"] - forecast), abs(group["room_c"] - baseline)]
             )
             del errors[:-96]
+            delta = group["room_c"] - baseline
+            stats = home.setdefault("calibration", {}).setdefault(horizon, [0.0] * 6)
+            for i, value in enumerate((1, a * a, a * b, b * b, a * delta, b * delta)):
+                stats[i] = 0.99 * stats[i] + value
 
 
 def _snapshot(state, groups):
@@ -284,14 +311,14 @@ def observe(state, frame):
         previous = prior.get(key)
         hardware = sorted(group["controls"])
         if hardware != home.get("hardware"):
-            home.update(hardware=hardware, errors={}, pending={})
+            home.update(hardware=hardware, errors={}, pending={}, calibration={})
             previous = None
         if previous and elapsed <= MAX_GAP:
             _score(home, group, ts)
             _advance(home, group, previous, prior, state["outdoor"], elapsed)
         else:
             home.pop("window", None)
-            home.update(outputs={}, pending={})
+            home.update(outputs={}, pending={}, trend=0.0)
             if elapsed > MAX_GAP or key not in prior:
                 home["mass"] = group["room_c"]
         for device, unit in group["controls"].items():
@@ -322,8 +349,13 @@ def observe(state, frame):
         forecasts = _forecast(_snapshot(state, groups), outdoor)
         for key, targets in due.items():
             for horizon, target in targets:
-                state["homes"][key]["pending"][horizon].append(
-                    [target, forecasts[key][horizon], groups[key]["room_c"]]
+                room = groups[key]["room_c"]
+                home = state["homes"][key]
+                prediction, features = _calibrate(
+                    home, horizon, room, forecasts[key][horizon]
+                )
+                home["pending"][horizon].append(
+                    [target, prediction, room, list(features)]
                 )
 
 
@@ -380,7 +412,19 @@ def profiles(state, frame):
             * (zone["outputs"][d] if d.startswith("radiator:") else zone["loads"][d])
             for d, gain in zone["gains"].items()
         )
+        capacities = {
+            k: zone["gains"][k] * zone["capacity"][k]
+            for k, unit in zone["controls"].items()
+            if unit.get("available", True)
+        }
+        active = [
+            v for k, v in capacities.items() if zone["controls"][k]["mode"] == "heat"
+        ]
+        # The relay can start at most one head per idle probe. The slower
+        # eligible head is the conservative estimate until the start is known.
+        available = sum(active) if active else min(capacities.values(), default=0.0)
         result[key] = dict(
+            recovery_k_h=available,
             loss_per_h=zone["loss_per_h"],
             heat_k_h=sum(
                 gain * zone["capacity"][k] for k, gain in zone["gains"].items()
@@ -392,7 +436,18 @@ def profiles(state, frame):
             samples=home.get("samples", 0),
             heat_samples=heat_samples,
             rate_mae_k_h=home.get("rate_mae"),
-            forecast_c=forecasts[key],
+            forecast_c={
+                h: _calibrate(home if same else {}, h, zone["room_c"], t)[0]
+                for h, t in forecasts[key].items()
+            },
+            physical_forecast_c=forecasts[key],
+            selected_forecast_c={
+                h: zone["room_c"]
+                if quality[h]["samples"] >= 12
+                and quality[h]["mae_c"] >= quality[h]["persistence_mae_c"]
+                else _calibrate(home if same else {}, h, zone["room_c"], t)[0]
+                for h, t in forecasts[key].items()
+            },
             quality=quality,
         )
     return result

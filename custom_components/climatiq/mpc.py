@@ -9,7 +9,8 @@ from pathlib import Path
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from . import DOMAIN, fan_trials, mpc_forecast, mpc_learning, mpc_policy
+from . import DOMAIN, fan_trials, mpc_forecast
+from .core import mpc_learning, mpc_policy
 from .economic_slots import slots
 from .fan_control import _evidence, _modes, _window
 from .fan_levels import _percent
@@ -169,6 +170,7 @@ class PredictiveControl:
         self.model, self.history = {}, {}
         self.imported = 0
         self.forecast = {}
+        self.return_bands = {}
         self.rollout = None
         self.diagnostics = {"status": "starting"}
         self.loaded = False
@@ -333,6 +335,11 @@ class PredictiveControl:
                     "reported_ts": sensor.last_reported.timestamp(),
                     "fresh": samples[-1][0] <= 300,
                     "options": [],
+                    **(
+                        {"return_band": self.return_bands[entity]}
+                        if entity in self.return_bands
+                        else {}
+                    ),
                 }
             )
         return frame

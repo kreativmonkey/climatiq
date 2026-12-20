@@ -15,7 +15,7 @@ from pathlib import Path
 from statistics import mean
 import time
 
-from custom_components.climatiq import mpc_learning
+from custom_components.climatiq.core import mpc_learning
 from custom_components.climatiq.mpc import sources
 from custom_components.climatiq.mpc_forecast import observe_power
 

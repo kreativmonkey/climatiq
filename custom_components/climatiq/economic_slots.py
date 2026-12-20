@@ -79,8 +79,8 @@ def _integral(rows, start, end):
     return total, covered
 
 
-def slots(plan, config, now):
-    """Return up to eight consecutive complete-price slots; never write devices.
+def slots(plan, config, now, *, horizon=8, allow_unpriced=False):
+    """Return up to horizon consecutive complete-price slots; never write devices.
 
     Missing/invalid optional signals degrade independently. A configured price
     entity prevents fixed-price fallback, including when its feed is obsolete.
@@ -155,7 +155,7 @@ def slots(plan, config, now):
         else None
     )
     result = []
-    for index in range(8):
+    for index in range(min(192, horizon)):
         try:
             start = now + timedelta(minutes=15 * index)
             end = start + timedelta(minutes=15)
@@ -163,7 +163,9 @@ def slots(plan, config, now):
             break
         price, covered = _integral(prices, start, end)
         if fixed is None and (covered != end - start or not math.isfinite(price)):
-            break
+            if not allow_unpriced:
+                break
+            price = None
         temperature, weather_seconds = _integral(weather, start, end)
         solar, pv_seconds = _integral(production, start, end)
         if index == 0 and surplus is not None:
