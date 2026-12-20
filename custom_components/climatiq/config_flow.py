@@ -61,6 +61,12 @@ _OBSERVATION_INPUTS = {
     "defrost_active": None,
 }
 
+_LOCAL_AIR = {
+    "local_ventilation_flow": "volume_flow_rate",
+    "local_supply_temperature": "temperature",
+    "local_extract_temperature": "temperature",
+}
+
 _LEARNING_INPUTS = {
     "weather_entity": "weather",
     "price_entity": "sensor",
@@ -311,6 +317,11 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     raise ValueError
             except (TypeError, ValueError, OverflowError):
                 errors["reference_c"] = "invalid_reference_c"
+            area = user_input.get("heated_area_m2")
+            if area is not None and (
+                type(area) not in (int, float) or not 1 <= area <= 100000
+            ):
+                errors["heated_area_m2"] = "invalid_heated_area"
             native_control = bool(existing and user_input.get("native_control", False))
             shadow_control = user_input.get("shadow_control", False)
             if shadow_control and native_control:
@@ -340,6 +351,10 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         "power_sensor": user_input.get("power_sensor"),
                         "reference_c": reference_c,
                     }
+                    if area is not None:
+                        self._data["heated_area_m2"] = area
+                    else:
+                        self._data.pop("heated_area_m2", None)
                     if observations is not None:
                         for field in _OBSERVATION_INPUTS:
                             self._data[field] = observations.get(field)
@@ -392,6 +407,15 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 max=35,
                 step="any",
                 unit_of_measurement="°C",
+                mode=selector.NumberSelectorMode.BOX,
+            )
+        )
+        fields[vol.Optional("heated_area_m2")] = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=1,
+                max=100000,
+                step="any",
+                unit_of_measurement="m²",
                 mode=selector.NumberSelectorMode.BOX,
             )
         )
@@ -996,6 +1020,27 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "min_c": min_c,
                 "max_c": max_c,
             }
+            # A local ventilator belongs to one probe, even with multiple heads.
+            taken = {self._data.get(key) for key in _OBSERVATION_INPUTS}
+            taken.update((temperature, self._data.get("outdoor_temperature")))
+            for other in self._units:
+                taken.update(other.get(key) for key in _LOCAL_AIR)
+            for key, kind in _LOCAL_AIR.items():
+                unit.pop(key, None)
+                source = user_input.get(key)
+                if not source:
+                    continue
+                if not temperature or not self._is_sensor(source, kind):
+                    errors[key] = "invalid_sensor"
+                elif source in taken or any(
+                    other.get("temperature") == temperature
+                    and any(other.get(field) for field in _LOCAL_AIR)
+                    for other in self._units
+                ):
+                    errors[key] = "duplicate_observation"
+                else:
+                    unit[key] = source
+                    taken.add(source)
             unit.pop("step_override_c", None)
             if humidity:
                 unit["humidity"] = humidity
@@ -1039,6 +1084,10 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             {
                 vol.Optional("temperature"): _sensor_selector("temperature"),
                 vol.Optional("humidity"): _sensor_selector("humidity"),
+                **{
+                    vol.Optional(key): _sensor_selector(kind)
+                    for key, kind in _LOCAL_AIR.items()
+                },
                 vol.Optional("setpoint_margin_c"): _SetpointMarginSelector(
                     selector.NumberSelectorConfig(
                         min=0,

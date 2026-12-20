@@ -8,7 +8,7 @@ room temperatures alone rarely identify all capacitances and conductances.
 from copy import deepcopy
 from math import exp
 
-from . import heating
+from . import heating, ventilation
 
 HORIZONS = (15, 30, 60, 120, 240, 480, 1440)
 MAX_GAP = 1800
@@ -85,7 +85,11 @@ def _step(zones, outdoor, dt):
                 heat += mean * zone["gains"][key]
         ambient = 0 if outdoor is None else zone["loss_per_h"] * (outdoor - room)
         zone["room_c"] += dt * (
-            ambient + 0.5 * (mass - room) + _exchange(zone, rooms) + heat
+            ambient
+            + 0.5 * (mass - room)
+            + _exchange(zone, rooms)
+            + ventilation.forecast_rate(zone.get("ventilation"), rooms, room, outdoor)
+            + heat
         )
         zone["mass_c"] = mass + dt * 0.1 * (room - mass)
 
@@ -135,20 +139,31 @@ def _fit(home, window, room):
     if abs(slope) > 8:
         return
     loads = {k: v / hours for k, v in window["loads"].items()}
+    total_load = sum(loads.values())
     gradient = window["ambient"] / hours
     peers = {k: v / hours for k, v in window["peers"].items()}
     links = _links(home)
-    passive = home["loss"] * gradient + window["fabric"] / hours
+    fabric = window["fabric"] / hours
+    passive = home["loss"] * gradient + fabric
     exchange = sum(rate * peers.get(k, 0) for k, rate in links.items())
     delivered = sum(home["devices"][k]["gain"] * load for k, load in loads.items())
     error = slope - passive - exchange - delivered
+    sample = window.get("ventilation")
+    if sample and sample["hours"] == hours:
+        sample = dict(sample, power=sample["power"] / hours)
+    else:
+        sample = None
+    adjustment = ventilation.adjustment(home, sample, gradient)
+    if sample and total_load < 0.02 and abs(gradient) >= 3:
+        ventilation.learn(home, sample, gradient, slope - fabric - exchange, error)
+    error -= adjustment
     home["trend"] = 0.45 * home.get("trend", 0) + 0.55 * slope
     home["samples"] += 1
     home["rate_mae"] += 0.08 * (abs(error) - home["rate_mae"])
     residual = min(2, max(-2, error))
-    if sum(loads.values()) >= 0.1:
+    if total_load >= 0.1:
         heating.learn(home["devices"], loads, residual)
-    elif sum(loads.values()) < 0.02 and abs(gradient) >= 3:
+    elif total_load < 0.02 and abs(gradient) >= 3:
         home["loss"] = min(0.3, max(0.001, home["loss"] + 0.03 * residual / gradient))
         home["passive"] += 1
         for peer, delta in peers.items():
@@ -209,6 +224,15 @@ def _advance(home, current, previous, neighbors, outdoor, seconds):
     w["hours"] += hours
     w["ambient"] += (outdoor - mean) * hours
     w["fabric"] += 0.5 * (mass - mean) * hours
+    air = previous.get("ventilation")
+    next_air = current.get("ventilation")
+    if air and next_air and air["signature"] == next_air["signature"]:
+        sample = w.setdefault(
+            "ventilation", dict(signature=air["signature"], power=0.0, hours=0.0)
+        )
+        if sample["signature"] == air["signature"]:
+            sample["power"] += air["power"] * hours
+            sample["hours"] += hours
     for key, load in loads.items():
         w["loads"][key] = w["loads"].get(key, 0) + hours * load
     for key, other in neighbors.items():
@@ -258,10 +282,11 @@ def _score(home, group, ts):
                 stats[i] = 0.99 * stats[i] + value
 
 
-def _snapshot(state, groups):
+def _snapshot(state, groups, air):
     zones = {}
     for key, group in groups.items():
         home = state.get("homes", {}).get(key, {})
+        same = sorted(group["controls"]) == home.get("hardware")
         gains = {
             k: home.get("devices", {}).get(k, heating.equipment(u))["gain"]
             for k, u in group["controls"].items()
@@ -279,6 +304,7 @@ def _snapshot(state, groups):
             loss_per_h=home.get("loss", 0.035),
             mass_c=home.get("mass", group["room_c"]),
             coupling=_links(home),
+            ventilation=ventilation.prepared(home, air.get(key)) if same else None,
         )
     return zones
 
@@ -290,6 +316,10 @@ def observe(state, frame):
         return
     groups = _inputs(state, frame, ts)
     outdoor = heating.number(frame.get("outdoor_c"))
+    air = ventilation.observations(frame, groups, outdoor)
+    for key, measurement in air.items():
+        if measurement["sample"]:
+            groups[key]["ventilation"] = measurement["sample"]
     elapsed = ts - state.get("ts", ts)
     prior = state.get("previous", {})
     due = {}
@@ -312,6 +342,7 @@ def observe(state, frame):
         hardware = sorted(group["controls"])
         if hardware != home.get("hardware"):
             home.update(hardware=hardware, errors={}, pending={}, calibration={})
+            home.pop("ventilation", None)
             previous = None
         if previous and elapsed <= MAX_GAP:
             _score(home, group, ts)
@@ -336,6 +367,7 @@ def observe(state, frame):
         outdoor=outdoor,
         previous={
             k: dict(
+                {"ventilation": g["ventilation"]} if "ventilation" in g else {},
                 room_c=g["room_c"],
                 report=g["report"],
                 loads=g["loads"],
@@ -346,7 +378,7 @@ def observe(state, frame):
         },
     )
     if due:
-        forecasts = _forecast(_snapshot(state, groups), outdoor)
+        forecasts = _forecast(_snapshot(state, groups, air), outdoor)
         for key, targets in due.items():
             for horizon, target in targets:
                 room = groups[key]["room_c"]
@@ -381,8 +413,9 @@ def profiles(state, frame):
     if ts is None:
         return {}
     groups = _inputs(state, frame, ts)
-    zones = _snapshot(state, groups)
     outdoor = heating.number(frame.get("outdoor_c"))
+    air = ventilation.observations(frame, groups, outdoor)
+    zones = _snapshot(state, groups, air)
     forecasts = _forecast(deepcopy(zones), outdoor)
     result = {}
     for key, zone in zones.items():
@@ -450,4 +483,10 @@ def profiles(state, frame):
             },
             quality=quality,
         )
+        if key in air:
+            result[key]["ventilation"] = ventilation.diagnostics(
+                home if same else {},
+                air[key],
+                0 if outdoor is None else outdoor - zone["room_c"],
+            )
     return result

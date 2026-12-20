@@ -171,6 +171,7 @@ class PredictiveControl:
         self.imported = 0
         self.forecast = {}
         self.return_bands = {}
+        self.air = {}
         self.rollout = None
         self.diagnostics = {"status": "starting"}
         self.loaded = False
@@ -334,6 +335,8 @@ class PredictiveControl:
                     "trend": _trend(samples),
                     "reported_ts": sensor.last_reported.timestamp(),
                     "fresh": samples[-1][0] <= 300,
+                    "air_k_h": self.air.get(entity, {}).get("adjustment_k_h", 0),
+                    "air_source": self.air.get(entity, {}).get("source_id", ""),
                     "options": [],
                     **(
                         {"return_band": self.return_bands[entity]}
@@ -422,6 +425,10 @@ class PredictiveControl:
                 "imported": self.imported,
                 "target_samples": list(self.model.get("target_samples", [])),
                 "price_slots": len(window),
+                "ventilation_correction_k": {
+                    u["entity"]: mpc_learning.air_correction(self.model, u)
+                    for u in frame["units"]
+                },
                 "entity": self.native.devices[i] if i is not None else None,
                 **{
                     k: plan[k]

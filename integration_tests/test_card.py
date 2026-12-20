@@ -1917,3 +1917,29 @@ def test_history_card_stale_plan_and_recorder_failure(page):
     expect(page.locator("#readout")).to_contain_text("zu alt")
     expect(page.locator("path[stroke-dasharray]")).to_have_count(0)
     assert page.evaluate("calls") == []
+
+
+def test_performance_card_separates_uncertainty_and_scopes(page):
+    overview = system_metrics(page)
+    page.evaluate("""() => {
+        for(const [metric, extra] of Object.entries({
+          comfort_24h:{home:{within_pct:96.5},coverage_pct:81},
+          building_model_60m:{mae_c:0.14,persistence_mae_c:0.23},
+          savings_7d:{comparison_quality:"within_validation_error",savings_kwh_7d:3,validation_error_kwh_7d:5}
+        })) {
+          const id="sensor."+metric;
+          hass.states[id]={entity_id:id,state:"1",attributes:{climatiq_plant:"abc",climatiq_metric:metric,...extra}};
+        }
+        hass.states["sensor.zone"]={entity_id:"sensor.zone",state:"0",attributes:{climatiq_plant:"abc",climatiq_metric:"comfort_24h",scope:"zone"}};
+        overview.hass=hass;
+    }""")
+    expect(overview.locator("#comfortResult")).to_contain_text("96,5 %")
+    expect(overview.locator("#modelResult")).to_contain_text("0,14 K")
+    expect(overview.locator("#comparisonResult")).to_contain_text("innerhalb")
+    page.evaluate("""() => {
+        Object.assign(hass.states["sensor.savings_7d"].attributes,{comparison_quality:"estimated",savings_kwh_7d:-8});
+        overview.hass=hass;
+    }""")
+    expect(overview.locator("#comparisonResult")).to_contain_text("8 kWh mehr")
+    page.evaluate('overview.setConfig({entity:"sensor.room",show_metrics:false})')
+    expect(overview.locator("#results")).not_to_be_visible()

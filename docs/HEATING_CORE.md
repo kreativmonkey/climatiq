@@ -37,3 +37,20 @@ The planner compares holding comfort and four setback depths, including reheatin
 An undated absence limits cooling to at most 1 K and the estimated recovery budget. A dated trip allows up to eight hours of thermal recovery plus a reserve for serialized device steps. Uncertain long-range forecasts limit setback depth. A scheduled recovery can move earlier. After it starts, comfort takes priority until the deadline changes or the trip ends. Missing inputs or inadequate evidence retain normal limits. Manual pauses, disabled starts, device failures, weather changes and power limits can all prevent recovery by the requested time.
 
 The floor limits the requested room band. It cannot guarantee a measured room temperature, prevent condensation or replace equipment safety controls. The normal home band takes precedence if it is already lower. When testing, verify the external sensor, heating permissions and the independent frost protection on the equipment.
+
+## Ventilation
+
+An optional central stream describes the room side of a balanced ventilation system. Local streams use the same thermometer IDs as the zones. Both can be present in one frame.
+
+```json
+{
+  "ventilation": {"flow_m3_h": 150, "supply_c": 18, "extract_c": 21},
+  "local_ventilation": {"studio": {"flow_m3_h": 25, "supply_c": 16}}
+}
+```
+
+Include these fields alongside the timestamp and units in the frame. Use a stable stream `source_id` and change it when replacing sensors. Omit a local extract field when no sensor exists. An explicit null means that a configured measurement is currently missing. In Home Assistant, configure central measurements once under observations and local measurements once per thermometer in room setup. Heat recovery equipment keeps control of its own airflow.
+
+The estimated sensible heat balance in watts is 0.335 times measured m³/h times supply minus extract temperature in K. Negative values mean net cooling. This omits moisture, fan electricity, duct losses and imbalance. Central supply is divided equally between distinct monitored zones. The forecast starts from measured supply and extract temperatures. Where the temperature ratios support heat recovery, a change in mean zone temperature shifts the predicted central supply. This approximates mixing without room airflow measurements. A local unit follows its own room only, using room temperature for missing hardware on the extract side.
+
+The envelope already includes typical ventilation losses. During passive periods ClimatIQ learns the additional response to variations in air heat exchange after accounting for the outdoor gradient. The correction must improve prediction error on observations held back from fitting, with evidence in both directions. The physical forecast is a constant-flow scenario. The absence planner considers extra losses in the first hour and gives no credit for temporary warming. Split MPC checks the increment again against its own measured errors over at least 24 qualifying quarter hours. It requires more than 5% improvement and applies at most 0.10 K for the first step. Missing data, changed sources or unstable corrections interrupt the trial. A constant air flow or insufficient passive periods may leave the model in learning mode indefinitely.

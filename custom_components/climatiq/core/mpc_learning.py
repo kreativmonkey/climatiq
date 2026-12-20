@@ -167,6 +167,44 @@ def _estimate(state, x, prior, contexts):
     return values, confidence
 
 
+def _air_delta(unit):
+    rate = unit.get("air_k_h")
+    if _number(rate, -0.75, 0.75):
+        return _clip(rate * 0.25, -0.10, 0.10)
+    return 0.0
+
+
+def _air_trial(state, unit):
+    """Independently check incremental value against the existing split predictor."""
+    trials = state.get("air_trials", {})
+    record = trials.get(unit["entity"], {}) if isinstance(trials, dict) else {}
+    if not isinstance(record, dict) or record.get("source") != unit.get("air_source"):
+        return []
+    pairs = record.get("errors", [])
+    if (
+        not isinstance(pairs, list)
+        or len(pairs) > 96
+        or not all(
+            isinstance(pair, list)
+            and len(pair) == 2
+            and all(_number(v, 0, 10) for v in pair)
+            for pair in pairs
+        )
+    ):
+        return []
+    return pairs
+
+
+def air_correction(state, unit):
+    if not (delta := _air_delta(unit)):
+        return 0.0
+    pairs = _air_trial(state, unit)
+    # The split model may already explain the disturbance through room trends.
+    if len(pairs) < 24 or sum(p[1] for p in pairs) >= 0.95 * sum(p[0] for p in pairs):
+        return 0.0
+    return delta
+
+
 def predict(state, frame, actions):
     """Forecast the next 15 minutes in caller order, without mutating state."""
     ordered = sorted(actions, key=lambda a: a["entity"])
@@ -181,7 +219,8 @@ def predict(state, frame, actions):
     rooms = defaultdict(list)
     for u in units:
         rooms[u.get("temperature") or u["entity"]].append(
-            u["room_c"] + changes[u["entity"]]
+            u["room_c"]
+            + _clip(changes[u["entity"]] + air_correction(state, u), -0.65, 0.65)
         )
     predicted = {key: sum(temps) / len(temps) for key, temps in rooms.items()}
     watts = 1000 * values[-1]
@@ -258,6 +297,8 @@ def _snapshot(frame):
                     "room_c",
                     "trend",
                     "reported_ts",
+                    "air_k_h",
+                    "air_source",
                 )
             }
         )
@@ -290,6 +331,28 @@ def _finish(state, pending, current, elapsed):
     if average is None and all(d is None for d in deltas):
         return None
     prediction = predict(state, origin, actions)
+    if any(_air_delta(unit) for unit in origin["units"]):
+        base = predict({**state, "air_trials": {}}, origin, actions)
+        for unit, delta, expected in zip(
+            origin["units"], deltas, base["rooms_c"], strict=True
+        ):
+            if (
+                unit["entity"] in pending.get("unstable_air", [])
+                or delta is None
+                or not (change := _air_delta(unit))
+            ):
+                continue
+            error = unit["room_c"] + delta - expected
+            # Validate the same bounded temperature change used in prediction.
+            change = _clip(expected + change - unit["room_c"], -0.65, 0.65) - (
+                expected - unit["room_c"]
+            )
+            pairs = _air_trial(state, unit)
+            state.setdefault("air_trials", {})[unit["entity"]] = {
+                "source": unit.get("air_source"),
+                "last": current["ts"],
+                "errors": [*pairs[-95:], [abs(error), abs(error - change)]],
+            }
     _update(
         state,
         *_features(origin, actions),
@@ -317,6 +380,15 @@ def observe(state, frame):
     if state["entities"] != entities:
         raise ValueError("Mismatched multi-split model")
     ts = current["ts"]
+    trials = state.get("air_trials", {})
+    if not isinstance(trials, dict):
+        state.pop("air_trials", None)
+        trials = {}
+    for entity, trial in list(trials.items()):
+        if not isinstance(trial, dict) or not _number(
+            trial.get("last"), ts - 14 * 86400, ts
+        ):
+            trials.pop(entity)
     pending = state.get("pending")
     previous = units
     result = None
@@ -326,6 +398,17 @@ def observe(state, frame):
         previous = pending["actions"]
         elapsed = ts - pending["origin"]["ts"]
         changed = _signature(units) != _signature(previous)
+        # A missing report, new sensor mapping or large stage change invalidates
+        # only this air trial. The actual HVAC response can still be learned.
+        for start, end in zip(pending["origin"]["units"], units, strict=True):
+            if _air_delta(start) and (
+                start.get("air_source") != end.get("air_source")
+                or _air_delta(start) * _air_delta(end) <= 0
+                or abs(_air_delta(start) - _air_delta(end)) > 0.025
+            ):
+                skipped = pending.setdefault("unstable_air", [])
+                if start["entity"] not in skipped:
+                    skipped.append(start["entity"])
         if current["power_w"] is None or changed:
             # At a boundary switch the last meter bin may already reflect
             # the new setting. The room endpoint remains usable.

@@ -1,11 +1,13 @@
 """HA service, sensor lifecycle and plant isolation with a simulated Recorder."""
 
+import asyncio
 from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
 from homeassistant.core import SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 
@@ -69,6 +71,8 @@ async def test_two_independent_plants_and_live_power(
 
     async def recorder(call):
         calls.append(call.data)
+        if call.data["period"] == "hour":
+            return {"statistics": {}}
         assert call.data["period"] == "5minute"
         assert call.data["units"] == {"energy": "kWh", "temperature": "°C"}
         meter, weather = call.data["statistic_ids"]
@@ -98,10 +102,16 @@ async def test_two_independent_plants_and_live_power(
     two = installation("two", reference_c=20, power_sensor=None)
     await setup(hass, one)
     await setup(hass, two)
-    assert len(calls) == 2
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert sorted(call["period"] for call in calls) == [
+        "5minute",
+        "5minute",
+        "hour",
+        "hour",
+    ]
     first = metrics(hass, one)
     second = metrics(hass, two)
-    assert len(first) == 8 and len(second) == 6
+    assert len(first) == 12 and len(second) == 10
     assert first["plant_activity"].state == "uncertain"
     assert "plant_activity" not in second
     assert float(first["power"].state) == 734
@@ -119,7 +129,7 @@ async def test_two_independent_plants_and_live_power(
     power(hass, "nan", "W")
     await hass.async_block_till_done()
     assert metrics(hass, one)["power"].state == "unknown"
-    assert len(calls) == 2
+    assert len(calls) == 4
     hass.config_entries.async_update_entry(
         one,
         data={
@@ -136,7 +146,7 @@ async def test_two_independent_plants_and_live_power(
         assert await hass.config_entries.async_reload(one.entry_id)
         await hass.async_block_till_done()
     assert metrics(hass, one) == {}
-    assert len(metrics(hass, two)) == 6
+    assert len(metrics(hass, two)) == 10
 
 
 @pytest.mark.parametrize("failure", ["missing", "exception"])
@@ -154,10 +164,82 @@ async def test_no_recorder_does_not_break_comfort_or_power(
     power(hass, "810", "W")
     entry = installation("one")
     await setup(hass, entry)
+    await hass.async_block_till_done(wait_background_tasks=True)
     states = metrics(hass, entry)
     assert states["intensity_today"].state == "unknown"
+    assert states["savings_7d"].state == "unknown"
+    status = "recorder_error" if failure == "exception" else "recorder_unavailable"
+    assert states["savings_7d"].attributes["comparison_quality"] == status
     assert float(states["power"].state) == 810
     assert all(sensor.native_value == "within" for sensor in hass.data["climatiq"])
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("extend", [False, True])
+async def test_heating_comparison_refreshes_in_background_and_tracks_area(
+    hass, enable_custom_integrations, freezer, extend
+):
+    freezer.move_to("2026-01-15T12:00:00+00:00")
+    calls = []
+    hourly_read_ready = asyncio.Event()
+
+    async def recorder(call):
+        calls.append(call.data)
+        meter, outdoor = call.data["statistic_ids"]
+        source = {meter: [], outdoor: []}
+        if call.data["period"] == "hour":
+            await hourly_read_ready.wait()
+            start = call.data["start_time"]
+            end = call.data["end_time"]
+            assert end - start == timedelta(days=63, hours=1)
+            assert call.data["units"] == {"energy": "kWh", "temperature": "°C"}
+            total = 100.0
+            while start < end:
+                finish = start + timedelta(hours=1)
+                load = 8.0 if start >= end - timedelta(days=7) else 6.0 + start.day % 5
+                if extend and end - timedelta(days=35) <= start < end - timedelta(
+                    days=7
+                ):
+                    load += 6
+                total += (load * 0.9 if start >= end - timedelta(days=7) else load) / 24
+                interval = {"start": start.isoformat(), "end": finish.isoformat()}
+                source[meter].append({**interval, "sum": total})
+                source[outdoor].append({**interval, "mean": 22.0 - load})
+                start = finish
+        return {"statistics": source}
+
+    hass.services.async_register(
+        "recorder", "get_statistics", recorder, supports_response=SupportsResponse.ONLY
+    )
+    entry = installation("one")
+    await setup(hass, entry)
+    assert metrics(hass, entry)["intensity_7d"].state == "unknown"
+    hourly_read_ready.set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert [call["period"] for call in calls] == ["5minute", "hour"]
+
+    states = metrics(hass, entry)
+    assert float(states["intensity_7d"].state) == 0.9
+    assert float(states["counterfactual_energy_7d"].state) == 56
+    assert float(states["savings_7d"].state) == 10
+    attrs = states["savings_7d"].attributes
+    assert attrs["measured_energy_7d"] == 50.4
+    assert attrs["savings_kwh_7d"] == 5.6
+    assert attrs["comparison_quality"] == "estimated"
+    assert attrs["comparison_start"] == "2026-01-08"
+    assert attrs["comparison_end"] == "2026-01-15"
+    assert attrs["baseline_days"] == (56 if extend else 28)
+    assert states["area_intensity_7d"].state == "unknown"
+
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "heated_area_m2": 90}
+    )
+    async_dispatcher_send(hass, f"climatiq_area_{entry.entry_id}")
+    await hass.async_block_till_done()
+    area = metrics(hass, entry)["area_intensity_7d"]
+    assert float(area.state) == 10
+    assert area.attributes["heated_area_m2"] == 90
+    assert len(calls) == 2
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 

@@ -58,6 +58,9 @@ async def exercise(config_dir, backend):
             ("outdoor", "temperature", "3", "°C"),
             ("relative", "humidity", "90", "%"),
             ("power", "power", "345", "W"),
+            ("flow", "volume_flow_rate", "125", "m³/h"),
+            ("supply", "temperature", "17", "°C"),
+            ("extract", "temperature", "21", "°C"),
         ):
             hass.states.async_set(
                 f"sensor.{sensor}",
@@ -230,6 +233,11 @@ async def exercise_control(hass, entry, backend, sensor_id):
             "url": backend,
             "name": "Test",
             "native_control": True,
+            "observations": {
+                "ventilation_flow": "sensor.flow",
+                "supply_temperature": "sensor.supply",
+                "extract_temperature": "sensor.extract",
+            },
             "power_sensor": "sensor.power",
             "outdoor_temperature": "sensor.outdoor",
         },
@@ -305,6 +313,25 @@ async def exercise_control(hass, entry, backend, sensor_id):
         if state.attributes.get("climatiq_metric", "").startswith("trip_")
     }
     assert len(controls) == 4, controls
+    metrics = {
+        s.attributes.get("climatiq_metric"): s
+        for s in hass.states.async_all()
+        if s.attributes.get("scope") != "zone"
+    }
+    assert {"comfort_24h", "building_model_60m", "heated_area_m2"} <= metrics.keys()
+    await hass.services.async_call(
+        "number",
+        "set_value",
+        {"entity_id": metrics["heated_area_m2"].entity_id, "value": 95},
+        blocking=True,
+    )
+    assert entry.data["heated_area_m2"] == 95
+    ventilation = hass.states.get(sensor_id).attributes["building_model"]["ventilation"]
+    assert (
+        ventilation["system_sensible_w"] == -167.5
+        and ventilation["status"] == "learning"
+    )
+    print("OK: central ventilation, area and performance entities")
     assert hass.states.get(sensor_id).attributes["building_model"]["forecast_c"]["60"]
     for mode in ("away", "home"):
         await hass.services.async_call(

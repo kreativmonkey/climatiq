@@ -133,6 +133,17 @@ def _zone(units, profile, now, outdoor, floor, budget, hours, steps):
     margin = (1 - confidence) * 0.5
     heat *= 1 - margin
     loss *= 1 + margin
+    # A validated extra loss can consume recovery reserve. Do not count
+    # temporary warm supply as guaranteed capacity for a scheduled return.
+    air = profile.get("ventilation") or {}
+    rate = air.get("adjustment_k_h")
+    if air.get("status") == "validated" and _valid(rate, -0.75, 0):
+        # Equivalent outdoor offset for the first hour only. Use separate
+        # steps so one room's ventilation cannot leak into a neighbouring zone.
+        steps = [
+            (start, duration, weather + (rate / loss if start < 1 else 0), price)
+            for start, duration, weather, price in steps
+        ]
     net = heat - loss * (low - min(s[2] for s in steps))
     if net <= 0:
         return dict(band, reason="insufficient_heat")
