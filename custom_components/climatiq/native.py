@@ -789,6 +789,10 @@ class NativeControl:
                 else "changed",
                 "at": now.isoformat(),
             }
+            if confirmed and "room_report_at" in pending:
+                self.data["readback"][entity]["room_report_at"] = pending[
+                    "room_report_at"
+                ]
             if not confirmed:
                 _LOGGER.warning(
                     "Heating step unconfirmed for %s (requested %s, observed %s). Pausing control",
@@ -1052,6 +1056,12 @@ class NativeControl:
                 record = self.data.get(field, {}).get(unit["climate"])
                 if record is not None:
                     at = _timestamp(record.get("at"))
+                    # Older records, failures and fan actions retain the
+                    # conservative acknowledgement boundary.
+                    if field == "readback" and record.get("result") == "confirmed":
+                        used = _timestamp(record.get("room_report_at"))
+                        if used and at and used <= at:
+                            at = used
                     if at is None or at >= source.last_reported:
                         return False
         return True
@@ -1441,6 +1451,13 @@ class NativeControl:
                 "settings": settings,
                 "expires": (issued + READBACK).isoformat(),
             }
+            # The input snapshot is checked again after saving the intent.
+            # A report arriving later while awaiting the device is still unused.
+            source = self.hass.states.get(self.units[index]["temperature"])
+            if not rollback and source is not None:
+                self.data["pending"]["room_report_at"] = (
+                    source.last_reported.isoformat()
+                )
             self.data["next_at"] = (issued + INTERVAL).isoformat()
             if economic and action == "advance":
                 self.data["economic_next"] = (issued + timedelta(hours=1)).isoformat()
