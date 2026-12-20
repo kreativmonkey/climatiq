@@ -42,7 +42,7 @@ def _normal_fan(unit):
     return min(
         levels,
         key=lambda level: (abs(level - NORMAL_FAN_PERCENT), level),
-        default=NORMAL_FAN_PERCENT,
+        default=0 if "fan_levels" in unit else NORMAL_FAN_PERCENT,
     )
 
 

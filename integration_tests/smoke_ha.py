@@ -67,6 +67,15 @@ async def exercise(config_dir, backend):
                 value,
                 {"device_class": kind, "unit_of_measurement": unit},
             )
+        hass.states.async_set(
+            "sensor.counter",
+            "100.5",
+            {
+                "device_class": "energy",
+                "unit_of_measurement": "kWh",
+                "state_class": "total_increasing",
+            },
+        )
         flow = hass.config_entries.flow
         result = await flow.async_init(
             "climatiq", context={"source": config_entries.SOURCE_USER}
@@ -239,6 +248,7 @@ async def exercise_control(hass, entry, backend, sensor_id):
                 "extract_temperature": "sensor.extract",
             },
             "power_sensor": "sensor.power",
+            "energy_sensor": "sensor.counter",
             "outdoor_temperature": "sensor.outdoor",
         },
     )
@@ -319,6 +329,13 @@ async def exercise_control(hass, entry, backend, sensor_id):
         if s.attributes.get("scope") != "zone"
     }
     assert {"comfort_24h", "building_model_60m", "heated_area_m2"} <= metrics.keys()
+    reference = metrics["reference_status"]
+    assert (
+        reference.state == "no_data" and reference.attributes["tracking"] == "observing"
+    ), reference
+    assert reference.attributes["next_reference_w"] >= 0
+    assert metrics["reference_savings_7d"].state == "unknown" and len(writes) == 1
+    print("OK: virtual thermostat forecast without speculative savings or writes")
     await hass.services.async_call(
         "number",
         "set_value",

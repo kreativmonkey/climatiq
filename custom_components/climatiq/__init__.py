@@ -60,6 +60,8 @@ async def async_setup_entry(hass, entry):
         await coordinator.native.load()
         if coordinator.native.mpc:
             await coordinator.native.mpc.load()
+            if coordinator.reference:
+                await coordinator.reference.load()
     await coordinator.learning.load()
     await coordinator.async_config_entry_first_refresh()
 
@@ -116,5 +118,7 @@ async def async_remove_entry(hass, entry):
     await history(hass, entry.entry_id).async_remove()
     await controller_store(hass, entry.entry_id).async_remove()
     from .mpc import mpc_store
+    from .reference import reference_store
 
+    await reference_store(hass, entry.entry_id).async_remove()
     await mpc_store(hass, entry.entry_id).async_remove()
