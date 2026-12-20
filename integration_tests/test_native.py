@@ -1089,3 +1089,61 @@ async def test_learned_limits_drive_real_planner_without_changing_configuration(
     await refresh(hass, entry)
     profile = requests[-1]["units"][0]
     assert (profile["min_c"], profile["max_c"]) == (20, 24)
+
+
+@pytest.mark.parametrize("new_report_at", ["never", "before_ack", "after_ack"])
+async def test_report_between_write_and_readback(hass, plant, freezer, new_report_at):
+    entry, writes, requests = plant
+    seed(entry)
+    await refresh(hass, entry)
+    assert writes == [{"entity_id": CLIMATE, "temperature": 22.5}]
+    freezer.tick(timedelta(seconds=10))
+    if new_report_at == "before_ack":
+        hass.states.async_set(ROOM, "18.5", {"unit_of_measurement": "°C"})
+        await refresh(hass, entry)
+    freezer.tick(timedelta(seconds=10))
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 22.5})
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(seconds=10))
+    if new_report_at == "after_ack":
+        hass.states.async_set(ROOM, "18.5", {"unit_of_measurement": "°C"})
+        await refresh(hass, entry)
+    for seconds in (270, 1, 299, 300):
+        freezer.tick(timedelta(seconds=seconds))
+        await refresh(hass, entry)
+    assert requests[-1]["units"][0]["last_known"] is True
+    assert writes[1:] == (
+        [{"entity_id": CLIMATE, "temperature": 23.0}]
+        if new_report_at != "never"
+        else []
+    )
+
+
+@pytest.mark.parametrize(
+    ("result", "offset", "available"),
+    [
+        ("confirmed", -10, True),
+        ("confirmed", 0, False),
+        ("confirmed", None, False),
+        ("confirmed", 30, False),
+        ("timeout", -10, False),
+        ("changed", -10, False),
+    ],
+)
+async def test_shared_sensor_readback_boundary(
+    hass, plant, freezer, result, offset, available
+):
+    entry, _, _ = plant
+    native = entry.runtime_data.native
+    peer = "climate.peer"
+    report = hass.states.get(ROOM).last_reported
+    freezer.tick(timedelta(seconds=20))
+    record = {"at": dt_util.utcnow().isoformat(), "result": result}
+    if offset is not None:
+        record["room_report_at"] = (report + timedelta(seconds=offset)).isoformat()
+    other = {"temperature": ROOM, "climate": peer}
+    with (
+        patch.object(native, "units", [*native.units, other]),
+        patch.dict(native.data, {"readback": {peer: record}}),
+    ):
+        assert native._unused_report(0) is available
