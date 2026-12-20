@@ -1943,3 +1943,76 @@ def test_performance_card_separates_uncertainty_and_scopes(page):
     expect(overview.locator("#comparisonResult")).to_contain_text("8 kWh mehr")
     page.evaluate('overview.setConfig({entity:"sensor.room",show_metrics:false})')
     expect(overview.locator("#results")).not_to_be_visible()
+
+
+@pytest.mark.parametrize(
+    "language,title,amount,warning",
+    [
+        (
+            "de-DE",
+            "Virtuelle Referenz (7 Tage)",
+            "-1,25 kWh",
+            "Stromunterschied innerhalb des Modellfehlers",
+        ),
+        (
+            "en-US",
+            "Virtual reference (7 days)",
+            "-1.25 kWh",
+            "Electricity difference within model error",
+        ),
+    ],
+)
+def test_virtual_reference_card(page, language, title, amount, warning):
+    overview = system_metrics(page, language)
+    section = overview.locator("#virtualReference")
+    expect(section).not_to_be_visible()
+    page.evaluate("""() => {
+      const attributes = {
+        climatiq_metric:"reference_status", climatiq_plant:"other", tracking:"observing",
+        actual_kwh:12.25, reference_kwh:11, savings_kwh:-1.25,
+        savings_pct:-11.36, savings_eur:0, cost_status:"comparable", coverage_pct:90,
+      };
+      hass.states["sensor.renamed_reference"] = {
+        entity_id:"sensor.renamed_reference", state:"comparable", attributes,
+      };
+      overview.hass=hass;
+    }""")
+    expect(section).not_to_be_visible()
+    page.evaluate("""() => {
+      hass.states["sensor.renamed_reference"].attributes.climatiq_plant="abc";
+      hass.states["sensor.weather"] = {
+        entity_id:"sensor.weather", state:"5",
+        attributes:{climatiq_plant:"abc", climatiq_metric:"savings_7d",
+          comparison_quality:"estimated", savings_kwh_7d:3},
+      };
+      overview.hass=hass;
+    }""")
+    expect(section.get_by_role("heading", name=title)).to_be_visible()
+    expect(overview.locator("#comparisonResult")).to_be_visible()
+    expect(section.locator("#virtualReferenceSavings")).to_contain_text(amount)
+    expect(section.locator("#virtualReferenceCost")).to_have_text("0 €")
+    expect(section.locator("#virtualReferenceCoverage")).to_contain_text("90 %")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.evaluate("""() => {
+      hass.states["sensor.renamed_reference"].state="uncertain";
+      overview.hass=hass;
+    }""")
+    expect(section.locator("#virtualReferenceStatus")).to_contain_text(warning)
+    expect(section.locator("#virtualReferenceSavings")).not_to_be_visible()
+    expect(section.locator("#virtualReferenceCost")).to_have_text("0 €")
+    page.evaluate("""() => {
+      hass.states["sensor.renamed_reference"].attributes.cost_status="no_price";
+      overview.hass=hass;
+    }""")
+    expect(section.locator("#virtualReferenceCost")).not_to_be_visible()
+    expect(section.locator("#virtualReferenceModel")).to_be_visible()
+    page.evaluate("""() => {
+      hass.states["sensor.renamed_reference"].state="unavailable";
+      overview.hass=hass;
+    }""")
+    expect(section).not_to_be_visible()
+    page.evaluate("""() => {
+      hass.states["sensor.renamed_reference"].state="comparable";
+      overview.setConfig({entity:"sensor.room",show_metrics:false});
+    }""")
+    expect(section).not_to_be_visible()

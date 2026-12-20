@@ -330,6 +330,30 @@
       "savings_7d": {
         "name": "Geschätzte Stromeinsparung 7 Tage"
       },
+      "reference_status": {
+        "name": "Status des virtuellen Thermostatvergleichs",
+        "state": {
+          "no_data": "Daten werden gesammelt",
+          "no_support": "Betriebsbedingungen außerhalb des Modellbereichs",
+          "low_coverage": "Zu geringe Datenabdeckung",
+          "poor_fit": "Modell passt nicht zu den Messwerten",
+          "unequal_comfort": "Komfort unterscheidet sich",
+          "uncertain": "Unterschied innerhalb des Modellfehlers",
+          "comparable": "Vergleich verfügbar"
+        }
+      },
+      "reference_energy_7d": {
+        "name": "Stromverbrauch des virtuellen Thermostats 7 Tage"
+      },
+      "reference_savings_7d": {
+        "name": "Geschätzte Stromeinsparung gegenüber virtuellem Thermostat 7 Tage"
+      },
+      "reference_savings_percent_7d": {
+        "name": "Geschätzte prozentuale Einsparung gegenüber virtuellem Thermostat 7 Tage"
+      },
+      "reference_savings_cost_7d": {
+        "name": "Geschätzte Kosteneinsparung gegenüber virtuellem Thermostat 7 Tage"
+      },
       "comfort_24h": {
         "name": "Zeit im Komfortbereich 24 Stunden"
       },
