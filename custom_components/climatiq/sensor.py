@@ -1,6 +1,12 @@
 """Read-only comfort assessment for each configured indoor unit."""
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.const import (
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfPower,
+    UnitOfTemperature,
+)
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -9,9 +15,9 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from . import DOMAIN
 from .actions import history
 from .comfort import load_records, suggestion
-from .performance import plant_metrics
+from .comfort_metrics import ComfortMetrics
 from .coordinator import VENTILATION_INPUTS
-from homeassistant.const import EntityCategory, UnitOfPower
+from .performance import plant_metrics
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -28,6 +34,14 @@ async def async_setup_entry(hass, entry, async_add_entities):
         sensors.append(EnergyOutlook(entry.runtime_data))
     if entry.data.get("mpc_control"):
         sensors.append(ConsumptionForecast(entry.runtime_data))
+    if entry.runtime_data.native:
+        metrics = ComfortMetrics(entry.runtime_data)
+        await metrics.async_start()
+        sensors.extend(
+            ZoneMetric(metrics, metric, probe)
+            for probe in (None, *metrics.zones)
+            for metric in ("comfort_24h", "building_model_60m")
+        )
     current = {sensor.unique_id for sensor in sensors}
     registry = er.async_get(hass)
     for existing in er.async_entries_for_config_entry(registry, entry.entry_id):
@@ -44,6 +58,65 @@ async def async_setup_entry(hass, entry, async_add_entities):
         ):
             registry.async_remove(existing.entity_id)
     async_add_entities(sensors)
+
+
+class ZoneMetric(CoordinatorEntity, SensorEntity):
+    """Publish the result at plant or distinct temperature-probe scope."""
+
+    _attr_has_entity_name = True
+    _unrecorded_attributes = frozenset(
+        {"home", "away", "coverage_pct", "mae_c", "persistence_mae_c", "samples"}
+    )
+
+    def __init__(self, coordinator, metric, probe):
+        super().__init__(coordinator)
+        entry = coordinator.config_entry
+        self.metric = metric
+        self.probe = probe
+        self._attr_translation_key = metric if probe is None else f"zone_{metric}"
+        self._attr_unique_id = f"{entry.entry_id}_metric_{metric}"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry.entry_id)})
+        self._attr_native_unit_of_measurement = (
+            PERCENTAGE if metric == "comfort_24h" else UnitOfTemperature.KELVIN
+        )
+        self._attr_icon = (
+            "mdi:home-thermometer-outline"
+            if metric == "comfort_24h"
+            else "mdi:chart-line"
+        )
+        self._scope = {"scope": "plant", "zone_count": len(coordinator.zones)}
+        if probe is not None:
+            self._attr_unique_id += f"_{probe}"
+            state = coordinator.hass.states.get(probe)
+            self._attr_translation_placeholders = {
+                "zone": state.name if state else probe
+            }
+            self._scope = {
+                "scope": "zone",
+                "zone_probe": probe,
+                "climate_entities": [
+                    entry.data["units"][i]["climate"] for i in coordinator.zones[probe]
+                ],
+            }
+
+    @property
+    def result(self):
+        return self.coordinator.data[self.probe][self.metric]
+
+    @property
+    def native_value(self):
+        if self.metric == "comfort_24h":
+            return self.result["home"]["within_pct"]
+        return self.result["mae_c"]
+
+    @property
+    def extra_state_attributes(self):
+        return {
+            "climatiq_plant": self.coordinator.config_entry.entry_id,
+            "climatiq_metric": self.metric,
+            **self._scope,
+            **self.result,
+        }
 
 
 class VentilationInputs(CoordinatorEntity, SensorEntity):
