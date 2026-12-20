@@ -330,6 +330,30 @@
       "savings_7d": {
         "name": "Estimated electricity savings 7 days"
       },
+      "reference_status": {
+        "name": "Virtual thermostat comparison status",
+        "state": {
+          "no_data": "Collecting data",
+          "no_support": "Operating conditions outside the model's range",
+          "low_coverage": "Insufficient coverage",
+          "poor_fit": "Model does not fit measurements",
+          "unequal_comfort": "Comfort differs",
+          "uncertain": "Difference within model error",
+          "comparable": "Comparison available"
+        }
+      },
+      "reference_energy_7d": {
+        "name": "Virtual thermostat electricity use 7 days"
+      },
+      "reference_savings_7d": {
+        "name": "Estimated electricity savings vs virtual thermostat 7 days"
+      },
+      "reference_savings_percent_7d": {
+        "name": "Estimated percentage savings vs virtual thermostat 7 days"
+      },
+      "reference_savings_cost_7d": {
+        "name": "Estimated cost savings vs virtual thermostat 7 days"
+      },
       "comfort_24h": {
         "name": "Time in comfort band 24 hours"
       },
