@@ -617,11 +617,11 @@
           p {margin:14px 0 0;border-top:1px solid var(--divider-color);padding-top:12px}
           .metrics {margin-top:16px;border-top:1px solid var(--divider-color);padding-top:12px}
           .activity {margin-top:14px;border-top:1px solid var(--divider-color);padding-top:12px}
-          .activity dl {display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin:0 0 8px}
-          .activity dt,.activity dd {margin:0;overflow-wrap:anywhere}
-          .activity dd {text-align:end;color:var(--primary-text-color)}
+          .activity dl,.virtual-reference dl {display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin:0 0 8px}
+          .activity dt,.activity dd,.virtual-reference dt,.virtual-reference dd {margin:0;overflow-wrap:anywhere}
+          .activity dd,.virtual-reference dd {text-align:end;color:var(--primary-text-color)}
           .activity .projection {font-weight:500;color:var(--primary-text-color);font-variant-numeric:tabular-nums}
-          .activity summary {cursor:pointer;padding:8px 0;font-size:.82rem}
+          .activity summary,.virtual-reference summary {cursor:pointer;padding:8px 0;font-size:.82rem}
           .power {display:flex;justify-content:space-between;align-items:baseline;gap:12px}
           .power strong {font-variant-numeric:tabular-nums}
           table {width:100%;border-collapse:collapse;table-layout:fixed;margin-top:8px;font-size:.875rem}
@@ -678,6 +678,24 @@
             <div id="areaResult"></div>
             <div id="comparisonResult"></div><small id="errorResult"></small>
           </section>
+          <section class="metrics virtual-reference meta" id="virtualReference" aria-labelledby="virtualReferenceTitle" hidden>
+            <h3 id="virtualReferenceTitle"></h3>
+            <div id="virtualReferenceStatus"></div>
+            <small id="virtualReferenceCoverage"></small>
+            <dl id="virtualReferenceEnergy">
+              <dt id="virtualReferenceActualLabel"></dt><dd id="virtualReferenceActual"></dd>
+              <dt id="virtualReferenceModelLabel"></dt><dd id="virtualReferenceModel"></dd>
+              <dt id="virtualReferenceSavingsLabel"></dt><dd id="virtualReferenceSavings"></dd>
+              <dt id="virtualReferenceCostLabel"></dt><dd id="virtualReferenceCost"></dd>
+            </dl>
+            <details id="virtualReferenceDetails">
+              <summary id="virtualReferenceMore"></summary>
+              <small id="virtualReferenceError"></small>
+              <small id="virtualReferenceCold"></small>
+              <small id="virtualReferenceHot"></small>
+            </details>
+            <small id="virtualReferenceNote"></small>
+          </section>
         </ha-card>`;
     }
 
@@ -685,7 +703,8 @@
     static getStubConfig(hass) { return ClimatIQCard.getStubConfig(hass); }
     getCardSize() {
       return (this.shadowRoot.getElementById("metrics").hidden ? 3 : 8) +
-        (this.shadowRoot.getElementById("activity").hidden ? 0 : 3);
+        (this.shadowRoot.getElementById("activity").hidden ? 0 : 3) +
+        (this.shadowRoot.getElementById("virtualReference").hidden ? 0 : 3);
     }
     setConfig(config) {
       if (!entityId(config?.entity, "sensor")) throw new Error("ClimatIQ: entity must be sensor.xxx");
@@ -715,6 +734,7 @@
       element("activity").hidden = true;
       element("metrics").hidden = true;
       element("results").hidden = true;
+      element("virtualReference").hidden = true;
       if (!available) {
         write("summary", de ? "Anlagendaten nicht verfügbar" : "System data unavailable");
         return;
@@ -731,11 +751,11 @@
         const matches = plant.filter(item => item.attributes.climatiq_metric === name);
         return matches.length === 1 && matches[0].state !== "unavailable" ? matches[0] : null;
       };
+      const fmt = (v, unit, digits = 1) => finite(v) ? number(v, digits) + " " + unit : "—";
+      const text = (g, e) => de ? g : e;
       const comfort = find("comfort_24h"), quality = find("building_model_60m");
       const area = find("area_intensity_7d"), savings = find("savings_7d");
       if (this._config.show_metrics !== false && (comfort || quality || area || savings)) {
-        const fmt = (v, unit, digits = 1) => finite(v) ? number(v, digits) + " " + unit : "—";
-        const text = (g, e) => de ? g : e;
         element("results").hidden = false;
         write("resultsTitle", text("Komfort und Verbrauch", "Comfort and electricity"));
         write("comfortResult", comfort ? text("Zu Hause im Bereich (24 h) ", "In band at home (24 h) ") +
@@ -757,6 +777,63 @@
         write("comparisonResult", data ? text("Wettervergleich (7 Tage) · ", "Weather comparison (7 days) · ") + result : "");
         write("errorResult", data && finite(data.validation_error_kwh_7d)
           ? text("Typischer Vergleichsfehler ", "Typical comparison error ") + fmt(data.validation_error_kwh_7d, "kWh") : "");
+      }
+      const reference = find("reference_status");
+      if (this._config.show_metrics !== false && reference) {
+        const d = reference.attributes;
+        const statuses = {
+          no_data:text("Daten werden gesammelt", "Collecting data"),
+          no_support:text("Betriebsbedingungen außerhalb des Modellbereichs", "Operating conditions outside the model's range"),
+          low_coverage:text("Zu geringe Datenabdeckung", "Insufficient coverage"),
+          poor_fit:text("Modell passt nicht zu den Messwerten", "Model does not fit measurements"),
+          unequal_comfort:text("Komfort unterscheidet sich", "Comfort differs"),
+          uncertain:text("Stromunterschied innerhalb des Modellfehlers", "Electricity difference within model error"),
+          comparable:text("Vergleich verfügbar", "Comparison available"),
+        };
+        const tracking = {
+          observing:text("Erfassung läuft", "Collecting measurements"),
+          waiting:text("Wartet auf geeignete Messwerte", "Waiting for suitable readings"),
+          unavailable:text("Erfassung pausiert", "Data collection paused"),
+          error:text("Fehler bei der Erfassung", "Data collection error"),
+        };
+        const quality = Object.hasOwn(statuses, reference.state) ? statuses[reference.state] : "—";
+        const sampling = Object.hasOwn(tracking, d.tracking) ? tracking[d.tracking] : "";
+        element("virtualReference").hidden = false;
+        write("virtualReferenceTitle", text("Virtuelle Referenz (7 Tage)", "Virtual reference (7 days)"));
+        write("virtualReferenceStatus", sampling ? `${quality} · ${sampling}` : quality);
+        write("virtualReferenceCoverage", finite(d.coverage_pct)
+          ? text("Datenabdeckung ", "Coverage ") + fmt(d.coverage_pct, "%") : "");
+        element("virtualReferenceEnergy").hidden = !finite(d.actual_kwh) || !finite(d.reference_kwh);
+        write("virtualReferenceActualLabel", text("Gemessener Verbrauch", "Measured electricity"));
+        write("virtualReferenceActual", fmt(d.actual_kwh, "kWh", 2));
+        write("virtualReferenceModelLabel", text("Modellierter Verbrauch", "Modelled electricity"));
+        write("virtualReferenceModel", fmt(d.reference_kwh, "kWh", 2));
+        const hasSavings = reference.state === "comparable" && finite(d.savings_kwh);
+        const hasCost = d.cost_status === "comparable" && finite(d.savings_eur);
+        for (const [field, shown] of [["Savings", hasSavings], ["Cost", hasCost]]) {
+          element("virtualReference" + field + "Label").hidden = !shown;
+          element("virtualReference" + field).hidden = !shown;
+        }
+        write("virtualReferenceSavingsLabel", text("Geschätzte Stromeinsparung", "Estimated electricity savings"));
+        write("virtualReferenceSavings", hasSavings ? fmt(d.savings_kwh, "kWh", 2) +
+          (finite(d.savings_pct) ? ` (${fmt(d.savings_pct, "%")})` : "") : "");
+        write("virtualReferenceCostLabel", text("Geschätzte Kosteneinsparung", "Estimated cost savings"));
+        write("virtualReferenceCost", hasCost ? fmt(d.savings_eur, "€", 2) : "");
+        element("virtualReferenceDetails").hidden = element("virtualReferenceEnergy").hidden;
+        write("virtualReferenceMore", text("Modellfehler und Komfort", "Model error and comfort"));
+        write("virtualReferenceError", finite(d.error_kwh) ?
+          text("Mittlerer absoluter Stromfehler je Viertelstunde ", "Mean absolute electricity error per 15 min ") + fmt(d.error_kwh, "kWh", 3) : "");
+        for (const [id, label, actual, model] of [
+          ["Cold", text("Zu kühl", "Too cold"), d.actual_cold_kh, d.reference_cold_kh],
+          ["Hot", text("Zu warm", "Too warm"), d.actual_hot_kh, d.reference_hot_kh],
+        ]) {
+          write("virtualReference" + id, finite(actual) && finite(model) ?
+            `${label} · ${fmt(actual, "K·h", 2)} / ${fmt(model, "K·h", 2)}` : "");
+        }
+        write("virtualReferenceNote", text(
+          "Vergleicht gemessene Zeitabschnitte mit einem simulierten konventionellen Thermostat im selben Zeitraum. Die tatsächliche Einsparung kann abweichen.",
+          "Compares measured intervals with a simulated conventional thermostat over the same period. Actual savings may differ."
+        ));
       }
       const metricUnits = {power:"W", energy_today:"kWh", energy_yesterday:"kWh",
         degree_days_today:"Kd", degree_days_yesterday:"Kd", intensity_today:"kWh/Kd", intensity_yesterday:"kWh/Kd"};

@@ -177,6 +177,7 @@ class PredictiveControl:
         self.loaded = False
         self.checkpoint = 0
         self.inputs = None
+        self.reference_frame = None
 
     async def load(self):
         try:
@@ -240,6 +241,7 @@ class PredictiveControl:
         self.forecast = {}
         self.rollout = None
         self.diagnostics = {"status": "inactive"}
+        self.reference_frame = None
         meter = (
             self.hass.states.get(self.config["power_sensor"])
             if self.config.get("power_sensor")
@@ -371,6 +373,7 @@ class PredictiveControl:
         }
         try:
             frame = self._frame(units)
+            self.reference_frame = frame
             labels = {}
             window = (
                 slots(raw, self.config, now)

@@ -1,9 +1,11 @@
-"""Read-only comfort assessment for each configured indoor unit."""
+"""Read-only room and plant sensors for ClimatIQ."""
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import (
+    MATCH_ALL,
     PERCENTAGE,
     EntityCategory,
+    UnitOfEnergy,
     UnitOfPower,
     UnitOfTemperature,
 )
@@ -17,7 +19,24 @@ from .actions import history
 from .comfort import load_records, suggestion
 from .comfort_metrics import ComfortMetrics
 from .coordinator import VENTILATION_INPUTS
-from .performance import plant_metrics
+from .performance import PlantMetric, plant_metrics
+
+REFERENCE_VALUES = (
+    (
+        "reference_energy_7d",
+        "reference_kwh",
+        UnitOfEnergy.KILO_WATT_HOUR,
+        SensorDeviceClass.ENERGY,
+    ),
+    (
+        "reference_savings_7d",
+        "savings_kwh",
+        UnitOfEnergy.KILO_WATT_HOUR,
+        SensorDeviceClass.ENERGY,
+    ),
+    ("reference_savings_percent_7d", "savings_pct", PERCENTAGE, None),
+    ("reference_savings_cost_7d", "savings_eur", "EUR", SensorDeviceClass.MONETARY),
+)
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -42,6 +61,17 @@ async def async_setup_entry(hass, entry, async_add_entities):
             for probe in (None, *metrics.zones)
             for metric in ("comfort_24h", "building_model_60m")
         )
+    coordinator = entry.runtime_data
+    if (
+        coordinator.native
+        and coordinator.native.mpc
+        and entry.data.get("energy_sensor")
+    ):
+        sensors.append(ReferenceStatus(coordinator))
+        sensors.extend(
+            ReferenceValue(coordinator, metric, field, unit, device_class)
+            for metric, field, unit, device_class in REFERENCE_VALUES
+        )
     current = {sensor.unique_id for sensor in sensors}
     registry = er.async_get(hass)
     for existing in er.async_entries_for_config_entry(registry, entry.entry_id):
@@ -58,6 +88,50 @@ async def async_setup_entry(hass, entry, async_add_entities):
         ):
             registry.async_remove(existing.entity_id)
     async_add_entities(sensors)
+
+
+class ReferenceStatus(CoordinatorEntity, PlantMetric):
+    """Expose the rolling reference report and the current sampling status."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = [
+        "no_data",
+        "no_support",
+        "low_coverage",
+        "poor_fit",
+        "unequal_comfort",
+        "uncertain",
+        "comparable",
+    ]
+    # Keep changing report details in live state and the status itself in history.
+    _unrecorded_attributes = frozenset({MATCH_ALL})
+
+    def __init__(self, coordinator):
+        CoordinatorEntity.__init__(self, coordinator)
+        PlantMetric.__init__(self, coordinator.config_entry, "reference_status")
+
+    @property
+    def native_value(self):
+        return self.coordinator.reference.data.get("status", "no_data")
+
+    @property
+    def extra_state_attributes(self):
+        return self._attr_extra_state_attributes | self.coordinator.reference.data
+
+
+class ReferenceValue(CoordinatorEntity, PlantMetric):
+    """Publish a rolling total or difference from the virtual reference."""
+
+    def __init__(self, coordinator, metric, field, unit, device_class):
+        CoordinatorEntity.__init__(self, coordinator)
+        PlantMetric.__init__(self, coordinator.config_entry, metric)
+        self._field = field
+        self._attr_native_unit_of_measurement = unit
+        self._attr_device_class = device_class
+
+    @property
+    def native_value(self):
+        return self.coordinator.reference.data.get(self._field)
 
 
 class ZoneMetric(CoordinatorEntity, SensorEntity):

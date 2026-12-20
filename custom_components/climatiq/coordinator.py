@@ -29,6 +29,7 @@ from .habitat import Habitat
 from .learning import Learning
 from .quality import QualityTracker, SiblingEvidence, LAST_KNOWN_MAX_AGE_S
 from .planning import Planning
+from .reference import Reference
 from .native import NativeControl, SetpointGuard, input_snapshot, shadow_assessment
 from .thermal import ThermalModel, unavailable_forecast
 
@@ -155,6 +156,11 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         self.learning = Learning(hass, entry, self.thermal_models)
         self.planning = Planning(hass, entry)
         self.habitat = Habitat(hass, entry) if self.native else None
+        self.reference = (
+            Reference(hass, entry)
+            if self.native and self.native.mpc and entry.data.get("energy_sensor")
+            else None
+        )
         self.trackers = {}
         self.room_quality = {}
         self.input_quality = {}
@@ -899,4 +905,6 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 if "economic_decision" in room
             ][:16]
         await self.learning.save()
+        if self.reference:
+            await self.reference.update(self.native.mpc, profiles, results)
         return results
