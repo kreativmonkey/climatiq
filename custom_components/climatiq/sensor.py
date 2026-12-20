@@ -182,7 +182,7 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = ["below", "within", "above", "unknown"]
     _attr_translation_key = "comfort"
-    _unrecorded_attributes = frozenset({"mpc_plan"})
+    _unrecorded_attributes = frozenset({"mpc_plan", "building_model", "occupancy_plan"})
     _attr_icon = "mdi:home-thermometer-outline"
 
     def __init__(self, coordinator, index, unit):

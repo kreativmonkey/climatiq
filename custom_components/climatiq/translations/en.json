@@ -309,6 +309,29 @@
           "unavailable": "No data"
         }
       }
+    },
+    "select": {
+      "trip_mode": {
+        "name": "Presence mode",
+        "state": {
+          "home": "Home",
+          "away": "Away",
+          "vacation": "Vacation"
+        }
+      }
+    },
+    "datetime": {
+      "trip_return_ts": {
+        "name": "Planned return"
+      }
+    },
+    "number": {
+      "trip_floor_c": {
+        "name": "Minimum temperature while away"
+      },
+      "trip_max_recovery_minutes": {
+        "name": "Maximum recovery time"
+      }
     }
   },
   "services": {
@@ -399,6 +422,15 @@
   "exceptions": {
     "legacy_entry": {
       "message": "This entry belongs to the earlier device integration. Disable it and add a new ClimatIQ system. Your previous settings are preserved."
+    },
+    "invalid_trip": {
+      "message": "Check the absence mode, minimum temperature and recovery time."
+    },
+    "trip_return_required": {
+      "message": "Set a valid future return time before selecting vacation."
+    },
+    "trip_save_failed": {
+      "message": "Could not save absence settings. Check Home Assistant storage."
     }
   }
 }

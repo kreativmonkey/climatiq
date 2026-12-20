@@ -23,6 +23,7 @@ from .economic import economic_step_valid
 from .fan_control import FanControl
 from .quality import LAST_KNOWN_MAX_AGE_S
 from .mpc import PredictiveControl
+from .trip import settings as trip_settings
 
 _LOGGER = logging.getLogger(__name__)
 INTERVAL = timedelta(minutes=15)
@@ -702,6 +703,7 @@ class NativeControl:
             self.revision,
             input_snapshot(self.hass, self.units),
             enabled.last_changed if enabled else None,
+            trip_settings(self.hass, self.entry.entry_id),
         )
 
     @callback

@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from custom_components.climatiq import mpc_learning as model
+from custom_components.climatiq.core import mpc_learning as model
 from scripts.import_mpc import prepare, read_rows
 
 

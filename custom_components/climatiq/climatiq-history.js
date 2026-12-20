@@ -185,7 +185,10 @@
         + metric("Außen",outdoor,1,"°C") + metric("Strompreis",price,3,"€/kWh");
       const r = rooms[this.index], a = states[r.entity]?.attributes || {};
       $("#room").textContent = r.name;
-      $("#range").textContent = `Komfort ${format(a.min_c)}–${format(a.max_c)} °C`;
+      const trip = a.occupancy_plan;
+      const away = trip && ["away", "vacation"].includes(trip.mode);
+      if (away) $("#status").textContent = (trip.mode === "vacation" ? "Urlaub" : "Abwesend") + " · " + $("#status").textContent;
+      $("#range").textContent = `${away ? "Aktiver Bereich" : "Komfort"} ${format(a.min_c)}–${format(a.max_c)} °C`;
       for (const b of this.root.querySelectorAll("[data-hours]")) b.setAttribute("aria-pressed", +b.dataset.hours === this.hours);
       const plan = getPlan(a, now);
       $(".plan").hidden = !plan;
@@ -317,6 +320,17 @@
       };
       this.inspect(this.cursor == null ? null : x(this.cursor)/w);
       const notes = [];
+      const trip = a.occupancy_plan;
+      if (trip && ["away", "vacation"].includes(trip.mode)) {
+        const when = ts => new Date(ts * 1000).toLocaleString("de-DE", {day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
+        const status = {recover_now:"Komfortbereich wieder aktiv",cold_start:"Noch zu wenig Lerndaten",
+          forecast_error:"Prognose zu unsicher",limited_setback:"Begrenzte Absenkung",scheduled_setback:"Geplante Absenkung",
+          unreliable_sensor:"Messwert fehlt oder ist zu alt",insufficient_heat:"Aufheizleistung zu gering",
+          recovery_limit:"Aufheizzeit begrenzt",floor_or_limits:"Temperaturgrenze erreicht"};
+        notes.push((status[trip.reason] || "Normaler Komfortbereich") + ".");
+        if (trip.resume_ts > now/1000) notes.push("Wiederaufheizen ab " + when(trip.resume_ts) + " Uhr.");
+        if (trip.return_ts) notes.push("Rückkehr am " + when(trip.return_ts) + " Uhr.");
+      }
       if (entry?.error) notes.push("Verlauf konnte nicht geladen werden.");
       else if (entry?.pending && !entry.data) notes.push("Lade Verlauf …");
       else if (!entry?.data?.every(group => group.length)) notes.push("Verlauf unvollständig.");

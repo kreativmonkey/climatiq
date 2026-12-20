@@ -8,7 +8,23 @@ from zipfile import ZIP_DEFLATED, ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
 COMPONENT = "custom_components/climatiq"
+CORE = (
+    "core/__init__.py",
+    "core/__main__.py",
+    "core/controller.py",
+    "core/building.py",
+    "core/mpc_policy.py",
+    "core/mpc_learning.py",
+    "core/heating.py",
+    "core/occupancy.py",
+)
 INTEGRATION = (
+    *CORE,
+    "habitat.py",
+    "trip.py",
+    "number.py",
+    "select.py",
+    "datetime.py",
     "brand/icon.png",
     "brand/icon@2x.png",
     "brand/logo.png",
@@ -29,8 +45,6 @@ INTEGRATION = (
     "native.py",
     "mpc.py",
     "mpc_forecast.py",
-    "mpc_learning.py",
-    "mpc_policy.py",
     "fan_levels.py",
     "fan_control.py",
     "fan_trials.py",
@@ -86,6 +100,7 @@ def main():
             "docs/ac/room-dialog.png",
             "docs/ac/INTEGRATION.md",
             "docs/EOS.md",
+            "docs/HEATING_CORE.md",
             "app/DOCS.md",
         ):
             integration[path] = path
@@ -96,6 +111,12 @@ def main():
             raise ValueError("Unexpected integration domain")
         archive(staging / "climatiq-integration.zip", integration)
         archive(staging / "climatiq-app.zip", app)
+        with ZipFile(
+            staging / "climatiq-core.pyz", "w", compression=ZIP_DEFLATED
+        ) as bundle:
+            bundle.writestr("__main__.py", "from core.__main__ import main\nmain()\n")
+            for name in CORE:
+                bundle.write(ROOT / COMPONENT / name, name)
         for file in staging.iterdir():
             file.replace(DIST / file.name)
             print(DIST / file.name)

@@ -299,6 +299,26 @@ async def exercise_control(hass, entry, backend, sensor_id):
     assert forecast.attributes["sources"][0] == "mpc"
     assert len(forecast.attributes["power_w"]) == 192 and len(writes) == 1
     print("OK: live MPC reconfiguration and quarter-hour load forecast")
+    controls = {
+        state.attributes["climatiq_metric"]: state.entity_id
+        for state in hass.states.async_all()
+        if state.attributes.get("climatiq_metric", "").startswith("trip_")
+    }
+    assert len(controls) == 4, controls
+    assert hass.states.get(sensor_id).attributes["building_model"]["forecast_c"]["60"]
+    for mode in ("away", "home"):
+        await hass.services.async_call(
+            "select",
+            "select_option",
+            {"entity_id": controls["trip_mode"], "option": mode},
+            blocking=True,
+        )
+        await entry.runtime_data.async_refresh()
+        attrs = hass.states.get(sensor_id).attributes
+        assert attrs["occupancy_plan"]["mode"] == mode and len(writes) == 1
+    print(
+        "OK: physical forecast and trip controls, cold-start fallback and cancellation"
+    )
 
 
 def main():

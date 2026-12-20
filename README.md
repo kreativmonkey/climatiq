@@ -10,7 +10,7 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 - **You're in control.** Manual setpoint and fan changes pause heating control for 30 minutes. Switching a unit off manually prevents automatic restarts until you return control.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.15.0 · App 0.9.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.18.0 · App 0.9.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 [Feature overview](#feature-overview) · [Get started](#get-started) · [Try heating control](#try-heating-control)
 
@@ -152,12 +152,20 @@ Each room sensor exposes the joint decision in `mpc_decision`. The two-hour ener
 
 For migration, run `.venv/bin/python -m scripts.import_mpc ENTRY.json LEGACY.json SEED.json EXPORTS...` from the repository with the HA test environment. Supply a local, sanitized entry containing its `data` mapping, the former selection configuration and aligned five-minute gzip JSON exports in chronological order. Before first activation, place the generated file in `/config/climatiq_import/<entry_id>.mpc.json`. A saved model takes precedence over a seed. Only matching plant and sensor mappings are imported. Keep the files private.
 
+### Away and vacation
+
+Native installations expose four Home Assistant controls. Set **Return** to a future local date and time, then choose **Vacation**. Choose **Away** for shorter absences, with or without a deadline. Choosing **Home** cancels the trip and clears the deadline. Settings survive a restart and an expired trip returns to Home. Defaults are Home, an 18 °C setback floor and a 60-minute recovery budget for undated absences.
+
+The controller keeps learning in Home mode. The comfort sensor exposes `building_model` and `occupancy_plan`. A temporary band can change only while away or on vacation. If the building has insufficient evidence, ClimatIQ keeps your usual comfort range. Only the existing local controller may send commands. Automatic heating starts still require your per-room permission.
+
+See [the portable heating core](docs/HEATING_CORE.md) for running the JSON planner without Home Assistant, radiator support, forecast validation and limits.
+
 ### Planned features
 
 | Feature | Intended use |
 | --- | --- |
 | Heating schedules | Optimize longer sequences of heating and recovery across multiple active indoor units. |
-| Adaptive comfort and schedules | Learn time-of-day preferences and plan recovery after night setbacks or holidays within user limits. |
+| Adaptive comfort and schedules | Learn time-of-day preferences and plan recovery after night setbacks within user limits. |
 | Equipment control | Coordinate automatic shutoff and indoor unit selection. |
 
 ## How much electricity does heating take?

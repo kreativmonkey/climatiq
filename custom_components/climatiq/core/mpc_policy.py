@@ -149,6 +149,10 @@ def _advance(path, move, predict, state, slot, export, terminal):
 
     units = []
     for u, t in zip(actions, rooms, strict=True):
+        # A long-range recovery can begin inside this two-hour rollout.
+        band = u.get("return_band")
+        if band and frame["ts"] + 900 >= band["resume_ts"]:
+            u = {**u, "min_c": band["home_min_c"], "max_c": band["home_max_c"]}
         delta = t - u["room_c"]
         score += (STEP_HOURS + (0.5 if terminal else 0)) * _comfort(u, t, confidence)
         score += 0.04 * abs(delta)
