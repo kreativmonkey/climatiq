@@ -171,3 +171,14 @@ Der Statussensor mit dem Merkmal `reference_status` zeigt die laufende Prognose,
 Erst ab 538 passenden Viertelstunden und bei vergleichbarem Komfort und ausreichender Prognosegüte erscheinen Schätzungen in kWh und Prozent. Positive Werte bedeuten eine Einsparung, negative einen Mehrverbrauch. Ein unbekannter Wert bedeutet, dass die Daten für diese Aussage noch nicht ausreichen. Für Eurobeträge gelten eine eigene Fehlerprüfung und vollständige Preisdaten. Bei PV berücksichtigt der Vergleich die prognostizierte Erzeugung nach Grundlast und die entgangene Einspeisevergütung. Preisverschiebungen können daher auch bei ähnlichem Stromverbrauch einen Unterschied machen.
 
 Beide Varianten verwenden dieselben Komfortzeiten und Absenkungen. Der Vergleich kann weder den Vorteil eines anderen Zeitplans noch die tatsächliche Einsparung über eine Heizsaison belegen. [Berechnung und Aussagegrenzen](../HEATING_CORE.md#virtual-thermostat)
+
+## Wie gut trifft ClimatIQ Temperaturänderungen?
+
+Die **Prognosegüte** auf der Systemkarte ergänzt den bisherigen Stundenfehler. Der Sensorwert ist der mittlere absolute Abstand zwischen Prognose und Messung. Kleinere Werte sind besser. Die Sensoren starten ohne rückwirkende Messungen. Ein Strich oder „Noch keine Messungen“ bedeutet, dass es bisher keine geeigneten Fälle gibt.
+
+- **Sollwert und Lüfter** erfassen einzeln beobachtete Änderungen um 0,5 K oder zwischen bekannten Prozentstufen. Die Raumtemperatur wird 15 Minuten später geprüft. Die Attribute zeigen auch die Richtung der Änderung.
+- **Heizung aus** erfasst den Temperaturverlauf, wenn alle Geräte am Raumfühler ausgeschaltet sind. Auch eine Erwärmung durch Sonne oder Nachbarräume zählt.
+- **Stromverbrauch** vergleicht den erwarteten Bedarf der gesamten Anlage mit dem aus der gemessenen Leistung berechneten Verbrauch je Viertelstunde. Auch bei einer einzelnen Stellgrößenänderung gehört der Stromwert zur gesamten Anlage.
+- **Aufheizzeit** zeigt die Abweichung in Minuten bis zur unteren Komfortgrenze nach einer tatsächlichen Absenkung. Sie funktioniert auch bei vorzeitiger Heimkehr. Die Zeit läuft ab Freigabe des normalen Komfortbereichs. Abgebrochene oder nach acht Stunden noch offene Aufheizvorgänge fließen nicht in den Mittelwert ein.
+
+Ab zwölf Beobachtungen zeigt die Karte, wie der Fehler im Vergleich zum Fortschreiben des letzten Messwertes ausfällt. Bei 20 % weniger Fehler lag das Modell im Mittel ein Fünftel näher am späteren Messwert. Das ist keine Angabe zur Energieeinsparung. Ein Sensor mit systematischer Messabweichung kann sehr gut vorhersagbar sein. [Berechnung und Grenzen](../HEATING_CORE.md#forecast-accuracy-by-event)

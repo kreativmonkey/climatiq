@@ -1,122 +1,152 @@
-"""Prospective, observational scoring of absence recovery time.
+"""Freeze a recovery estimate at the end of a real setback, then time it."""
 
-Only JSON-compatible, bounded counters and one pending event per probe are kept.
-The forecast uses the planner's learned first-order loss and recovery capacity.
-"""
+from math import isfinite
 
-from math import isfinite, log
+from . import occupancy
 
 MAX_MINUTES = 480
-MAX_GAP = 1800
+MAX_GAP = 900
+MAX_EVENTS = 32
 
 
 def _number(value, low, high):
     return type(value) in (int, float) and isfinite(value) and low <= value <= high
 
 
-def _forecast(room, target, outdoor, loss, heat):
-    equilibrium = outdoor + heat / loss
-    if equilibrium <= target:
+def _forecast(room, target, outdoor, profile, slots):
+    """Use the planner's full-output model and conservative recovery margins."""
+    confidence = profile.get("confidence")
+    heat = profile.get("recovery_k_h", profile.get("heat_k_h"))
+    loss = profile.get("loss_per_h")
+    if not (
+        _number(outdoor, -80, 60)
+        and _number(confidence, 0.5, 1)
+        and _number(heat, 0.001, 100)
+        and _number(loss, 1e-6, 2)
+    ):
         return None
-    minutes = -60 * log((equilibrium - target) / (equilibrium - room)) / loss
-    return minutes if _number(minutes, 0, MAX_MINUTES) else None
+    steps, _ = occupancy._window(MAX_MINUTES / 60, slots, outdoor, None, 1)
+    heat, loss, steps = occupancy.recovery_inputs(profile, heat, loss, steps)
+    estimate = occupancy._rollout(steps, room, target, target, 0, loss, heat)
+    if estimate and 0 < estimate["recovery_h"] <= MAX_MINUTES / 60:
+        return estimate["recovery_h"] * 60
+    return None
 
 
-def _aggregate(zone, error):
-    count = zone.get("samples", 0) + 1
-    zone["samples"] = count
-    zone["absolute_error_minutes"] = zone.get("absolute_error_minutes", 0) + abs(error)
-    zone["signed_error_minutes"] = zone.get("signed_error_minutes", 0) + error
+def interrupt(state):
+    """Keep completed observations but never bridge a restart or sensor gap."""
+    for zone in state.values():
+        zone.pop("pending", None)
+        zone.pop("setback", None)
 
 
-def observe(state, frame, settings, result, profiles):
-    """Record first valid comfort crossing after an actual setback and recovery.
-
-    Call after controller.evaluate with its output and the same learned profiles.
-    Repeated emitters on one temperature probe contribute only one event.
-    """
-    data = state.setdefault("recovery_score", {"zones": {}})
-    zones = data.setdefault("zones", {})
-    now = frame.get("ts")
-    if not _number(now, 0, 253402300799):
+def _observe_zone(zone, now, group, plans, forecast):
+    room = group[0].get("room_c")
+    reported = group[0].get("reported_ts")
+    fresh = (
+        _number(room, 5, 40)
+        and _number(reported, now - MAX_GAP, now)
+        and all(
+            u.get("room_c") == room and u.get("mode") in ("heat", "off") for u in group
+        )
+    )
+    reason = plans[0]["reason"]
+    target = max(p["home_min_c"] for p in plans)
+    pending = zone.get("pending")
+    setback = zone.get("setback")
+    last = zone.get("last_ts", now)
+    zone["last_ts"] = now
+    if (
+        not fresh
+        or not 0 <= now - last <= MAX_GAP
+        or any(p["reason"] != reason for p in plans)
+    ):
+        zone.pop("pending", None)
+        zone.pop("setback", None)
         return
-    units = {}
-    for unit in frame.get("units", ()):
-        if isinstance(unit, dict) and unit.get("temperature"):
-            units.setdefault(unit["temperature"], []).append(unit)
-    requests = {}
-    for item in result:
-        request = item.get("occupancy_plan", {})
-        entity = item.get("entity")
-        for probe, group in units.items():
-            if any(u.get("entity") == entity for u in group):
-                requests.setdefault(probe, request)
-                break
-    for probe, request in requests.items():
-        group = units[probe]
-        zone = zones.setdefault(probe, {})
-        pending = zone.get("pending")
-        room = group[0].get("room_c")
-        fresh = all(
-            u.get("room_c") == room
-            and _number(u.get("reported_ts"), now - 300, now)
-            and u.get("available", True)
-            for u in group
-        ) and _number(room, 5, 40)
-        target = request.get("home_min_c")
-        reason = request.get("reason")
-        if pending:
-            if (not fresh or target != pending["target_c"] or
-                    now < pending["start_ts"] or now - pending["start_ts"] > MAX_MINUTES * 60 or
-                    reason in ("limited_setback", "scheduled_setback", "device_limits", "conflicting_limits")):
-                zone.pop("pending", None)
-            elif room >= target:
-                actual = (now - pending["start_ts"]) / 60
-                error = pending["forecast_minutes"] - actual
-                _aggregate(zone, error)
-                zone["last"] = {"forecast_minutes": pending["forecast_minutes"],
-                                "actual_minutes": actual, "error_minutes": error}
-                zone.pop("pending", None)
-        if reason in ("limited_setback", "scheduled_setback") and fresh and room < target:
-            zone["setback_seen"] = True
-        if (reason == "recover_now" or request.get("mode") == "home") and zone.pop("setback_seen", False):
-            if not fresh or not _number(target, 5, 40) or room >= target:
-                continue
-            profile = profiles.get(probe, {})
-            outdoor = frame.get("outdoor_c")
-            loss = profile.get("loss_per_h")
-            heat = profile.get("recovery_k_h", profile.get("heat_k_h"))
-            if not (_number(outdoor, -80, 60) and _number(loss, 1e-6, 2)
-                    and _number(heat, 0.001, 100) and
-                    _number(profile.get("confidence"), 0.5, 1)):
-                continue
-            forecast = _forecast(room, target, outdoor, loss, heat)
-            if forecast is not None:
-                zone["pending"] = {"start_ts": now, "target_c": target,
-                                   "forecast_minutes": forecast}
-    # Keep only probes present in this frame, including bounded completed totals.
-    for probe in list(zones):
-        if probe not in units:
-            zones.pop(probe)
+    if reason in ("limited_setback", "scheduled_setback"):
+        zone.pop("pending", None)
+        zone["setback"] = target
+        return
+    zone.pop("setback", None)
+    if reason not in ("recover_now", "home"):
+        zone.pop("pending", None)
+        return
+    if pending:
+        if (
+            target != pending["target_c"]
+            or now - pending["start_ts"] > MAX_MINUTES * 60
+        ):
+            zone.pop("pending", None)
+        elif room >= target and reported > pending["start_ts"]:
+            actual = (reported - pending["start_ts"]) / 60
+            events = zone.setdefault("events", [])
+            events.append(
+                dict(
+                    forecast_minutes=pending["forecast_minutes"],
+                    actual_minutes=actual,
+                    error_minutes=pending["forecast_minutes"] - actual,
+                )
+            )
+            del events[:-MAX_EVENTS]
+            zone.pop("pending", None)
+        return
+    if setback == target and room < target and now - reported <= 300:
+        minutes = forecast(room, target)
+        if minutes is not None:
+            zone["pending"] = dict(
+                start_ts=now, target_c=target, forecast_minutes=minutes
+            )
+
+
+def observe(state, frame, result, slots=()):
+    """Time the first fresh crossing of the shared home minimum per probe."""
+    groups = {}
+    for unit, info in zip(frame["units"], result, strict=True):
+        groups.setdefault(unit["temperature"], []).append((unit, info))
+    for key in state.keys() - groups.keys():
+        del state[key]
+    for key, pairs in groups.items():
+        units, infos = zip(*pairs, strict=True)
+        zone = state.setdefault(key, {})
+        profile = infos[0]["building_model"]
+        _observe_zone(
+            zone,
+            frame["ts"],
+            units,
+            [i["occupancy_plan"] for i in infos],
+            lambda room, target: _forecast(
+                room, target, frame.get("outdoor_c"), profile, slots
+            ),
+        )
+
+
+def _metrics(events):
+    n = len(events)
+    errors = [e["error_minutes"] for e in events]
+    return dict(
+        samples=n,
+        mae=sum(map(abs, errors)) / n if n else None,
+        bias=sum(errors) / n if n else None,
+    )
 
 
 def summary(state):
-    """Return minute errors; positive bias means overpredicted recovery time."""
-    zones = state.get("recovery_score", {}).get("zones", {})
-    details = {}
-    samples = pending = 0
-    absolute = signed = 0.0
-    for probe, zone in zones.items():
-        count = zone.get("samples", 0)
-        total_abs = zone.get("absolute_error_minutes", 0)
-        total_signed = zone.get("signed_error_minutes", 0)
-        samples += count
-        absolute += total_abs
-        signed += total_signed
-        pending += int("pending" in zone)
-        details[probe] = {"samples": count, "mae": total_abs / count if count else None,
-                          "bias": total_signed / count if count else None,
-                          "pending": "pending" in zone, "last": zone.get("last")}
-    return {"samples": samples, "mae": absolute / samples if samples else None,
-            "bias": signed / samples if samples else None, "pending": pending,
-            "persistence_mae": None, "skill_pct": None, "zones": details}
+    """Positive bias means the forecast allowed more time than was needed."""
+    zones = {}
+    events = []
+    for probe, zone in state.items():
+        rows = zone.get("events", [])
+        events.extend(rows)
+        zones[probe] = {
+            **_metrics(rows),
+            "pending": zone.get("pending"),
+            "last": rows[-1] if rows else None,
+        }
+    return {
+        **_metrics(events),
+        "zones": zones,
+        "pending": sum("pending" in z for z in state.values()),
+        "persistence_mae": None,
+        "skill_pct": None,
+    }

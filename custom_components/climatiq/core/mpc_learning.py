@@ -330,7 +330,7 @@ def _finish(state, pending, current, elapsed):
     average = energy / elapsed if energy is not None else None
     if average is None and all(d is None for d in deltas):
         return None
-    prediction = predict(state, origin, actions)
+    prediction = pending["prediction"]
     if any(_air_delta(unit) for unit in origin["units"]):
         base = predict({**state, "air_trials": {}}, origin, actions)
         for unit, delta, expected in zip(
@@ -360,6 +360,7 @@ def _finish(state, pending, current, elapsed):
     )
     return dict(
         origin=origin,
+        elapsed_s=elapsed,
         actions=actions,
         prediction=prediction,
         deltas=deltas,
@@ -429,5 +430,13 @@ def observe(state, frame):
             for u, v in zip(units, previous, strict=True)
         ],
     }
-    state["pending"] = dict(origin=origin, actions=units, last=ts, energy_ws=0.0)
+    # Freeze before any outcome is available, even if a later report
+    # expires the optional ventilation evidence.
+    state["pending"] = dict(
+        origin=origin,
+        actions=units,
+        prediction=predict(state, origin, units),
+        last=ts,
+        energy_ws=0.0,
+    )
     return result

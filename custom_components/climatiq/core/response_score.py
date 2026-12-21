@@ -4,7 +4,7 @@ from math import isfinite
 
 CATEGORIES = ("setpoint", "fan", "cooling", "energy")
 WINDOW = 30 * 86400
-MAX_SAMPLES = 512
+MAX_INTERVALS = 96
 
 
 def _metrics(rows):
@@ -32,116 +32,117 @@ def _metrics(rows):
     )
 
 
+def expire(state, now):
+    """Keep rare interventions independent of frequent idle measurements."""
+    changed = False
+    for kind in CATEGORIES:
+        rows = state.get(kind, [])
+        if rows and (rows[0]["end"] < now - WINDOW or rows[-1]["end"] > now):
+            state[kind] = [r for r in rows if now - WINDOW <= r["end"] <= now]
+            changed = True
+    return changed
+
+
+def _change(before, after):
+    """At most one isolated change on a continuously heating emitter."""
+    changes = [
+        (i, key)
+        for i, (old, new) in enumerate(zip(before, after, strict=True))
+        for key in ("mode", "setpoint_c", "fan")
+        if old[key] != new[key]
+    ]
+    if len(changes) != 1:
+        return None
+    i, key = changes[0]
+    old, new = before[i], after[i]
+    if old["mode"] != "heat" or new["mode"] != "heat":
+        return None
+    if key == "setpoint_c" and abs(new[key] - old[key]) == 0.5:
+        kind = "setpoint"
+    elif key == "fan" and min(old[key], new[key]) > 0:
+        # A zero represents unspecified/automatic, not the lowest speed.
+        kind = "fan"
+    else:
+        return None
+    return i, kind, "up" if new[key] > old[key] else "down"
+
+
 def record(state, result, ts):
-    """Append unambiguous measured responses; state stays JSON serializable."""
-    if not result or not isinstance(ts, (int, float)) or not isfinite(ts):
-        return
+    """One plant reading and one delta per distinct room, never per head."""
     origin, actions = result["origin"], result["actions"]
+    before = origin["units"]
     elapsed = ts - origin["ts"]
-    if not 900 <= elapsed <= 960 or len(origin["units"]) != len(actions):
+    if not 900 <= elapsed <= 960 or len(actions) != len(before):
         return
-    rows = state.setdefault("rows", [])
-    rows[:] = [r for r in rows if ts - WINDOW <= r[0] <= ts]
-    changes = []
-    for before, after in zip(origin["units"], actions):
-        mode = before["mode"] != after["mode"]
-        setpoint = before["setpoint_c"] != after["setpoint_c"]
-        fan = before["fan"] != after["fan"]
-        changes.append((mode, setpoint, fan))
-    active = [i for i, flags in enumerate(changes) if any(flags)]
-    category = None
-    if len(active) == 1:
-        i = active[0]
-        mode, setpoint, fan = changes[i]
-        if mode and not setpoint and not fan and before_modes_off(actions):
-            category = "cooling"
-        elif (
-            not mode
-            and setpoint
-            and not fan
-            and origin["units"][i]["mode"] == "heat"
-            and abs(actions[i]["setpoint_c"] - origin["units"][i]["setpoint_c"]) == 0.5
-        ):
-            category = "setpoint"
-        elif not mode and fan and not setpoint and origin["units"][i]["mode"] == "heat":
-            category = "fan"
-    candidates = []
-    if category in ("setpoint", "fan"):
-        candidates.append((active[0], category))
-    for i, unit in enumerate(origin["units"]):
-        probe = unit.get("temperature") or unit["entity"]
-        if actions[i]["mode"] == "off" and all(
-            other["mode"] == "off"
-            for j, other in enumerate(actions)
-            if (origin["units"][j].get("temperature") or other["entity"]) == probe
-        ):
-            candidates.append((i, "cooling"))
-    seen = set()
-    for i, kind in candidates:
-        unit = origin["units"][i]
-        probe = unit.get("temperature") or unit["entity"]
-        if (kind, probe) in seen or result["deltas"][i] is None:
-            continue
-        seen.add((kind, probe))
+    watts = (
+        result.get("power_w"),
+        result["prediction"].get("power_w"),
+        origin.get("power_w"),
+    )
+    # Average power is already integrated over the actual poll interval.
+    # Convert all three to the equivalent consumption over exactly 15 minutes.
+    energy = None
+    if all(type(v) in (float, int) and 0 <= v <= 50000 for v in watts):
+        energy = [v / 4000 for v in watts]
+
+    def append(kind, values, direction=None):
+        rows = state.setdefault(kind, [])
+        if rows and rows[-1]["end"] >= ts:
+            return
+        rows.append(dict(end=ts, values=values, direction=direction, energy=energy))
+        del rows[:-MAX_INTERVALS]
+
+    if energy is not None:
+        append("energy", {})
+    probes = [u.get("temperature") or u["entity"] for u in before]
+    heating = {
+        probe
+        for probe, action in zip(probes, actions, strict=True)
+        if action["mode"] != "off"
+    }
+    changes = _change(before, actions)
+    cooling = {}
+    for i, probe in enumerate(probes):
         actual = result["deltas"][i]
-        predicted = result["prediction"]["rooms_c"][i] - unit["room_c"]
-        if all(
-            isinstance(v, (int, float)) and isfinite(v) for v in (actual, predicted)
+        predicted = result["prediction"]["rooms_c"][i] - before[i]["room_c"]
+        if not all(
+            type(v) in (float, int) and isfinite(v) for v in (actual, predicted)
         ):
-            direction = (
-                "up"
-                if kind == "setpoint"
-                and actions[i]["setpoint_c"] > unit["setpoint_c"]
-                or kind == "fan"
-                and actions[i]["fan"] > unit["fan"]
-                else "down"
-            )
-            rows.append([ts, kind, probe, actual, predicted, 0.0, direction])
-    watts = result.get("power_w")
-    predicted_w = result["prediction"].get("power_w")
-    initial_w = origin.get("power_w")
-    if all(
-        isinstance(v, (int, float)) and isfinite(v) and v >= 0
-        for v in (watts, predicted_w, initial_w)
-    ):
-        actual_e, predicted_e, persistence_e = (
-            v / 4000 for v in (watts, predicted_w, initial_w)
-        )
-        rows.append([ts, "energy", "meter", actual_e, predicted_e, persistence_e])
-        for row in rows:
-            if row[0] == ts and row[1] != "energy" and len(row) == 7:
-                row.extend([actual_e, predicted_e, persistence_e])
-    del rows[:-MAX_SAMPLES]
-
-
-def before_modes_off(actions):
-    return all(unit["mode"] == "off" for unit in actions)
+            continue
+        values = [actual, predicted, 0.0]
+        if probe not in heating:
+            cooling[probe] = values
+        if changes and changes[0] == i:
+            append(changes[1], {probe: values}, changes[2])
+    if cooling:
+        append("cooling", cooling)
 
 
 def summary(state):
-    """Return aggregate and probe scores; temperature is K, energy is kWh."""
+    """MAE and bias in K for room changes, kWh for whole-plant electricity."""
     output = {}
-    for category in CATEGORIES:
-        selected = [r for r in state.get("rows", []) if r[1] == category]
-        probes = sorted({r[2] for r in selected})
-        output[category] = {
-            **_metrics([(r[3], r[4], r[5]) for r in selected]),
-            "directions": {
-                d: _metrics(
-                    [(r[3], r[4], r[5]) for r in selected if len(r) > 6 and r[6] == d]
-                )
-                for d in ("up", "down")
-            }
-            if category in ("setpoint", "fan")
-            else {},
+    for kind in CATEGORIES:
+        rows = state.get(kind, [])
+        energy = _metrics([r["energy"] for r in rows if r["energy"] is not None])
+        if kind == "energy":
+            output[kind] = {**energy, "zones": {}}
+            continue
+        values = [
+            (probe, val, r["direction"])
+            for r in rows
+            for probe, val in r["values"].items()
+        ]
+        output[kind] = {
+            **_metrics([v for _, v, _ in values]),
+            "energy": energy,
             "zones": {
-                p: _metrics([(r[3], r[4], r[5]) for r in selected if r[2] == p])
-                for p in probes
+                probe: _metrics([v for p, v, _ in values if p == probe])
+                for probe in sorted({p for p, _, _ in values})
             },
         }
-        if category != "energy":
-            energy_rows = [r for r in selected if len(r) == 10]
-            output[category]["energy"] = _metrics(
-                [(r[7], r[8], r[9]) for r in energy_rows]
-            )
+        if kind in ("setpoint", "fan"):
+            output[kind]["directions"] = {
+                d: _metrics([v for _, v, direction in values if direction == d])
+                for d in ("up", "down")
+            }
     return output

@@ -19,6 +19,7 @@ from .actions import history
 from .comfort import load_records, suggestion
 from .comfort_metrics import ComfortMetrics
 from .coordinator import VENTILATION_INPUTS
+from .core.response_score import CATEGORIES
 from .performance import PlantMetric, plant_metrics
 
 REFERENCE_VALUES = (
@@ -62,6 +63,10 @@ async def async_setup_entry(hass, entry, async_add_entities):
             for metric in ("comfort_24h", "building_model_60m")
         )
     coordinator = entry.runtime_data
+    if coordinator.native:
+        sensors.append(ForecastError(coordinator, "recovery"))
+        if coordinator.native.mpc:
+            sensors.extend(ForecastError(coordinator, kind) for kind in CATEGORIES)
     if (
         coordinator.native
         and coordinator.native.mpc
@@ -88,6 +93,43 @@ async def async_setup_entry(hass, entry, async_add_entities):
         ):
             registry.async_remove(existing.entity_id)
     async_add_entities(sensors)
+
+
+class ForecastError(CoordinatorEntity, PlantMetric):
+    """Mean absolute error for comparable observations of one event type."""
+
+    _unrecorded_attributes = frozenset({MATCH_ALL})
+
+    def __init__(self, coordinator, kind):
+        CoordinatorEntity.__init__(self, coordinator)
+        PlantMetric.__init__(self, coordinator.config_entry, f"forecast_{kind}")
+        self.kind = kind
+        # A temperature difference must not undergo an absolute °F conversion.
+        self._attr_native_unit_of_measurement = {
+            "energy": UnitOfEnergy.KILO_WATT_HOUR,
+            "recovery": "min",
+        }.get(kind, "K")
+        self._attr_suggested_display_precision = {"energy": 4, "recovery": 1}.get(
+            kind, 3
+        )
+
+    @property
+    def _report(self):
+        if self.kind == "recovery":
+            return self.coordinator.habitat.recovery_metrics
+        return self.coordinator.native.mpc.response_metrics.get(self.kind, {})
+
+    @property
+    def native_value(self):
+        return self._report.get("mae")
+
+    @property
+    def extra_state_attributes(self):
+        return self._attr_extra_state_attributes | {
+            "horizon_minutes": None if self.kind == "recovery" else 15,
+            "samples": 0,
+            **self._report,
+        }
 
 
 class ReferenceStatus(CoordinatorEntity, PlantMetric):

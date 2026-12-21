@@ -70,3 +70,21 @@ Both paths need evidence for every head. For an unseen thermostat transition the
 - Differences in both cold and hot degree-hours at most 0.05 K per matched hour.
 
 Positive savings mean reference minus measured consumption. A difference within the nonzero sum of absolute prediction errors is inconclusive. The cost comparison independently applies this check with errors weighted by the larger absolute import or export rate. Both scenarios use the same quarter-average prices and forecast PV headroom after base load. Solar electricity is valued at the forgone export rate. Incomplete price or configured solar inputs suppress euro estimates. Interval averaging approximates intra-quarter changes. These checks are heuristics. The actual path can change settings after prediction, while counterfactual errors cannot be measured directly. The result is a short-horizon model estimate, with no causal or seasonal savings guarantee.
+
+## Forecast accuracy by event
+
+The one-hour building metric includes quiet periods. The split MPC also freezes its forecast at the start of each stable 15-minute learning interval, before the next room readings or any fit to the outcome. The response audit uses the observed settings and the model available at that time. A later command that cuts the interval short invalidates the trial. A change at the end can still provide a room endpoint but invalidates the last power sample. No historical training data are scored retrospectively.
+
+| Metric suffix | Observations | Unit |
+| --- | --- | --- |
+| `setpoint` | A single ±0.5 K change on one continuously heating head, for its own thermometer | K |
+| `fan` | A single change between known numeric fan levels while heating, for its own thermometer | K |
+| `cooling` | All emitters on that thermometer off, including periods of passive warming | K |
+| `energy` | Average predicted and measured plant power converted into 15-minute electricity consumption | kWh |
+| `recovery` | Time from releasing a real setback to the first report at the shared home minimum | min |
+
+Each Home Assistant plant sensor has a `climatiq_metric` of `forecast_` followed by its suffix. Its value is the mean absolute error (MAE). A positive `bias` means overprediction. For temperature, the baseline predicts zero change. For energy, it holds the initial power. `skill_pct` is 100 times one minus the ratio of MAE to baseline MAE for those same observations. It is undefined when the baseline error is zero. The card waits for twelve samples before showing relative differences. These are descriptive statistics. Room temperature can change due to weather, ventilation, sunlight and neighbouring rooms at the same time as the observed action.
+
+The four split metrics each retain up to 96 completed intervals from the last 30 days. Room errors count each distinct probe once per interval. The `zones` and `directions` attributes break down room and up/down errors where applicable. `actual_change` and `predicted_change` are mean signed temperature changes, or mean consumption in the energy reports. The nested `energy` report counts whole-plant electricity only once per matched interval, even when several rooms are off. It uses time-weighted power samples converted to a standard quarter hour. The virtual thermostat comparison separately uses cumulative meter readings. Neither is a measurement of one head's electrical input.
+
+Recovery scoring is available with native heating even without split MPC. It uses the planner's full-output model with the learned heat and loss rates, confidence margins, weather and validated ventilation at the start of recovery. The clock includes any time waiting for commands. Only measurable recoveries with sufficient model evidence and an unchanged target are scored. A new setback, restart, manual handover, long gap or timeout after eight hours cancels an open event. This can leave difficult recoveries underrepresented. The last 32 completed recoveries per probe are kept, along with live pending status. Holding the current cold temperature would never predict a crossing, so there is no persistence time comparison.

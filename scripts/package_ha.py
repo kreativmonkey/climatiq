@@ -15,6 +15,8 @@ CORE = (
     "core/building.py",
     "core/ventilation.py",
     "core/mpc_policy.py",
+    "core/response_score.py",
+    "core/recovery_score.py",
     "core/reference.py",
     "core/reference_plant.py",
     "core/reference_report.py",

@@ -1,37 +1,74 @@
-from importlib import import_module
-from pathlib import Path
-from types import ModuleType
-import sys
+"""Shared-probe recovery events use only data available on return."""
 
-package = ModuleType("_recovery_tests")
-package.__path__ = [str(Path(__file__).parents[1] / "custom_components/climatiq/core")]
-sys.modules[package.__name__] = package
-recovery_score = import_module("_recovery_tests.recovery_score")
+import json
+from math import log
+
+import pytest
+
+from custom_components.climatiq.core import recovery_score as score
 
 
-def test_recovery_scores_once_per_shared_probe():
+def sample(state, ts, reason, room=19, target=20, confidence=1, reported=None):
+    units = [
+        dict(
+            entity=e,
+            temperature="room",
+            room_c=room,
+            reported_ts=ts if reported is None else reported,
+            mode="heat" if e == "a" else "off",
+        )
+        for e in ("a", "b")
+    ]
+    result = [
+        dict(
+            entity=e,
+            occupancy_plan=dict(reason=reason, home_min_c=low),
+            building_model=dict(loss_per_h=0.1, recovery_k_h=4, confidence=confidence),
+        )
+        for e, low in (("a", target - 0.5), ("b", target))
+    ]
+    score.observe(state, dict(units=units, ts=ts, outdoor_c=0), result)
+    return score.summary(state)
+
+
+@pytest.mark.parametrize("reason", ["home", "recover_now"])
+def test_scheduled_and_early_recovery_use_shared_home_minimum(reason):
     state = {}
-    units = [dict(entity=e, temperature="room", room_c=19, reported_ts=0)
-             for e in ("a", "b")]
-    frame = dict(ts=0, outdoor_c=0, units=units)
-    profile = {"room": dict(loss_per_h=0.1, recovery_k_h=4, confidence=0.8)}
-
-    def result(reason, mode="away"):
-        return [dict(entity=e, occupancy_plan=dict(reason=reason, mode=mode,
-                    home_min_c=20)) for e in ("a", "b")]
-
-    recovery_score.observe(state, frame, {}, result("limited_setback"), profile)
-    frame["ts"] = 60
-    for unit in units:
-        unit["reported_ts"] = 60
-    recovery_score.observe(state, frame, {}, result("recover_now"), profile)
-    assert recovery_score.summary(state)["pending"] == 1
-    frame["ts"] = 1260
-    for unit in units:
-        unit.update(room_c=20, reported_ts=1260)
-    recovery_score.observe(state, frame, {}, result("recover_now"), profile)
-    report = recovery_score.summary(state)
-    assert report["samples"] == 1
-    assert report["pending"] == 0
-    assert report["mae"] == abs(report["bias"])
+    sample(state, 0, "scheduled_setback")
+    forecast = sample(state, 60, reason)
+    assert forecast["pending"] == 1 and forecast["samples"] == 0
+    expected = 600 * log(21 / 20)
+    assert forecast["zones"]["room"]["pending"]["forecast_minutes"] == pytest.approx(
+        expected
+    )
+    assert sample(state, 660, reason, 19.6, confidence=0.5)["samples"] == 0
+    report = sample(state, 1290, "home", 20, reported=1260)
+    assert report["samples"] == 1 and report["pending"] == 0
+    assert report["bias"] == report["mae"] == pytest.approx(expected - 20)
     assert report["zones"]["room"]["last"]["actual_minutes"] == 20
+    assert sample(state, 1350, "home", 21)["samples"] == 1
+    score.interrupt(state)
+    assert score.summary(json.loads(json.dumps(state))) == report
+
+
+@pytest.mark.parametrize(
+    "event",
+    ["stale", "cold_start", "limits", "gap", "restart", "normal_home", "new_trip"],
+)
+def test_no_fabricated_recovery(event):
+    state = {}
+    sample(state, 0, "home" if event == "normal_home" else "limited_setback")
+    sample(state, 60, "home", confidence=0.1 if event == "cold_start" else 1)
+    if event == "restart":
+        score.interrupt(state)
+    if event == "new_trip":
+        sample(state, 120, "scheduled_setback")
+    result = sample(
+        state,
+        1500 if event == "gap" else 180,
+        "home",
+        21,
+        target=21 if event == "limits" else 20,
+        reported=-1000 if event == "stale" else None,
+    )
+    assert result["samples"] == 0 and result["mae"] is None
