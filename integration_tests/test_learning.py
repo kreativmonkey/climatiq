@@ -193,13 +193,8 @@ async def test_silent_channel_last_known_without_inventing_reports(
     assert not writes
 
 
-@pytest.mark.parametrize(
-    "plant", [{"min_c": 21.5, "max_c": 22.5, "setpoint_margin_c": 2}], indirect=True
-)
-async def test_grace_defers_failure_rollback_only_until_30_minutes(
-    hass, plant, freezer
-):
-    entry, writes, requests = plant
+async def confirm_boost(hass, plant, freezer):
+    entry, writes, _ = plant
     for _ in range(10):
         freezer.tick(timedelta(minutes=2))
         hass.states.async_set(ROOM, "21.2", {"unit_of_measurement": "°C"})
@@ -209,6 +204,17 @@ async def test_grace_defers_failure_rollback_only_until_30_minutes(
     assert writes[-1]["temperature"] == 23.5
     hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23.5})
     await hass.async_block_till_done()
+    assert CLIMATE in entry.runtime_data.native.boosts
+
+
+@pytest.mark.parametrize(
+    "plant", [{"min_c": 21.5, "max_c": 22.5, "setpoint_margin_c": 2}], indirect=True
+)
+async def test_grace_defers_failure_rollback_only_until_30_minutes(
+    hass, plant, freezer
+):
+    entry, writes, requests = plant
+    await confirm_boost(hass, plant, freezer)
     for _ in range(10):
         freezer.tick(timedelta(minutes=3))
         await refresh(hass, entry)
@@ -283,6 +289,59 @@ async def humidity_report(hass, plant, freezer, value, *, seconds=300):
     freezer.tick(timedelta(seconds=seconds))
     hass.states.async_set(HUMIDITY, str(value), HUMIDITY_ATTRS)
     await refresh(hass, plant[0])
+
+
+@pytest.mark.parametrize(
+    "plant",
+    [{"min_c": 21.5, "max_c": 22.5, "setpoint_margin_c": 2, "humidity": HUMIDITY}],
+    indirect=True,
+)
+@pytest.mark.parametrize("flag", [None, "restored", "assumed_state"])
+async def test_boost_rollback_after_sibling_hold(hass, plant, freezer, flag):
+    entry, writes, requests = plant
+    await start_silent_sibling(hass, plant)
+    await confirm_boost(hass, plant, freezer)
+    for index in range(1, 10):
+        await humidity_report(hass, plant, freezer, 40 + index)
+    assert entry.runtime_data.room_quality[CLIMATE]["status"] == "holding"
+    assert len(writes) == 1
+
+    # An unverified echo of our target cannot establish continued ownership.
+    if flag:
+        hass.states.async_set(
+            CLIMATE, "heat", {**ATTRS, "temperature": 23.5, flag: True}
+        )
+        await hass.async_block_till_done()
+    await humidity_report(hass, plant, freezer, 50, seconds=1)
+    assert entry.runtime_data.room_quality[CLIMATE]["status"] == "stale"
+    unit = requests[-1]["units"][0]
+    if flag:
+        assert "rollback_c" not in unit
+        assert len(writes) == 1
+    else:
+        assert unit["rollback_c"] == 23
+        assert writes[1:] == [{"entity_id": CLIMATE, "temperature": 23}]
+
+
+@pytest.mark.parametrize(
+    "plant", [{"min_c": 21.5, "max_c": 22.5, "setpoint_margin_c": 2}], indirect=True
+)
+@pytest.mark.parametrize("target", [23.5, 24])
+async def test_live_target_cannot_restore_lost_boost_ownership(
+    hass, plant, freezer, target
+):
+    entry, writes, _ = plant
+    await confirm_boost(hass, plant, freezer)
+    controller = entry.runtime_data.native
+    hass.states.async_set(
+        CLIMATE, "heat", {**ATTRS, "temperature": 23.5, "restored": True}
+    )
+    await hass.async_block_till_done()
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": target})
+    await hass.async_block_till_done()
+    assert CLIMATE not in controller.boosts
+    assert (CLIMATE in controller.data["paused"]) == (target != 23.5)
+    assert len(writes) == 1
 
 
 def assert_no_sibling_temperature_or_command(hass, plant, original, samples):

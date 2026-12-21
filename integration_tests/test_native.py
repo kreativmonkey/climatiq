@@ -1147,3 +1147,36 @@ async def test_shared_sensor_readback_boundary(
         patch.dict(native.data, {"readback": {peer: record}}),
     ):
         assert native._unused_report(0) is available
+
+
+@pytest.mark.parametrize("flag", ["restored", "assumed_state"])
+async def test_unverified_climate_state_cannot_authorize_increase(hass, plant, flag):
+    entry, writes, requests = plant
+    seed(entry)
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, flag: True})
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    assert writes == []
+    assert requests[-1]["units"][0]["blocked"]
+
+
+@pytest.mark.parametrize("flag", ["restored", "assumed_state"])
+async def test_unverified_echo_waits_for_real_readback(hass, plant, flag):
+    entry, writes, _ = plant
+    seed(entry)
+    await refresh(hass, entry)
+    assert writes == [{"entity_id": CLIMATE, "temperature": 22.5}]
+    controller = entry.runtime_data.native
+    attrs = {**ATTRS, "temperature": 22.5}
+    hass.states.async_set(CLIMATE, "heat", {**attrs, flag: True})
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    assert controller.data["pending"] is not None
+    assert CLIMATE not in controller.boosts
+
+    hass.states.async_set(CLIMATE, "heat", attrs)
+    await hass.async_block_till_done()
+    assert controller.data["pending"] is None
+    assert controller.data["readback"][CLIMATE]["result"] == "confirmed"
+    assert CLIMATE in controller.boosts
+    assert len(writes) == 1
