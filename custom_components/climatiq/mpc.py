@@ -10,7 +10,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from . import DOMAIN, fan_trials, mpc_forecast
-from .core import mpc_learning, mpc_policy
+from .core import mpc_learning, mpc_policy, response_score
 from .economic_slots import slots
 from .fan_control import _evidence, _modes, _window
 from .fan_levels import _percent
@@ -168,6 +168,8 @@ class PredictiveControl:
         self.config = native.entry.data
         self.store = mpc_store(self.hass, native.entry.entry_id)
         self.model, self.history = {}, {}
+        self.responses = {}
+        self.response_metrics = response_score.summary({})
         self.imported = 0
         self.forecast = {}
         self.return_bands = {}
@@ -213,6 +215,12 @@ class PredictiveControl:
                     )
                     mpc_learning.reset_pending(self.model)
                     self.history.pop("sample", None)
+                    if not initial:
+                        self._score(
+                            saved.get("responses", {}),
+                            None,
+                            dt_util.utcnow().timestamp(),
+                        )
             self.loaded = True
             if initial and self.imported:
                 await self.save()
@@ -227,6 +235,7 @@ class PredictiveControl:
                 deepcopy(
                     {
                         "model": self.model,
+                        "responses": self.responses,
                         "imported": self.imported,
                         "forecast": self.history,
                         "sources": sources(self.config),
@@ -349,8 +358,24 @@ class PredictiveControl:
             )
         return frame
 
+    def _score(self, state, result, now):
+        # Diagnostics must not veto an otherwise valid controller decision.
+        try:
+            expired = response_score.expire(state, now)
+            if result:
+                response_score.record(state, result, now)
+            if expired or result or state is not self.responses:
+                metrics = response_score.summary(state)
+                self.responses = state
+                self.response_metrics = metrics
+        except Exception:
+            self.responses = {}
+            self.response_metrics = {}
+            _LOGGER.exception("Discarding invalid response diagnostics")
+
     def _compute(self, frame, window, eligible):
-        mpc_learning.observe(self.model, frame)
+        result = mpc_learning.observe(self.model, frame)
+        self._score(self.responses, result, frame["ts"])
         plan = (
             mpc_policy.plan(
                 self.model, frame, window, self.config.get("export_eur_kwh")

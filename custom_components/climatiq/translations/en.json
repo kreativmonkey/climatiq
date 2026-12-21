@@ -330,6 +330,21 @@
       "savings_7d": {
         "name": "Estimated electricity savings 7 days"
       },
+      "forecast_setpoint": {
+        "name": "Forecast error after a 0.5 K setpoint change"
+      },
+      "forecast_fan": {
+        "name": "Forecast error after a fan change"
+      },
+      "forecast_cooling": {
+        "name": "Forecast error with heating off"
+      },
+      "forecast_recovery": {
+        "name": "Recovery time forecast error after absence"
+      },
+      "forecast_energy": {
+        "name": "15-minute electricity forecast error"
+      },
       "reference_status": {
         "name": "Virtual thermostat comparison status",
         "state": {

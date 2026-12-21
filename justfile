@@ -1,9 +1,10 @@
 default:
     @just --list
 
+# The HA pytest fixture patches habluetooth.util.recover_adapter, removed in 10.
 ha-setup:
     uv venv --allow-existing --python 3.14 .venv
-    uv pip install --python .venv/bin/python pytest-homeassistant-custom-component==0.13.375 home-assistant-frontend==20260930.5 playwright==1.65.2
+    uv pip install --python .venv/bin/python pytest-homeassistant-custom-component==0.13.375 habluetooth==9.0.0 home-assistant-frontend==20260930.5 playwright==1.65.2
     PLAYWRIGHT_SKIP_BROWSER_GC=1 .venv/bin/python -m playwright install chromium --only-shell
 
 ha-package:

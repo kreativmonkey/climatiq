@@ -8,6 +8,7 @@ from pathlib import Path
 from homeassistant.helpers.storage import Store
 
 from . import DOMAIN, trip
+from .core import recovery_score
 from .core.controller import evaluate
 from .economic_slots import slots
 from .fan_levels import _percent
@@ -47,6 +48,8 @@ class Habitat:
         self.store = building_store(hass, entry.entry_id)
         self.lock = asyncio.Lock()
         self.state = {}
+        self.recovery = {}
+        self.recovery_metrics = recovery_score.summary({})
         self.last_saved = 0
         self.loaded = False
 
@@ -71,6 +74,14 @@ class Habitat:
                 for zone in self.state.get("homes", {}).values():
                     zone.pop("window", None)
                     zone["pending"] = {}
+                if saved.get("sources") == self.sources():
+                    try:
+                        self.recovery = saved.get("recovery_score", {})
+                        recovery_score.interrupt(self.recovery)
+                        self.recovery_metrics = recovery_score.summary(self.recovery)
+                    except (ValueError, TypeError, KeyError, AttributeError):
+                        self.recovery = {}
+                        _LOGGER.warning("Ignoring invalid recovery metrics")
             self.loaded = True
         except Exception:
             _LOGGER.exception("Building history unavailable, retaining home comfort")
@@ -92,7 +103,12 @@ class Habitat:
             return
         try:
             await self.store.async_save(
-                {"schema": 1, "sources": self.sources(), "state": deepcopy(self.state)}
+                {
+                    "schema": 1,
+                    "sources": self.sources(),
+                    "state": deepcopy(self.state),
+                    "recovery_score": deepcopy(self.recovery),
+                }
             )
             self.last_saved = self.state.get("ts", 0)
         except Exception:
@@ -154,6 +170,30 @@ class Habitat:
             result = await self.hass.async_add_executor_job(
                 _calculate, self.state, frame, settings, energy, config, now
             )
+            try:
+                if (
+                    not native.running
+                    or not native._compatible()
+                    or inhibited
+                    or any(native._paused(u["entity"]) for u in units)
+                ):
+                    recovery_score.interrupt(self.recovery)
+                else:
+                    # Only obtain a weather window on the transition out of setback.
+                    window = []
+                    if any("setback" in z for z in self.recovery.values()) and any(
+                        info["occupancy_plan"]["reason"] in ("home", "recover_now")
+                        for info in result
+                    ):
+                        window = slots(
+                            energy, config, now, horizon=32, allow_unpriced=True
+                        )
+                    recovery_score.observe(self.recovery, frame, result, window)
+                self.recovery_metrics = recovery_score.summary(self.recovery)
+            except Exception:
+                self.recovery = {}
+                self.recovery_metrics = recovery_score.summary({})
+                _LOGGER.exception("Discarding invalid recovery diagnostics")
             if frame["ts"] - self.last_saved >= 900:
                 await self._checkpoint()
         for room, profile, info in zip(rooms, profiles, result, strict=True):

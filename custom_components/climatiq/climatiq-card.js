@@ -622,6 +622,8 @@
           .activity dd,.virtual-reference dd {text-align:end;color:var(--primary-text-color)}
           .activity .projection {font-weight:500;color:var(--primary-text-color);font-variant-numeric:tabular-nums}
           .activity summary,.virtual-reference summary {cursor:pointer;padding:8px 0;font-size:.82rem}
+          #forecastQualityRows > div {display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:4px 0}
+          #forecastQualityRows span:last-child {color:var(--primary-text-color);text-align:end;font-variant-numeric:tabular-nums}
           .power {display:flex;justify-content:space-between;align-items:baseline;gap:12px}
           .power strong {font-variant-numeric:tabular-nums}
           table {width:100%;border-collapse:collapse;table-layout:fixed;margin-top:8px;font-size:.875rem}
@@ -671,6 +673,7 @@
             </table>
             <small id="reference" hidden></small>
           </section>
+          <section class="metrics meta" id="forecastQuality" hidden><h3 id="forecastQualityTitle"></h3><div id="forecastQualityRows"></div><small id="forecastNote"></small></section>
           <section class="metrics meta" id="results" aria-labelledby="resultsTitle" hidden>
             <h3 id="resultsTitle"></h3>
             <div id="comfortResult"></div><small id="coverageResult"></small>
@@ -704,7 +707,8 @@
     getCardSize() {
       return (this.shadowRoot.getElementById("metrics").hidden ? 3 : 8) +
         (this.shadowRoot.getElementById("activity").hidden ? 0 : 3) +
-        (this.shadowRoot.getElementById("virtualReference").hidden ? 0 : 3);
+        (this.shadowRoot.getElementById("virtualReference").hidden ? 0 : 3) +
+        (this.shadowRoot.getElementById("forecastQuality").hidden ? 0 : 4);
     }
     setConfig(config) {
       if (!entityId(config?.entity, "sensor")) throw new Error("ClimatIQ: entity must be sensor.xxx");
@@ -735,6 +739,7 @@
       element("metrics").hidden = true;
       element("results").hidden = true;
       element("virtualReference").hidden = true;
+      element("forecastQuality").hidden = true;
       if (!available) {
         write("summary", de ? "Anlagendaten nicht verfügbar" : "System data unavailable");
         return;
@@ -868,6 +873,42 @@
           const cell = element(kind);
           cell.textContent = valid ? `${number(Number(raw), 3)} ${unit}` : "—";
           cell.title = valid ? "" : labels.missing;
+        }
+      }
+      const forecastRows = [
+        ["setpoint", text("Sollwert ±0,5 K","Setpoint ±0.5 K"),"K"],
+        ["fan", text("Lüfterwechsel","Fan change"),"K"],
+        ["cooling", text("Heizung aus","Heating off"),"K"],
+        ["energy", text("Stromverbrauch","Electricity"),"kWh"],
+        ["recovery", text("Aufheizzeit","Recovery time"),"min"],
+      ].map(([kind,label,unit]) => [find("forecast_" + kind),label,unit]).filter(([metric]) => metric);
+      if (this._config.show_metrics !== false && forecastRows.length) {
+        element("forecastQuality").hidden = false;
+        write("forecastQualityTitle", text("Prognosegüte", "Forecast accuracy"));
+        write("forecastNote", text("Mittlerer absoluter Fehler nach 15 Minuten bzw. bis zur Rückkehr in den Komfortbereich. Der Vergleich schreibt den letzten Messwert fort.",
+          "Mean absolute error after 15 minutes or until comfort returns. The baseline holds the last reading constant."));
+        const rows = element("forecastQualityRows");
+        rows.replaceChildren();
+        for (const [metric,label,unit] of forecastRows) {
+          const {samples,skill_pct:skill,pending} = metric.attributes;
+          const valid = metric.state?.trim() && finite(Number(metric.state)) && Number.isInteger(samples) && samples > 0;
+          const row = document.createElement("div");
+          const name = document.createElement("span");
+          const value = document.createElement("span");
+          name.textContent = label;
+          value.textContent = pending ? text("Messung läuft","Measuring") : text("Noch keine Messungen","No observations yet");
+          if (valid) {
+            value.textContent = fmt(Number(metric.state),unit,unit === "min" ? 1 : unit === "kWh" ? 4 : 3);
+            const details = document.createElement("small");
+            details.textContent = number(samples,0) + (samples === 1 ? text(" Messung"," sample") : text(" Messungen"," samples"));
+            if (finite(skill) && samples >= 12) {
+              details.textContent += skill === 0 ? text(" · gleichauf"," · tied") :
+                " · " + number(Math.abs(skill),1) + (skill > 0 ? text(" % weniger Fehler","% less error") : text(" % mehr Fehler","% more error"));
+            }
+            value.append(details);
+          }
+          row.append(name,value);
+          rows.append(row);
         }
       }
       const fahrenheit = config?.unit_system?.temperature === "°F";

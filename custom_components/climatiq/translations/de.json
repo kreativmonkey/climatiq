@@ -330,6 +330,21 @@
       "savings_7d": {
         "name": "Geschätzte Stromeinsparung 7 Tage"
       },
+      "forecast_setpoint": {
+        "name": "Prognosefehler bei 0,5 K Sollwertänderung"
+      },
+      "forecast_fan": {
+        "name": "Prognosefehler bei Lüfterwechsel"
+      },
+      "forecast_cooling": {
+        "name": "Prognosefehler beim Auskühlen"
+      },
+      "forecast_recovery": {
+        "name": "Prognosefehler der Aufheizzeit nach Abwesenheit"
+      },
+      "forecast_energy": {
+        "name": "Prognosefehler des Stromverbrauchs in 15 Minuten"
+      },
       "reference_status": {
         "name": "Status des virtuellen Thermostatvergleichs",
         "state": {
