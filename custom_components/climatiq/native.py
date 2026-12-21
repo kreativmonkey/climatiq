@@ -212,8 +212,18 @@ def controller_store(hass, entry_id):
     )
 
 
+def _verified_device(device):
+    """Only live device reports can authorize a step or confirm its target."""
+    return (
+        device is not None
+        and device.state not in ("unknown", "unavailable")
+        and not device.attributes.get("restored")
+        and not device.attributes.get("assumed_state")
+    )
+
+
 def _settings(device):
-    if not device or device.state in ("unknown", "unavailable"):
+    if not _verified_device(device):
         return None
     attrs = device.attributes
     target = attrs.get("temperature")
@@ -254,7 +264,7 @@ def _eligible(profile, device, *, standby=False):
             profile["mode"] == "heat"
             or (profile["mode"] == "off" and profile.get("allow_heat_start") is True)
         )
-        and device
+        and _verified_device(device)
         and device.attributes.get("temperature_unit", "°C") == "°C"
         and isinstance(features, int)
         and not isinstance(features, bool)
