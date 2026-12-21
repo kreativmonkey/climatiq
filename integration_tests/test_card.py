@@ -2016,3 +2016,25 @@ def test_virtual_reference_card(page, language, title, amount, warning):
       overview.setConfig({entity:"sensor.room",show_metrics:false});
     }""")
     expect(section).not_to_be_visible()
+
+
+@pytest.mark.parametrize("language,title,empty", [("de-DE", "Prognosegüte", "Noch keine Messungen"), ("en-US", "Forecast accuracy", "No observations yet")])
+def test_forecast_quality_sparse(page, language, title, empty):
+    overview = system_metrics(page, language=language)
+    assert not overview.locator("#forecastQuality").is_visible()
+    page.evaluate("""language => {
+      hass.locale={language};
+      for (const [kind,state,samples,skill] of [['setpoint','0.4',12,25],['fan','unknown',0,null]]) {
+        const id='sensor.forecast_'+kind;
+        hass.states[id]={entity_id:id,state,attributes:{climatiq_plant:'abc',climatiq_metric:'forecast_'+kind,samples,skill_pct:skill}};
+      }
+      overview.hass={...hass,states:{...hass.states}};
+    }""", language)
+    section = overview.locator("#forecastQuality")
+    assert section.is_visible()
+    assert section.locator("h3").inner_text() == title
+    rows = section.locator("#forecastQualityRows > div")
+    assert rows.count() == 2
+    assert "12" in rows.nth(0).inner_text()
+    assert "25" in rows.nth(0).inner_text()
+    assert empty in rows.nth(1).inner_text()
