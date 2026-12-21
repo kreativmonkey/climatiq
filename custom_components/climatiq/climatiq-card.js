@@ -671,6 +671,7 @@
             </table>
             <small id="reference" hidden></small>
           </section>
+          <section class="metrics meta" id="forecastQuality" hidden><h3 id="forecastQualityTitle"></h3><div id="forecastQualityRows"></div></section>
           <section class="metrics meta" id="results" aria-labelledby="resultsTitle" hidden>
             <h3 id="resultsTitle"></h3>
             <div id="comfortResult"></div><small id="coverageResult"></small>
@@ -869,6 +870,28 @@
           cell.textContent = valid ? `${number(Number(raw), 3)} ${unit}` : "—";
           cell.title = valid ? "" : labels.missing;
         }
+      }
+      const kinds = ["setpoint", "fan", "cooling", "recovery", "energy"];
+      const labels = de ? ["Sollwert", "Lüfter", "Abkühlung", "Rückkehr", "Stromverbrauch"] : ["Setpoint", "Fan speed", "Cooling", "Recovery", "Electricity use"];
+      const forecasts = plant.filter(item => kinds.some(kind => item.attributes.climatiq_metric === `forecast_${kind}`));
+      element("forecastQuality").hidden = this._config.show_metrics === false || !forecasts.length;
+      if (!element("forecastQuality").hidden) {
+        write("forecastQualityTitle", text("Prognosegüte", "Forecast accuracy"));
+        const rows = element("forecastQualityRows");
+        rows.replaceChildren();
+        kinds.forEach((kind, index) => {
+          const matches = forecasts.filter(item => item.attributes.climatiq_metric === `forecast_${kind}`);
+          if (!matches.length) return;
+          const metric = matches.length === 1 ? matches[0] : null;
+          const samples = Number(metric?.attributes.samples);
+          const value = Number(metric?.state);
+          const valid = metric && !["unknown", "unavailable"].includes(metric.state) && Number.isFinite(value) && Number.isFinite(samples) && samples > 0;
+          const unit = kind === "recovery" ? "min" : kind === "energy" ? "kWh" : "K";
+          const skill = Number(metric?.attributes.skill_pct);
+          const row = document.createElement("div");
+          row.textContent = `${labels[index]}: ${valid ? `${number(value, kind === "energy" ? 3 : 1)} ${unit} · ${number(samples, 0)} ${text("Messungen", "samples")}` : text("Noch keine Messungen", "No observations yet")}${valid && Number.isFinite(skill) ? ` · ${number(skill, 0)} % ${text("gegenüber Fortführung", "vs persistence")}` : ""}`;
+          rows.append(row);
+        });
       }
       const fahrenheit = config?.unit_system?.temperature === "°F";
       write("outside", de ? "Außentemperatur" : "Outdoor temperature");
@@ -1153,6 +1176,28 @@
       if (this._selected) this._room.hass = this._hass;
       if (el.plantDetails.open) this._plant.hass = this._hass;
       const formatter = new Intl.NumberFormat(lang,{maximumFractionDigits:1});
+      const kinds = ["setpoint", "fan", "cooling", "recovery", "energy"];
+      const forecastLabels = de ? ["Sollwert", "Lüfter", "Abkühlung", "Rückkehr", "Stromverbrauch"] : ["Setpoint", "Fan speed", "Cooling", "Recovery", "Electricity use"];
+      const forecasts = plant.filter(item => kinds.some(kind => item.attributes.climatiq_metric === `forecast_${kind}`));
+      element("forecastQuality").hidden = this._config.show_metrics === false || !forecasts.length;
+      if (!element("forecastQuality").hidden) {
+        write("forecastQualityTitle", text("Prognosegüte", "Forecast accuracy"));
+        const rows = element("forecastQualityRows");
+        rows.replaceChildren();
+        kinds.forEach((kind, index) => {
+          const matches = forecasts.filter(item => item.attributes.climatiq_metric === `forecast_${kind}`);
+          if (!matches.length) return;
+          const metric = matches.length === 1 ? matches[0] : null;
+          const samples = Number(metric?.attributes.samples);
+          const value = Number(metric?.state);
+          const valid = metric && !["unknown", "unavailable"].includes(metric.state) && Number.isFinite(value) && Number.isFinite(samples) && samples > 0;
+          const unit = kind === "recovery" ? "min" : kind === "energy" ? "kWh" : "K";
+          const skill = Number(metric?.attributes.skill_pct);
+          const row = document.createElement("div");
+          row.textContent = `${forecastLabels[index]}: ${valid ? `${number(value, kind === "energy" ? 3 : 1)} ${unit} · ${number(samples, 0)} ${text("Messungen", "samples")}` : text("Noch keine Messungen", "No observations yet")}${valid && Number.isFinite(skill) ? ` · ${number(skill, 0)} % ${text("gegenüber Fortführung", "vs persistence")}` : ""}`;
+          rows.append(row);
+        });
+      }
       const fahrenheit = config?.unit_system?.temperature === "°F";
       const temperature = c => finite(c) ? formatter.format(fahrenheit ? c * 1.8 + 32 : c) + (fahrenheit ? " °F" : " °C") : "—";
       const metrics = Object.values(states).filter(s => entityId(s.entity_id,"sensor") && s.attributes?.climatiq_plant === system);
