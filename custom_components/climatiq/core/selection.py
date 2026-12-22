@@ -7,7 +7,6 @@ from math import isfinite
 HORIZON_HOURS = 0.5
 ECONOMIC_HORIZON_HOURS = 2.0
 UNKNOWN_OFF_RATE_K_PER_H = -0.6
-RECOVERING_RATE_K_PER_H = 0.1
 MIN_EVIDENCE_MINUTES = 30.0
 RESTART_MARGIN_K = 0.3
 SAVING_RESERVE_K = 0.3
@@ -38,6 +37,11 @@ class Stats:
     minutes: float
     watts: float | None
     rates: tuple[float, ...]
+
+
+def needs_recovery(current: float, lower: float, rate: float) -> bool:
+    """A rising room can wait only if it reaches comfort within half an hour."""
+    return current < lower and current + HORIZON_HOURS * rate < lower - 1e-9
 
 
 def _projection(room: Room, rate: float | None) -> float:
@@ -126,9 +130,12 @@ def choose(
             projected = _projection(room, room.rate)
             if (
                 room.can_restart
-                and (room.rate is None or room.rate < RECOVERING_RATE_K_PER_H)
                 and room.now_c <= room.min_c + RESTART_MARGIN_K
-                and projected <= room.min_c
+                and (
+                    needs_recovery(room.now_c, room.min_c, room.rate or 0.0)
+                    or room.now_c >= room.min_c
+                    and projected <= room.min_c
+                )
                 and all(other.now_c < other.max_c for other in shared)
             ):
                 restarts.append((room.min_c - projected, -index))
