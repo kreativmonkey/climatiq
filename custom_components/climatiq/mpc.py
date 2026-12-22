@@ -13,7 +13,7 @@ from homeassistant.util import dt as dt_util
 from . import DOMAIN, fan_trials, mpc_forecast
 from .core import mpc_learning, mpc_policy, response_score
 from .economic_slots import slots
-from .fan_control import _evidence, _modes, _window
+from .fan_control import _modes
 from .fan_levels import _percent
 from .learning import _read_seed
 
@@ -94,19 +94,21 @@ def _fan_choices(native, i, p, u, now):
         return {}
     current = native.data["observed"][entity][2]
     choices = {}
-    if (
-        _window(fan.config, now, 900)
-        and u["room_c"] < u["min_c"]
-        and fan._eligible(i, p, now) == "observing"
-        and _evidence(p, False)
+    if u["room_c"] < u["target_c"] and fan._eligible(i, p, now) in (
+        "stabilizing",
+        "observing",
     ):
         target = fan._next(entity, current)
         last = native.data.get("fan_assists", {}).get(entity, {})
         if target and _level(target) and now.timestamp() >= last.get("retry_at", 0):
             key = fan._trial_key(entity, current, target, p)
+            # Trial metering expires after 75 s, earlier than the MPC meter.
+            # Still honor negative evidence throughout the five-minute window.
+            if key is None and fan.outdoor is not None:
+                key = f"{entity}:{current}>{target}:{int(fan.outdoor // 5)}:{p['setpoint_c']:g}"
             if fan_trials.status(fan.ledger, key)["last_result"] != "negative":
                 choices[_level(target)] = target
-    if u["room_c"] >= (u["min_c"] + u["max_c"]) / 2 and u["room_c"] <= u["max_c"] + 0.3:
+    if u["target_c"] <= u["room_c"] <= u["max_c"] + 0.3:
         for label in _modes(native.hass.states.get(entity)) or ():
             if _level(label) and fan._next(entity, label) == current:
                 choices[_level(label)] = label

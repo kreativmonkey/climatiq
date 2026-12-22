@@ -1574,6 +1574,10 @@ class NativeControl:
                         "before": before,
                         "room_c": profiles[index]["samples"][-1][1],
                     }
+                    if step["action"] == "assist":
+                        step["mpc_target_c"] = self.mpc.reference_frame["units"][index][
+                            "target_c"
+                        ]
                     await self.fan._issue(entity, label, step, now, snapshot)
                     return
                 command = {
