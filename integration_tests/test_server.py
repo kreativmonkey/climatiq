@@ -1135,3 +1135,34 @@ def test_hot_unit_at_minimum_never_switches_off(endpoint, minimum):
     status, data = control_request(endpoint, [dict(unit, blocked=False)])
     assert status == 200
     assert data["command"] is None
+
+
+def start_partial_body(sock):
+    sock.sendall(
+        b"POST /v1/assess HTTP/1.1\r\nHost: local\r\n"
+        b"Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{"
+    )
+
+
+def test_partial_body_does_not_block_control(endpoint):
+    with socket.create_connection(endpoint, timeout=3) as slow:
+        start_partial_body(slow)
+        status, data = control_request(endpoint)
+        assert status == 200 and data["command"] is not None
+
+
+def test_body_deadline_despite_trickle(endpoint, monkeypatch):
+    from select import select
+
+    monkeypatch.setattr(server, "TIMEOUT", 0.3)
+    with socket.create_connection(endpoint, timeout=3) as slow:
+        start_partial_body(slow)
+        for delay in [0.04, 0.06, 0.05] * 6:
+            if select([slow], [], [], delay)[0]:
+                break
+            slow.sendall(b" ")
+        else:
+            pytest.fail("Each byte renewed the body timeout")
+        response = http.client.HTTPResponse(slow)
+        response.begin()
+        assert response.status == 408

@@ -7,7 +7,9 @@ import signal
 import sys
 from collections import Counter
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
+from time import monotonic
 
 if __package__:
     from .defrost import DefrostConfig, defrost_rate_per_run_h
@@ -26,6 +28,7 @@ MAX_BODY = 65536
 MAX_UNITS = 256
 TIMEOUT = 5
 DEFROST = DefrostConfig()
+LOG_LOCK = Lock()
 
 
 def log_line(event, **fields):
@@ -36,13 +39,14 @@ def log_line(event, **fields):
             .isoformat(timespec="seconds")
             .replace("+00:00", "Z")
         )
-        print(
-            stamp,
-            event,
-            *(f"{key}={value}" for key, value in fields.items()),
-            file=sys.stderr,
-            flush=True,
-        )
+        with LOG_LOCK:
+            print(
+                stamp,
+                event,
+                *(f"{key}={value}" for key, value in fields.items()),
+                file=sys.stderr,
+                flush=True,
+            )
     except Exception:
         pass  # A broken log sink must never change an HTTP result.
 
@@ -317,6 +321,24 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
 
+    def read_body(self, size):
+        deadline = monotonic() + TIMEOUT
+        body = bytearray()
+        try:
+            while len(body) < size:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self.request.settimeout(remaining)
+                # read1 performs at most one socket read per deadline check.
+                chunk = self.rfile.read1(size - len(body))
+                if not chunk:
+                    raise ValueError
+                body.extend(chunk)
+            return body
+        finally:
+            self.request.settimeout(TIMEOUT)
+
     def do_POST(self):
         if self.path not in (
             "/v1/assess",
@@ -349,9 +371,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(415)
             return
         try:
-            raw = self.rfile.read(size)
-            if len(raw) != size:
-                raise ValueError
+            raw = self.read_body(size)
             data = json.loads(
                 raw.decode("utf-8"),
                 object_pairs_hook=unique_object,
@@ -374,7 +394,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, result)
 
 
-class Server(HTTPServer):
+class Server(ThreadingHTTPServer):
     def server_activate(self):
         super().server_activate()
         log_line("startup", api=1)
