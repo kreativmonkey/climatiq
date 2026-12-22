@@ -2144,3 +2144,67 @@ def test_history_card_server_time_and_mid_tick(page, check):
         return
     # The padded axis runs from 19.5 to 23.0.
     assert "21,25" in page.locator("svg").text_content()
+
+
+@pytest.mark.parametrize(
+    ("language", "label", "current", "past"),
+    [
+        ("en", "Device reading", "21.4 °C", "19.6 °C"),
+        ("de", "Gerätefühler", "21,4 °C", "19,6 °C"),
+    ],
+)
+def test_history_card_device_temperature_without_room_sensor(
+    page, language, label, current, past
+):
+    history_card(page)
+    page.evaluate(
+        """language => {
+      const now = Date.now(), iso = seconds => new Date(now - seconds * 1000).toISOString();
+      const climate = {...hass.states["climate.ac"], state:"off", last_updated:iso(587),
+        attributes:{temperature:23, current_temperature:21.4, temperature_unit:"°C"}};
+      hass.states["climate.ac"] = climate;
+      hass.states["sensor.first"] = {attributes:{climate_entity:"climate.ac",
+        temperature_entity:null, min_c:20, max_c:22, automation_state:"disconnected"}};
+      hass.callApi = async (method,url) => {
+        requests.push([method,url]);
+        return [[{...climate,state:"heat",last_updated:iso(3617),
+          attributes:{temperature:24,current_temperature:19.6,fan_mode:"60%"}}, climate]];
+      };
+      panel.hass = {...hass,language};
+    }""",
+        language,
+    )
+    room = page.locator("[data-room='0']")
+    assert current in room.inner_text()
+    assert label in room.inner_text()
+    assert room.locator(".alert").count() == 0
+    svg = page.locator("svg")
+    assert label in svg.get_attribute("aria-label")
+    assert label in svg.text_content()
+    assert svg.locator("path[data-series='temp']").count() == 1
+    svg.press("ArrowLeft")
+    assert f"{label} {past}" in page.locator("#readout").inner_text()
+    page.evaluate("""() => {
+      const climate = hass.states["climate.ac"];
+      hass.states["climate.ac"] = {...climate,last_updated:new Date().toISOString(),
+        attributes:{...climate.attributes,current_temperature:22.3}};
+      panel.hass = {...panel._hass,states:hass.states};
+    }""")
+    assert room.locator(".alert").count() == 1
+    assert page.evaluate("calls") == []
+
+
+@pytest.mark.parametrize(
+    ("unit", "value", "expected"),
+    [("W", "1403.2", "1.403 W"), ("kW", "1.4032", "1,40 kW")],
+)
+def test_history_card_power_precision(page, unit, value, expected):
+    history_card(page)
+    page.evaluate(
+        """([unit,value]) => {
+      hass.states["sensor.power"] = {state:value,attributes:{unit_of_measurement:unit}};
+      panel.setConfig({...panel.config,power:"sensor.power"});
+    }""",
+        [unit, value],
+    )
+    assert page.locator(".metrics strong").first.inner_text() == expected

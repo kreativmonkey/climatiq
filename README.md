@@ -82,7 +82,7 @@ outdoor: sensor.outdoor_temperature
 price: sensor.electricity_price
 ```
 
-Select a room and 6, 12 or 24 hours. Include the climate entity in Recorder for setpoint and fan history. Add the external thermometer for room temperature history. The card follows your Home Assistant language, number format and time zone settings. The shaded band uses the current comfort limits. Off periods hide idle device settings. Tap, hover or use the arrow keys to inspect values.
+Select a room and 6, 12 or 24 hours. Include the climate entity in Recorder for setpoint and fan history. If you use an external thermometer, include it in Recorder for room temperature history. Otherwise the card shows the indoor unit’s own temperature as **Device reading**. The card follows your Home Assistant language, number format and time zone settings. The shaded band uses the current comfort limits. Off periods hide idle device settings. Tap, hover or use the arrow keys to inspect values.
 
 Dashed lines show the latest two-hour MPC plan. Each 15-minute interval starts with its device settings and ends with a predicted room temperature. The intermediate temperature line is interpolated. The plan updates as the controller runs. It is omitted from Recorder and disappears if unavailable or three minutes old. The dashboard never sends commands.
 

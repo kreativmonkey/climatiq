@@ -29,6 +29,11 @@
   };
   // Comfort limits and MPC temperatures are always in Celsius.
   const fromC = (v,unit) => number(v) == null ? null : unit === "°F" ? 32 + v * 1.8 : +v;
+  function reading(a,state) {
+    if (!state || ["unavailable","unknown"].includes(state.state)) return null;
+    return number(a.temperature_entity ? state.state : state.attributes?.current_temperature);
+  }
+  const deviceLabel = tr => tr("Device reading","Gerätefühler");
   function roomScale(hass,a) {
     const targetUnit = temperatureUnit(hass,a.climate_entity);
     const roomUnit = a.temperature_entity ? temperatureUnit(hass,a.temperature_entity) : targetUnit;
@@ -202,8 +207,6 @@
       $(".legend span").textContent = tr("History","Verlauf");
       $(".plan").textContent = tr("MPC plan","MPC-Plan");
       $(".band").textContent = tr("Comfort range","Komfortbereich");
-      this.svg.setAttribute("aria-label",tr("Room temperature, device setpoint and fan. Use arrow keys to inspect values.",
-        "Raumtemperatur, Gerätesollwert und Lüfter. Mit Pfeiltasten Werte ablesen."));
       const ids = new Set([power,today,outdoor,price].filter(Boolean));
       let active = 0, within = 0;
       for (const [i,r] of rooms.entries()) {
@@ -211,7 +214,7 @@
         for (const id of [r.entity, a.climate_entity, a.temperature_entity]) if (id) ids.add(id);
         const unit = device(states[a.climate_entity]);
         const mode = Object.hasOwn(modes,unit.mode) ? tr(...modes[unit.mode]) : tr("Unknown","Unbekannt");
-        const value = number(states[a.temperature_entity]?.state);
+        const value = reading(a,states[a.temperature_entity || a.climate_entity]);
         const {targetUnit,roomUnit,band:[low,high]} = roomScale(this._hass,a);
         const inside = value != null && low != null && high != null && value >= low && value <= high;
         if (inside) within++;
@@ -219,7 +222,7 @@
         const b = $(`[data-room="${i}"]`);
         b.setAttribute("aria-pressed", i === this.index);
         b.innerHTML = `<div class="between"><b>${escape(r.name)}</b><strong class="${inside?"":"alert"}">${format(value)} ${escape(roomUnit)}</strong></div>
-          <small>${escape(mode)}${unit.target != null ? ` · ${format(unit.target)} ${escape(targetUnit)}` : ""}
+          <small>${a.temperature_entity ? "" : deviceLabel(tr) + " · "}${escape(mode)}${unit.target != null ? ` · ${format(unit.target)} ${escape(targetUnit)}` : ""}
           ${unit.fan != null ? ` · ${format(unit.fan,0)} %` : unit.auto ? " · Auto" : ""}
           ${a.automation_state === "paused" ? tr(" · Paused"," · Pause") : ""}</small>`;
       }
@@ -227,9 +230,13 @@
       $("#status").textContent = `${active}/${rooms.length} ${tr("automatic","automatisch")} · ${within}/${rooms.length} ${tr("in range","im Komfortbereich")}`;
       const metric = (label,id,digits,unit) => `<div><small>${label}</small>
         <strong>${format(states[id]?.state,digits)} <span>${escape(states[id]?.attributes?.unit_of_measurement || unit)}</span></strong></div>`;
-      $(".metrics").innerHTML = metric(tr("Power","Leistung"),power,0,"W") + metric(tr("Today","Heute"),today,2,"kWh")
+      const powerDigits = states[power]?.attributes?.unit_of_measurement === "kW" ? 2 : 0;
+      $(".metrics").innerHTML = metric(tr("Power","Leistung"),power,powerDigits,"W") + metric(tr("Today","Heute"),today,2,"kWh")
         + metric(tr("Outdoors","Außen"),outdoor,1,temperatureUnit(this._hass,outdoor)) + metric(tr("Electricity price","Strompreis"),price,3,"€/kWh");
       const r = rooms[this.index], a = states[r.entity]?.attributes || {};
+      const tempLabel = a.temperature_entity ? tr("Room temperature","Raumtemperatur") : deviceLabel(tr);
+      this.svg.setAttribute("aria-label",tempLabel + tr(", device setpoint and fan. Use arrow keys to inspect values.",
+        ", Gerätesollwert und Lüfter. Mit Pfeiltasten Werte ablesen."));
       $("#room").textContent = r.name;
       const trip = a.occupancy_plan;
       const away = trip && ["away", "vacation"].includes(trip.mode);
@@ -255,7 +262,7 @@
           if (this.view?.entry === entry && this.isConnected) this.draw();
         });
       }
-      this.view = {a, plan, entry, now, states, display, roomUnit, targetUnit, band};
+      this.view = {a, plan, entry, now, states, display, roomUnit, targetUnit, band, tempLabel};
       this.draw();
     }
 
@@ -263,7 +270,7 @@
     draw() {
       const w = Math.round(this.svg?.getBoundingClientRect().width);
       if (!w || !this.view) return;
-      const {a, plan, entry, now, states, display, roomUnit, targetUnit, band} = this.view;
+      const {a, plan, entry, now, states, display, roomUnit, targetUnit, band, tempLabel} = this.view;
       const {format,tr,time,dateTime} = display;
       const left = 49, right = w - 9, start = now - this.hours * hour;
       const end = plan ? plan.rows.at(-1).end : now;
@@ -284,7 +291,8 @@
         if (points.length) points.push({...points.at(-1),t:now});
         return points;
       }
-      const temps = series(entry?.data?.[a.temperature_entity],states[a.temperature_entity],s => ({temp:number(s.state)}));
+      const source = a.temperature_entity || a.climate_entity;
+      const temps = series(entry?.data?.[source],states[source],s => ({temp:reading(a,s)}));
       const units = series(entry?.data?.[a.climate_entity],states[a.climate_entity],device);
       const rows = plan?.rows || [];
       const plannedTemps = plan ? [{t:now,temp:temps.at(-1)?.temp},...rows.map(r => ({t:r.end,temp:r.temp}))] : [];
@@ -325,7 +333,7 @@
         svg += '<g clip-path="url(#window)">' + path(past,false) + path(future,true) + '</g>';
         if (!temp && !values.length && current?.mode === "off") svg += text((left+right)/2,y0+height*.35,tr("Device off","Gerät aus"),"middle");
       }
-      plot("temp",tr("Room temperature","Raumtemperatur"),"var(--teal)",top,100,temps,plannedTemps);
+      plot("temp",tempLabel,"var(--teal)",top,100,temps,plannedTemps);
       plot("target",tr("Device setpoint","Gerätesollwert"),"var(--blue)",201,69,units,moves);
       plot("fan",tr("Fan speed","Lüfterstufe"),"var(--gold)",322,65,units,moves);
       const ticks = Math.max(2,Math.min(6,Math.floor((right-left)/75)));
@@ -363,7 +371,7 @@
         let temp = prev?.temp;
         if (future && next && temp != null && next.temp != null)
           temp += (next.temp-temp)*(t-prev.t)/(next.t-prev.t);
-        readout.textContent = `${future?"Plan · ":""}${time(t)} · ${tr("Room","Raum")} ${renderValue({temp},"temp")} · `
+        readout.textContent = `${future?"Plan · ":""}${time(t)} · ${a.temperature_entity ? tr("Room","Raum") : tempLabel} ${renderValue({temp},"temp")} · `
           + (unit?.mode === "off" ? tr("Device off","Gerät aus") : `${tr("Target","Soll")} ${renderValue(unit,"target")} · ${tr("Fan","Lüfter")} ${renderValue(unit,"fan")}`);
       };
       this.inspect(this.cursor == null ? null : x(this.cursor)/w);
