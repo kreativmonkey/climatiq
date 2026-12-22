@@ -21,6 +21,8 @@ from . import DOMAIN
 from .api import BackendError, control
 from .economic import economic_step_valid
 from .fan_control import FanControl
+from .selection import DeviceSelection
+from .selection_repairs import update_selection_issues
 from .quality import LAST_KNOWN_MAX_AGE_S
 from .mpc import PredictiveControl
 from .trip import settings as trip_settings
@@ -163,6 +165,27 @@ def _valid_restored(data):
         for entity, result in readback.items()
     ):
         return False
+    if (
+        "last_selection_stop" in data
+        and _timestamp(data["last_selection_stop"]) is None
+    ):
+        return False
+    attention = data.get("selection_attention", {})
+    if not isinstance(attention, dict) or any(
+        not _climate_id(entity)
+        or reason
+        not in ("unconfirmed_stop", "unconfirmed_restart", "changed_while_stopped")
+        for entity, reason in attention.items()
+    ):
+        return False
+    stopped = data.get("auto_stopped", {})
+    if not isinstance(stopped, dict) or any(
+        not _climate_id(entity)
+        or _timestamp(at) is None
+        or data["observed"].get(entity, [None])[0] != "off"
+        for entity, at in stopped.items()
+    ):
+        return False
     held = data.get("held", {})
     if not isinstance(held, dict) or any(
         entity not in data["paused"] or value is not True
@@ -202,6 +225,15 @@ def _valid_restored(data):
         and {"entity", "settings", "expires"} <= pending.keys()
         and _climate_id(pending["entity"])
         and _valid_settings(pending["settings"])
+        and (
+            "stop" not in pending
+            or (
+                pending["stop"] is True
+                and pending["settings"][0] == "off"
+                and data["observed"].get(pending["entity"], [None])[0] == "heat"
+                and "fan" not in pending
+            )
+        )
         and _timestamp(pending["expires"]) is not None
     )
 
@@ -342,7 +374,7 @@ def _extended_evidence(profile, direction):
     )
 
 
-def _safe_step(profile, command):
+def _safe_step(profile, command, *, predictive_start=False):
     before, after = command["from_c"], command["to_c"]
     low, high, step = (
         profile["device_min_c"],
@@ -371,7 +403,7 @@ def _safe_step(profile, command):
             max(16, low, midpoint) <= after <= min(30, high, profile["max_c"])
             and (after - low) % step == 0
             and after - step < midpoint
-            and _extended_evidence(profile, 1)
+            and (predictive_start or _extended_evidence(profile, 1))
         )
     if (
         profile["blocked"]
@@ -433,6 +465,8 @@ def fresh_temperature(hass, unit):
         valid = False
     return bool(
         valid
+        and not sensor.attributes.get("restored")
+        and not sensor.attributes.get("assumed_state")
         and sensor.attributes.get("unit_of_measurement") == "°C"
         and 0 <= (dt_util.utcnow() - sensor.last_reported).total_seconds() <= 300
     )
@@ -470,7 +504,7 @@ class SetpointGuard:
         self.supported = None
         self.sources = {}
         for unit in entry.data["units"]:
-            if not unit.get("setpoint_margin_c"):
+            if not (unit.get("setpoint_margin_c") or unit.get("setpoint_reduction_c")):
                 continue
             for key in ("climate", "temperature"):
                 if unit.get(key):
@@ -628,6 +662,7 @@ class NativeControl:
         self.manual_since = {}
         self.restoring = {}
         # A new controller instance has no continuous proof of ownership.
+        self.selection = DeviceSelection(self)
         self.fan = FanControl(self)
         self.mpc = (
             PredictiveControl(self) if entry.data.get("mpc_control") is True else None
@@ -637,6 +672,7 @@ class NativeControl:
         self.advance = None
         self.advance_pending = None
         self.boosts = {}
+        self._issued_temperature = None
         self.failed_since = {}
         self.heat_requests = {}
         self.revision = 0
@@ -665,6 +701,12 @@ class NativeControl:
             raise HomeAssistantError("Invalid controller state")
 
         pending = self.data["pending"]
+        if pending and (
+            pending.get("stop")
+            or pending["entity"] in self.data.get("auto_stopped", {})
+        ):
+            # A matching mode after downtime cannot identify who stopped it.
+            pending["expires"] = dt_util.utcnow().isoformat()
         if pending and pending["entity"] not in self.devices:
             self.data["pending"] = None
         owned = self.data.get("fan_owned")
@@ -680,7 +722,8 @@ class NativeControl:
             old = self.data["observed"].get(entity)
             current = _settings(self.hass.states.get(entity))
             if (
-                old
+                entity not in self.data.get("auto_stopped", {})
+                and old
                 and old[1] is not None
                 and (not pending or pending["entity"] != entity)
                 and (current is None or current[1] is None)
@@ -793,11 +836,33 @@ class NativeControl:
                 self.advance_pending = None
             elif expired or not expected or settings is None or settings != old:
                 self.advance_pending = None
-        if settings is None and not expired:
+        stopping = expected and pending.get("stop")
+        restarting = expected and entity in self.data.get("auto_stopped", {})
+        if not expired and (
+            settings is None
+            or (
+                (stopping or entity in self.data.get("auto_stopped", {}))
+                and settings[0] == "off"
+                and settings[1] is None
+                and (not stopping or settings[2] in (None, pending["settings"][2]))
+            )
+        ):
             self.boosts.pop(entity, None)
             return False
         fan_command = expected and "fan" in pending
-        acknowledged = expected and not expired and settings == pending["settings"]
+        acknowledged = (
+            expected
+            and not expired
+            and (
+                settings == pending["settings"]
+                or (
+                    stopping
+                    and settings
+                    and settings[:2] == pending["settings"][:2]
+                    and settings[2] is None
+                )
+            )
+        )
         if expired or acknowledged or (settings is not None and settings != old):
             self.fan.observe(
                 entity, settings, pending if expected else None, acknowledged, now
@@ -807,7 +872,7 @@ class NativeControl:
             and not fan_command
             and (expired or settings != old or settings == pending["settings"])
         ):
-            confirmed = not expired and settings == pending["settings"]
+            confirmed = acknowledged
             self.data.setdefault("readback", {})[entity] = {
                 "requested_c": pending["settings"][1],
                 "observed_c": settings[1] if settings else None,
@@ -818,6 +883,12 @@ class NativeControl:
                 else "changed",
                 "at": now.isoformat(),
             }
+            if stopping:
+                self.data["readback"][entity].update(
+                    requested_mode="off",
+                    observed_mode=settings[0] if settings else None,
+                    reason=pending.get("reason"),
+                )
             if confirmed and "room_report_at" in pending:
                 self.data["readback"][entity]["room_report_at"] = pending[
                     "room_report_at"
@@ -830,16 +901,20 @@ class NativeControl:
                     settings[1] if settings else None,
                 )
             record = self.data["readback"][entity]
-            self.readback_event = {
-                "unit": self.devices.index(entity) + 1,
-                "action": "prepare_heat"
-                if pending["settings"][0] == "off"
-                else "start_heat"
-                if old and old[0] == "off"
-                else "setpoint",
-                **{k: record[k] for k in ("result", "requested_c", "observed_c")},
-            }
-        if expected and not expired and settings == pending["settings"]:
+            self.readback_event = (
+                None
+                if stopping
+                else {
+                    "unit": self.devices.index(entity) + 1,
+                    "action": "prepare_heat"
+                    if pending["settings"][0] == "off"
+                    else "start_heat"
+                    if old and old[0] == "off"
+                    else "setpoint",
+                    **{k: record[k] for k in ("result", "requested_c", "observed_c")},
+                }
+            )
+        if acknowledged:
             # Only unwind acknowledged increases made in this session. A
             # user's already elevated starting target is the immutable floor.
             if fan_command:
@@ -848,6 +923,7 @@ class NativeControl:
                     self.boosts[entity] = (self.boosts[entity][0], settings.copy())
             elif (
                 self.running
+                and pending is self._issued_temperature
                 and old
                 and settings[0] == old[0] == "heat"
                 and _finite(old[1])
@@ -863,18 +939,41 @@ class NativeControl:
                 self.boosts.pop(entity, None)
             # Some integrations ignore hvac_mode on set_temperature. Only
             # prepare a second call after the setpoint is echoed while off.
-            if settings[0] == "off" and self.running:
+            if stopping and self.running:
+                self.data.setdefault("auto_stopped", {})[entity] = now.isoformat()
+                self.data["last_selection_stop"] = now.isoformat()
+            elif settings[0] == "heat":
+                self.data.get("selection_attention", {}).pop(entity, None)
+                self.data.get("auto_stopped", {}).pop(entity, None)
+            elif settings[0] == "off" and self.running:
                 self.prepared = (entity, settings, now + READBACK)
             self.data["pending"] = None
         elif expired or (old is not None and settings != old):
+            if stopping or restarting:
+                self.data.setdefault("selection_attention", {})[entity] = (
+                    "unconfirmed_stop" if stopping else "unconfirmed_restart"
+                )
+            elif (
+                entity in self.data.get("auto_stopped", {})
+                and settings
+                and settings[0] == "off"
+            ):
+                # A changed target or fan can be a handover. Never infer
+                # permission to restart from it, but surface the lost recovery.
+                self.data.setdefault("selection_attention", {})[entity] = (
+                    "changed_while_stopped"
+                )
+            elif settings and settings[0] == "heat" and settings[1] is not None:
+                self.data.get("selection_attention", {}).pop(entity, None)
             self.cancel_heat(entity)
+            self.data.get("auto_stopped", {}).pop(entity, None)
             self.manual_since[entity] = now
             self.boosts.pop(entity, None)
             self.prepared = None
             self.data["paused"][entity] = (now + HANDOVER).isoformat()
             if entity in self.entry.data.get("automatic_heat", []):
                 if (settings and settings[0] == "off") or (
-                    expected and old and old[0] == "off"
+                    expected and old and (old[0] == "off" or stopping)
                 ):
                     # The timestamp identifies this pause for compare-and-resume.
                     # Manual off or an unconfirmed start never expires on a timer.
@@ -901,6 +1000,8 @@ class NativeControl:
             self.online = False
             raise
         self.persistence_ok = True
+        if "auto_stopped" in self.data or "selection_attention" in self.data:
+            update_selection_issues(self.hass, self.entry, self.data)
 
     def _paused(self, entity):
         until = self.data["paused"].get(entity)
@@ -1028,11 +1129,14 @@ class NativeControl:
                     "Manual pause changed or device unavailable"
                 )
             held = self.data.get("held", {}).pop(entity, None)
+            attention = self.data.get("selection_attention", {}).pop(entity, None)
             del self.data["paused"][entity]
             self.revision += 1
             try:
                 await self._save()
             except Exception:
+                if attention:
+                    self.data["selection_attention"][entity] = attention
                 if held:
                     self.data["held"][entity] = True
                 self.data["paused"][entity] = until
@@ -1229,6 +1333,8 @@ class NativeControl:
             if any(changes):
                 await self._save()
             _permit_starts(self.hass, self.entry.data, profiles)
+            if self.selection.observe(profiles, outdoor, now):
+                await self._save()
             self.allowed = {
                 entity
                 for i, entity in enumerate(self.devices)
@@ -1370,6 +1476,44 @@ class NativeControl:
                 command = requested
                 index = command["index"]
                 rollback = economic = False
+            device_offer = None
+            if (
+                command is None
+                and not rollbacks
+                and not self.heat_requests
+                and (not waiting or continuation)
+                and not self.data.get("fan_owned")
+                and not self.advance
+                and not self.advance_pending
+                and not any(u.get("economic_step") for u in units)
+            ):
+                device_offer = self.selection.choose(units, dt_util.utcnow())
+                if device_offer:
+                    index = device_offer["index"]
+                    entity = self.devices[index]
+                    if (
+                        units[index]["blocked"]
+                        or entity not in self.entry.data.get("automatic_selection", [])
+                        or entity not in self.entry.data.get("automatic_heat", [])
+                        or device_offer["from_c"] != units[index]["setpoint_c"]
+                        or device_offer.get("hvac_mode") not in ("heat", "off")
+                        or (
+                            device_offer["hvac_mode"] == "heat"
+                            and (
+                                entity not in self.data.get("auto_stopped", {})
+                                or units[index]["mode"] != "off"
+                                or not _safe_step(
+                                    units[index], device_offer, predictive_start=True
+                                )
+                            )
+                        )
+                        or (continuation and continuation != entity)
+                    ):
+                        self.selection.diagnostics[entity] = "blocked"
+                        device_offer = None
+                    else:
+                        command = device_offer
+                        rollback = economic = False
             selection = None
             if self.mpc:
                 priority = bool(
@@ -1392,7 +1536,7 @@ class NativeControl:
                     self.mpc.diagnostics["status"] = "stale"
                     self.mpc.forecast = {}
                     return
-            if selection is not None:
+            if selection is not None and device_offer is None:
                 index, change, label = selection
                 self.fan.diagnostics = (
                     {
@@ -1436,7 +1580,7 @@ class NativeControl:
                     "to_c": change["setpoint_c"],
                 }
                 rollback = economic = False
-            elif await self.fan.cycle(
+            elif not device_offer and await self.fan.cycle(
                 profiles,
                 now,
                 snapshot,
@@ -1471,7 +1615,16 @@ class NativeControl:
                     self.cancel_heat(entity)
                 return
             self.prepared = None
-            if switch:
+            stopping = command is device_offer and command.get("hvac_mode") == "off"
+            if stopping:
+                if (
+                    settings[0] != "heat"
+                    or settings[1] != command["from_c"]
+                    or command["to_c"] != settings[1]
+                ):
+                    return
+                settings[0] = "off"
+            elif switch:
                 settings[0] = "heat"
             settings[1] = command["to_c"]
             issued = dt_util.utcnow()
@@ -1480,6 +1633,9 @@ class NativeControl:
                 "settings": settings,
                 "expires": (issued + READBACK).isoformat(),
             }
+            if stopping:
+                self.data["pending"]["stop"] = True
+                self.data["pending"]["reason"] = self.selection.diagnostics.get(entity)
             # The input snapshot is checked again after saving the intent.
             # A report arriving later while awaiting the device is still unused.
             source = self.hass.states.get(self.units[index]["temperature"])
@@ -1506,6 +1662,16 @@ class NativeControl:
                 or not self._compatible()
                 or self._paused(entity)
                 or dt_util.utcnow() - now > timedelta(seconds=10)
+                or (
+                    device_offer
+                    and (
+                        self.heat_requests
+                        or entity not in self.entry.data.get("automatic_selection", [])
+                        or entity not in self.entry.data.get("automatic_heat", [])
+                        or self.selection.choose(units, dt_util.utcnow())
+                        != device_offer
+                    )
+                )
                 or (command is requested and not self.heat_requested(entity))
             ):
                 self.online = False
@@ -1523,6 +1689,8 @@ class NativeControl:
                 )
             elif switch or command["to_c"] > command["from_c"]:
                 self.cancel_heat(entity)
+            # A restored command can match a manual setting after reload.
+            self._issued_temperature = self.data["pending"]
             if economic:
                 self.economic_status[entity] = "requested_" + action
                 if action == "advance":
@@ -1530,9 +1698,9 @@ class NativeControl:
             try:
                 await self.hass.services.async_call(
                     "climate",
-                    "set_hvac_mode" if switch else "set_temperature",
-                    {"entity_id": entity, "hvac_mode": "heat"}
-                    if switch
+                    "set_hvac_mode" if switch or stopping else "set_temperature",
+                    {"entity_id": entity, "hvac_mode": settings[0]}
+                    if switch or stopping
                     else {"entity_id": entity, "temperature": command["to_c"]},
                     blocking=True,
                 )

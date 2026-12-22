@@ -10,7 +10,7 @@ Set a comfort range for each room. See how warm it is by the sofa, adjust the in
 - **You're in control.** Manual setpoint and fan changes pause heating control for 30 minutes. Switching a unit off manually prevents automatic restarts until you return control.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
 
-**Experimental · Integration 0.18.0 · App 0.9.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
+**Experimental · Integration 0.22.0 · App 0.9.0** &nbsp; Setup starts without automatic commands. Use **Shadow control** to observe the real heating planner with the card controls locked.
 
 [Feature overview](#feature-overview) · [Get started](#get-started) · [Try heating control](#try-heating-control)
 
@@ -54,7 +54,7 @@ Select **ClimatIQ · Flow** in the visual editor. The centre shows the outdoor t
 
 Tap the outdoor unit for system details or any indoor unit for its room dialog. Orange dots move toward rooms reporting heating. Blue dots reverse direction during reported cooling. A mode alone does not establish a heat flow. The markers show direction only. Motion respects reduced-motion preferences and can be turned off in the editor.
 
-**Too cold right now?** Tap **Too cold** in the room dialog. With native control active, a direct tap asks for one heating step or an authorized start, even inside the comfort range. A fresh room reading, room and device limits, manual pauses, other rooms' comfort needs and the 15-minute system interval still apply. The request expires after 18 minutes at most or on reload. **Comfortable**, **Too warm** or removing that vote cancels a pending request. Commands already sent remain in effect. ClimatIQ does not automatically switch the unit off.
+**Too cold right now?** Tap **Too cold** in the room dialog. With native control active, a direct tap asks for one heating step or an authorized start, even inside the comfort range. A fresh room reading, room and device limits, manual pauses, other rooms' comfort needs and the 15-minute system interval still apply. The request expires after 18 minutes at most or on reload. **Comfortable**, **Too warm** or removing that vote cancels a pending request. Commands already sent remain in effect. Automatic stops require a separate device selection permission.
 
 After you raise or lower the setpoint, you can confirm “Too cold” or “Too warm” as a separate feedback action. Confirming this reason records a vote only. Shadow mode keeps feedback available and disables device controls.
 
@@ -166,7 +166,6 @@ See [the portable heating core](docs/HEATING_CORE.md) for running the JSON plann
 | --- | --- |
 | Heating schedules | Optimize longer sequences of heating and recovery across multiple active indoor units. |
 | Adaptive comfort and schedules | Learn time-of-day preferences and plan recovery after night setbacks within user limits. |
-| Equipment control | Coordinate automatic shutoff and indoor unit selection. |
 
 ## How much electricity does heating take?
 
@@ -222,6 +221,8 @@ The **room comfort range** describes how warm you want the room to feel. The **d
 
 An indoor unit near the ceiling can read warmer than a room sensor. A room below 21.5 °C may still need heat when the unit is set to 23 °C. With a comfort band of 21.5–22.5 °C, **Additional device setpoint range** of 1 K allows a single 0.5 K step to 23.5 °C. The upper room comfort limit stays at 22.5 °C. The same range applies below the lower limit when the room is too warm.
 
+To allow lower targets without authorizing extra heat, set **Additional device setpoint reduction**. For a room range of 21–23 °C, a 1 K reduction allows a device target down to 20 °C. The room still needs to stay above 21 °C. The larger of the two allowances applies in the downward direction. Both default to zero.
+
 Update the app first. Under **Reconfigure**, choose a separate room sensor and set the optional range per indoor unit in 0.5 K increments from 0 to 3 K. Zero keeps the original limits. Start with **Shadow control** and review the room history before enabling any device commands. This setting also applies if you later switch to native control.
 
 ClimatIQ requires 15 minutes of stable device settings. With frequent reports, it also checks for at least five minutes outside the same comfort limit with no recovery trend. The rule for sensors that report on change is described below. It checks the device grid, hardware limits and the 16–30 °C envelope on every step. An older app keeps the original behavior. The room sensor exposes the configured range, the range used for that decision and the reason as `configured_setpoint_margin_c`, `effective_setpoint_margin_c` and `setpoint_margin_status`.
@@ -246,7 +247,7 @@ In the learning options, **adaptive range** can restrict the additional range fu
 
 ## Compare the planner with your current controller
 
-Select **Shadow control** during setup or reconfiguration. Leave native heating control off. The integration requests the same heating decision as native control every 30 seconds. It never dispatches that decision or opens a manual pause. The room card disables temperature adjustments and hand-back. Comfort feedback stays available.
+Select **Shadow control** during setup or reconfiguration. Leave native heating control off. The integration requests an app decision every 30 seconds. Local automatic device selection runs only in Native mode. It never dispatches that decision or opens a manual pause. The room card disables temperature adjustments and hand-back. Comfort feedback stays available.
 
 Use the room sensor's history to compare the actual setpoint (`shadow_observed_c`) with a proposed change (`shadow_setpoint_c`, signed difference in `shadow_step_c`). `control_step_c` shows the configured resolution. Proposals are independent snapshots. They can repeat while waiting for the actual room conditions to change. Shadow mode does not simulate device acknowledgements, manual overrides or cooldowns. A proposal is not evidence of energy savings.
 
@@ -262,7 +263,17 @@ Start by checking the readings and recording comfort feedback. Home Assistant ke
 4. Disable all other writers. Choose **Native**, review the device list, start permissions and enable signal, then confirm. ClimatIQ blocks heating if a unit is cooling or has an unknown operating mode. It cannot detect every third-party automation.
 5. Check the first readback. To stop, switch back to **Shadow** before restoring the previous controller. This clears start permissions and leaves the current device settings in place.
 
-ClimatIQ selects one adjustment per outdoor unit every 15 minutes at most. An automatic start needs at least five minutes of sustained cold without recovery. An explicit cold request supplies the demand directly. If needed, Home Assistant first sets a target near the middle of the comfort band while the unit is off. Only a matching readback and renewed demand permit the second call to switch to Heat. A shared room sensor cannot start another unit while one using that sensor is heating. ClimatIQ does not switch units off automatically. Devices that cannot confirm a setpoint while off may need a manual start.
+ClimatIQ selects one adjustment per outdoor unit every 15 minutes at most. An automatic start needs at least five minutes of sustained cold without recovery. An explicit cold request supplies the demand directly. If needed, Home Assistant first sets a target near the middle of the comfort band while the unit is off. Only a matching readback and renewed demand permit the second call to switch to Heat. A shared room sensor cannot start another unit while one using that sensor is heating. Devices that cannot confirm a setpoint while off may need a manual start.
+
+### Automatic device selection
+
+On the final **Native** confirmation screen, select the indoor units that ClimatIQ may stop and restart. Only units with heating start permission are eligible. The selection starts empty, including after an upgrade. Use devices that report the target while off and can acknowledge a new target before switching to Heat.
+
+- **Persistent overheating.** ClimatIQ prioritizes authorized target reductions. After at least 30 minutes in Heat, it may switch a unit off if the room stays above its range, a further reduction would exceed the configured limits and the other rooms have sufficient reserve.
+- **Learning trials.** With recent outdoor temperature and whole-system power readings, ClimatIQ can try one fewer heating unit within the comfort range. This can include the last active unit when the building model needs cooling observations and all rooms have extra reserve. Confirmed off periods let the model learn heat loss. Comparable operating periods also inform later selection. This cannot prove energy savings.
+- **Recovery.** After a confirmed automatic stop, falling temperature near the lower limit can trigger a restart before the room gets cold. A manual off takes precedence. Check **Settings → Repairs** for unconfirmed changes or revoked permissions. Returning to Shadow leaves devices in their current mode.
+
+A room sensor exposes the proposed action in `selection_proposal`, the result in `last_readback` and the confirmed stop time in `auto_stopped_at`. See the [operating limits](docs/ac/INTEGRATION.md#automatische-ger%C3%A4teauswahl) for the observation windows and guard conditions.
 
 ### Follow the planner
 

@@ -1,5 +1,11 @@
 {
   "title": "ClimatIQ",
+  "issues": {
+    "device_selection_attention": {
+      "title": "Automatische Geräteauswahl prüfen",
+      "description": "Prüfe in Home Assistant den Heizmodus für {devices}. Nach dem Abschalten hat sich eine Einstellung oder Freigabe geändert oder ein Schaltbefehl blieb unbestätigt. Schalte bei Bedarf von Hand auf Heizen."
+    }
+  },
   "config": {
     "step": {
       "user": {
@@ -59,12 +65,14 @@
           "step_override_c": "Sollwert-Schrittweite des Geräts",
           "humidity": "Relative Raumfeuchte (optional)",
           "setpoint_margin_c": "Zusätzlicher Gerätesollwertbereich (K, optional)",
+          "setpoint_reduction_c": "Zusätzliche Absenkung des Gerätesollwerts (K, optional)",
           "local_ventilation_flow": "Dezentrale Lüftung · Volumenstrom",
           "local_supply_temperature": "Dezentrale Lüftung · Zuluft",
           "local_extract_temperature": "Dezentrale Lüftung · Abluft"
         },
         "data_description": {
           "setpoint_margin_c": "0 deaktiviert diese Option. Mit externem Raumfühler darf der Gerätesollwert eines bereits heizenden Geräts um diesen Betrag über der oberen oder unter der unteren Komfortgrenze liegen. Die Raum-Komfortgrenzen ändern sich nicht; Geräteraster und harte Grenzen von 16–30 °C gelten weiterhin. Benötigt ClimatIQ App ≥0.4.0.",
+          "setpoint_reduction_c": "Mit externem Raumfühler darf ClimatIQ den Gerätesollwert bis zu diesem Betrag unter die untere Komfortgrenze senken. Für die Absenkung gilt der größere Wert aus den beiden Freigaben. Die Komfortgrenzen bleiben gleich. 0 deaktiviert diese zusätzliche Freigabe. Benötigt ClimatIQ App ≥0.4.0.",
           "local_ventilation_flow": "Optional je Raumfühler einmal. Für ein dezentrales Gerät mit Zulufttemperatur. Ohne Abluftfühler dient die Raumtemperatur als Näherung."
         }
       },
@@ -120,8 +128,12 @@
       },
       "native_confirm": {
         "title": "Native Heizregelung ausdrücklich freigeben",
-        "description": "ClimatIQ darf Heizsollwerte für {climates} ändern. Automatischer Heizstart ist nur für diese Geräte freigegeben – {starts}. Freigabesignal – {enable}. Sperre zuerst alle anderen Regler und Automationen dieser Geräte.",
+        "description": "ClimatIQ darf Heizsollwerte für {climates} ändern. Automatischer Heizstart ist nur für diese Geräte freigegeben – {starts}. Freigabesignal – {enable}. Sperre zuerst alle anderen Regler und Automationen dieser Geräte. Beim Entzug der Freigabe bleiben automatisch ausgeschaltete Geräte aus. Schalte sie bei Bedarf manuell wieder ein.",
+        "data_description": {
+          "automatic_selection": "Bei anhaltender Überwärmung oder für Lernversuche im Komfortbereich darf ClimatIQ auch das letzte heizende Gerät ausschalten. Es misst Abkühlung und Verbrauch und darf vor dem Unterschreiten der Untergrenze wieder heizen. Nur für Geräte mit freigegebenem Heizstart. Manuelles Ausschalten hat Vorrang und sperrt den Wiederstart bis zur Rückgabe."
+        },
         "data": {
+          "automatic_selection": "Automatische Geräteauswahl (optional)",
           "confirm_other_controllers_disabled": "Ich habe alle anderen Regler für diese Geräte deaktiviert und gebe die native Heizregelung frei."
         }
       },
@@ -134,7 +146,7 @@
       },
       "control_mode": {
         "title": "Steuerungsmodus wechseln",
-        "description": "Alle vorhandenen Raumzuordnungen bleiben erhalten. Shadow berechnet nur Vorschläge. Native steuert die Geräte nach zusätzlicher Bestätigung. Bestehende Handpausen werden nicht aufgehoben. Beim Rückwechsel zu Shadow werden Startfreigaben entfernt.",
+        "description": "Alle vorhandenen Raumzuordnungen bleiben erhalten. Shadow berechnet nur Vorschläge. Native steuert die Geräte nach zusätzlicher Bestätigung. Bestehende Handpausen werden nicht aufgehoben. Beim Rückwechsel zu Shadow werden Startfreigaben entfernt. Beim Entzug der Freigabe bleiben automatisch ausgeschaltete Geräte aus. Schalte sie bei Bedarf manuell wieder ein.",
         "data": {
           "mode": "Steuerungsmodus",
           "automatic_heat": "Automatischer Heizstart (optional)",
@@ -203,7 +215,7 @@
       "shadow_controller_conflict": "Schattenbetrieb und native Regelung können nicht gleichzeitig aktiv sein.",
       "invalid_step_override": "Wähle Auto oder 1 °C.",
       "invalid_setpoint_margin": "Gib eine endliche Zahl von 0 bis 3 K in Schritten von 0,5 K ein.",
-      "setpoint_margin_requires_sensor": "Ein positiver Gerätesollwert-Zuschlag benötigt einen externen Raumtemperatursensor. Wähle einen Sensor oder setze den Wert auf 0.",
+      "setpoint_margin_requires_sensor": "Eine positive Freigabe für den Gerätesollwert benötigt einen externen Raumtemperatursensor. Wähle einen Sensor oder setze den Wert auf 0.",
       "invalid_control_grid": "Das Gerät muss gültige Temperaturgrenzen und eine gemeldete Schrittweite von 0,5 oder 1 °C haben. Das wirksame Raster muss am Geräteminimum beginnen, dort ausgerichtet sein und mindestens einen vollständigen Schritt zulassen. Für 1 °C muss das Minimum ein ganzer Celsiusgrad sein.",
       "invalid_energy_sensor": "Wähle einen Energiezähler der Geräteklasse Energie. Bei verfügbarem Messwert sind Wh, kWh oder MWh und die Zustandsklasse total oder total_increasing erforderlich.",
       "invalid_power_sensor": "Wähle einen Sensor der Geräteklasse Leistung. Bei verfügbarem Messwert muss die Einheit W, kW oder MW sein.",
@@ -215,6 +227,7 @@
       "native_controller_conflict": "Eine andere Steuerung ({controller}) verwaltet diese Geräte noch. Zuerst über deren Wartungs-/Freigabeweg sperren und erneut bestätigen.",
       "invalid_control_mode": "Wähle Shadow oder Native.",
       "mode_confirmation_required": "Bestätige den Moduswechsel ausdrücklich.",
+      "invalid_automatic_selection": "Wähle jedes Gerät mit Freigabe für den automatischen Heizstart höchstens einmal.",
       "invalid_automatic_heat": "Wähle jedes vorhandene, verfügbare Gerät höchstens einmal. Erforderlich sind die Modi Heizen und Aus. Offene Pausen, Ausschlüsse und unbestätigte Geräte verhindern die Auswahl.",
       "heat_start_not_supported": "Der automatische Heizstart ist für diese App nicht verfügbar oder die App ist nicht erreichbar. Liste leeren oder App prüfen.",
       "invalid_control_enable": "Wähle einen vorhandenen input_boolean oder binary_sensor.",

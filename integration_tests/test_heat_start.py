@@ -44,7 +44,7 @@ async def heat_plant(hass, enable_custom_integrations, request):
 
     hass.services.async_register("climate", "set_temperature", set_temperature)
     hass.services.async_register("climate", "set_hvac_mode", set_temperature)
-    hass.states.async_set(CLIMATE, "off", attrs)
+    hass.states.async_set(CLIMATE, options.get("initial_mode", "off"), attrs)
     hass.states.async_set(ROOM, "20", ROOM_ATTRS)
     unit = {
         "climate": CLIMATE,
@@ -69,6 +69,18 @@ async def heat_plant(hass, enable_custom_integrations, request):
         "shadow_control": options.get("shadow", False),
         "units": units,
     }
+    for key in ("adaptive_range", "mpc_control"):
+        if key in options:
+            data[key] = options[key]
+    if options.get("selection"):
+        data["automatic_selection"] = [CLIMATE]
+    if options.get("measured_selection"):
+        data.update(
+            power_sensor="sensor.selection_power",
+            outdoor_temperature="sensor.selection_outdoor",
+        )
+        for room in (ROOM, "sensor.other_heat_room"):
+            hass.states.async_set(room, "22.9", ROOM_ATTRS)
     # Omission separately exercises the backward-compatible default [].
     if options.get("permission", True) is not None:
         data["automatic_heat"] = options.get("permission", [CLIMATE])
@@ -708,3 +720,450 @@ async def test_expired_preparation_cannot_restart_a_feedback_request(
     freezer.tick(timedelta(minutes=16))
     await set_feedback_room(hass, entry)
     assert writes == [temperature_write()]
+
+
+@pytest.mark.parametrize(
+    "heat_plant",
+    [{"selection": True, "initial_mode": "heat", "attrs": {"fan_mode": "low"}}],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "changed", [{"temperature": 21}, {"fan_mode": "high"}, {"fan_mode": None}]
+)
+async def test_selected_stop_requires_exact_echo(hass, heat_plant, changed):
+    from homeassistant.helpers import issue_registry as ir
+
+    entry, writes, _, _, override = heat_plant
+    controller = entry.runtime_data.native
+    offer = {"index": 0, "from_c": 20, "to_c": 20, "hvac_mode": "off"}
+    override["command"] = None
+    with patch.object(controller.selection, "choose", return_value=offer):
+        await refresh(hass, entry)
+    assert writes == [("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})]
+    assert not controller.data.get("auto_stopped")
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, "fan_mode": "low"})
+    await hass.async_block_till_done()
+    assert CLIMATE in controller.data["auto_stopped"]
+    assert controller.prepared is None
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, "fan_mode": "low", **changed})
+    await hass.async_block_till_done()
+    assert CLIMATE not in controller.data["auto_stopped"]
+    assert controller.data["held"][CLIMATE]
+    assert controller.data["selection_attention"][CLIMATE] == "changed_while_stopped"
+    assert ir.async_get(hass).async_get_issue(
+        "climatiq", f"device_selection_{entry.entry_id}"
+    )
+
+
+@pytest.mark.parametrize(
+    "heat_plant", [{"selection": True, "initial_mode": "heat"}], indirect=True
+)
+async def test_selected_stop_revalidated_after_save(hass, heat_plant):
+    entry, writes, _, _, override = heat_plant
+    controller = entry.runtime_data.native
+    offer = {"index": 0, "from_c": 20, "to_c": 20, "hvac_mode": "off"}
+    override["command"] = None
+    with patch.object(controller.selection, "choose", side_effect=[offer, None]):
+        await refresh(hass, entry)
+    assert not writes
+    assert controller.data["pending"] is None
+    assert controller.data["next_at"] is None
+
+
+@pytest.mark.parametrize(
+    "heat_plant", [{"selection": True, "initial_mode": "heat"}], indirect=True
+)
+async def test_pending_selected_stop_does_not_claim_echo_after_reload(hass, heat_plant):
+    entry, writes, _, _, override = heat_plant
+    offer = {"index": 0, "from_c": 20, "to_c": 20, "hvac_mode": "off"}
+    override["command"] = None
+    with patch.object(
+        entry.runtime_data.native.selection, "choose", return_value=offer
+    ):
+        await refresh(hass, entry)
+    assert len(writes) == 1
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    hass.states.async_set(CLIMATE, "off", ATTRS)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    controller = entry.runtime_data.native
+    assert not controller.data.get("auto_stopped")
+    assert controller.data["held"][CLIMATE]
+    assert controller.prepared is None
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize(
+    "heat_plant", [{"selection": True, "initial_mode": "heat"}], indirect=True
+)
+async def test_selected_restart_prepares_then_switches(hass, heat_plant, freezer):
+    entry, writes, _, responses, _ = heat_plant
+    controller = entry.runtime_data.native
+    freezer.tick(timedelta(minutes=31))
+    await set_feedback_room(hass, entry, "23.3")
+    freezer.tick(timedelta(minutes=3))
+    await set_feedback_room(hass, entry, "23.4")
+    assert not writes
+    freezer.tick(timedelta(minutes=3))
+    await set_feedback_room(hass, entry, "23.5")
+    assert writes == [("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})]
+    hass.states.async_set(CLIMATE, "off", ATTRS)
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(minutes=16))
+    await set_feedback_room(hass, entry, "21.9")
+    freezer.tick(timedelta(minutes=3))
+    await set_feedback_room(hass, entry, "21.8")
+    freezer.tick(timedelta(minutes=3))
+    await set_feedback_room(hass, entry, "21.7")
+    assert writes[1:] == [temperature_write()]
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, "temperature": 22.5})
+    await hass.async_block_till_done()
+    assert CLIMATE in controller.data["auto_stopped"]
+    await refresh(hass, entry)
+    assert writes[2:] == [mode_write()]
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 22.5})
+    await hass.async_block_till_done()
+    assert CLIMATE not in controller.data["auto_stopped"]
+    assert all(r["command"] is None for r in responses)
+
+
+@pytest.mark.parametrize(
+    ("heat_plant", "veto"),
+    [
+        ({"initial_mode": "heat"}, "disabled"),
+        ({"initial_mode": "heat", "selection": True}, "peak"),
+        ({"initial_mode": "heat", "selection": True}, "manual"),
+        ({"initial_mode": "heat", "selection": True}, "quality"),
+        ({"initial_mode": "heat", "selection": True, "other_mode": "off"}, "cold_peer"),
+    ],
+    indirect=["heat_plant"],
+)
+async def test_selection_stop_veto(hass, heat_plant, freezer, veto):
+    entry, writes, *_ = heat_plant
+    freezer.tick(timedelta(minutes=31))
+    if veto == "manual":
+        hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 20.5})
+        await hass.async_block_till_done()
+    for i in range(3):
+        if i:
+            freezer.tick(timedelta(minutes=3))
+        if veto == "cold_peer":
+            hass.states.async_set("sensor.other_heat_room", "20.5", ROOM_ATTRS)
+        attrs = (
+            {**ROOM_ATTRS, "assumed_state": True} if veto == "quality" else ROOM_ATTRS
+        )
+        temp = "22.8" if veto == "peak" and i < 2 else str(23.3 + i / 10)
+        hass.states.async_set(ROOM, temp, attrs)
+        await refresh(hass, entry)
+    assert writes == []
+
+
+@pytest.mark.parametrize(
+    "heat_plant",
+    [
+        {
+            "selection": True,
+            "measured_selection": True,
+            "initial_mode": "heat",
+            "other_mode": "heat",
+            "attrs": {"temperature": 21.5},
+            "unit": {"max_c": 24},
+            "permission": [],
+        }
+    ],
+    indirect=True,
+)
+async def test_selected_trial_learns_paired_combinations_from_live_meter(
+    hass, heat_plant, freezer
+):
+    entry, writes, _, _, _ = heat_plant
+    controller = entry.runtime_data.native
+    selection = controller.selection
+    power = "sensor.selection_power"
+    outdoor = "sensor.selection_outdoor"
+    other_room = "sensor.other_heat_room"
+
+    def building_rooms():
+        return entry.runtime_data.habitat.state["homes"]
+
+    async def sample(watts=None, room_c=22.9):
+        freezer.tick(timedelta(seconds=30))
+        hass.states.async_set(ROOM, f"{room_c:.4f}", ROOM_ATTRS)
+        hass.states.async_set(other_room, "22.9", ROOM_ATTRS)
+        hass.states.async_set(outdoor, "9.2", ROOM_ATTRS)
+        if watts is not None:
+            hass.states.async_set(
+                power, str(watts), {"device_class": "power", "unit_of_measurement": "W"}
+            )
+        await refresh(hass, entry)
+
+    for _ in range(63):
+        await sample(600)
+    key = selection.key
+    baseline = selection.history.lookup(
+        controller.data["selection"], dt_util.utcnow().timestamp(), key, 2
+    )
+    assert baseline[3].minutes == 30
+    assert baseline[3].watts == pytest.approx(600)
+    assert writes == []
+    assert entry.data["automatic_heat"] == []
+    assert building_rooms()[ROOM]["passive"] == 0
+    assert building_rooms()[other_room]["passive"] == 0
+
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "automatic_heat": [CLIMATE]}
+    )
+    # Keep the next refresh outside the meter freshness window.
+    for _ in range(3):
+        freezer.tick(timedelta(seconds=30))
+    await sample()
+    assert writes == []
+    assert selection.key is None
+
+    await sample(600)
+    assert selection.diagnostics[CLIMATE] == "thermal_trial"
+    expected_stop = ("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})
+    assert writes == [expected_stop]
+    assert CLIMATE not in controller.data.get("auto_stopped", {})
+    assert hass.states.get(CLIMATE).state == "heat"
+    assert building_rooms()[ROOM]["passive"] == 0
+    loss_before_stop = building_rooms()[ROOM]["loss"]
+
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, "temperature": 21.5})
+    await hass.async_block_till_done()
+    assert CLIMATE in controller.data["auto_stopped"]
+    assert hass.states.get(OTHER).state == "heat"
+    for index in range(61):
+        await sample(360, room_c=22.9 - index * 0.1 / 60)
+    assert selection.key == key
+    paired = selection.history.lookup(
+        controller.data["selection"], dt_util.utcnow().timestamp(), key, 2
+    )
+    assert paired[2].minutes == paired[3].minutes == 30
+    assert paired[2].watts == pytest.approx(360)
+    assert paired[3].watts == pytest.approx(600)
+    assert paired[2].rates == pytest.approx((-0.2, 0), abs=0.005)
+    assert building_rooms()[ROOM]["passive"] > 0
+    assert building_rooms()[ROOM]["loss"] < loss_before_stop
+    assert hass.states.get(OTHER).state == "heat"
+    assert building_rooms()[other_room]["passive"] == 0
+
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, "temperature": 22})
+    await hass.async_block_till_done()
+    assert CLIMATE not in controller.data["auto_stopped"]
+    assert controller.data["held"][CLIMATE]
+    assert writes == [expected_stop]
+
+
+@pytest.mark.parametrize(
+    "heat_plant",
+    [
+        {
+            "selection": True,
+            "initial_mode": "heat",
+            "attrs": {"temperature": 21.5},
+            "unit": {"setpoint_reduction_c": 0.5},
+        }
+    ],
+    indirect=True,
+)
+async def test_device_reduction_before_stop_preserves_room_band(
+    hass, heat_plant, freezer
+):
+    entry, writes, requests, *_ = heat_plant
+    freezer.tick(timedelta(minutes=31))
+    await set_feedback_room(
+        hass, entry, "23.5"
+    )  # Re-establish eligibility after the gap.
+    for minute in range(16):
+        if minute:
+            freezer.tick(timedelta(minutes=1))
+        await set_feedback_room(hass, entry, "23.5")
+        if minute < 15:
+            assert writes == []
+    assert writes == [temperature_write(21)]
+    assert requests[-1]["units"][0]["min_c"] == 21.5
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 21})
+    await hass.async_block_till_done()
+    for _ in range(14):
+        freezer.tick(timedelta(minutes=1))
+        await set_feedback_room(hass, entry, "23.5")
+    assert len(writes) == 1
+    freezer.tick(timedelta(minutes=2))
+    await set_feedback_room(hass, entry, "23.5")
+    assert writes[1:] == [("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})]
+
+
+@pytest.mark.parametrize(
+    "heat_plant",
+    [
+        {
+            "initial_mode": "heat",
+            "attrs": {"temperature": 23},
+            "unit": {"setpoint_reduction_c": 1.5},
+        }
+    ],
+    indirect=True,
+)
+async def test_reduction_grant_does_not_authorize_boost(hass, heat_plant, freezer):
+    entry, writes, requests, *_ = heat_plant
+    for _ in range(20):
+        freezer.tick(timedelta(minutes=1))
+        await set_feedback_room(hass, entry, "20")
+    assert not writes
+    assert "setpoint_margin_c" not in requests[-1]["units"][0]
+
+
+@pytest.mark.parametrize(
+    "heat_plant",
+    [{"selection": True, "initial_mode": "heat", "attrs": {"fan_mode": "low"}}],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "feedback",
+    ["gap_reload", "no_target", "target_changed", "fan_changed", "restart_reload"],
+)
+async def test_selected_stop_partial_feedback(hass, heat_plant, freezer, feedback):
+    entry, writes, _, _, override = heat_plant
+    controller = entry.runtime_data.native
+    offer = {"index": 0, "from_c": 20, "to_c": 20, "hvac_mode": "off"}
+    override["command"] = None
+    with patch.object(controller.selection, "choose", return_value=offer):
+        await refresh(hass, entry)
+    attrs = {**ATTRS, "temperature": None}
+    hass.states.async_set(CLIMATE, "off", attrs)
+    await hass.async_block_till_done()
+    assert controller.data["pending"]
+    if feedback == "no_target":
+        freezer.tick(timedelta(minutes=2))
+        await refresh(hass, entry)
+    else:
+        attrs["temperature"] = 21 if feedback == "target_changed" else 20
+        if feedback == "fan_changed":
+            attrs["fan_mode"] = "high"
+        hass.states.async_set(CLIMATE, "off", attrs)
+        await hass.async_block_till_done()
+    if feedback in ("no_target", "fan_changed", "target_changed"):
+        assert controller.data["selection_attention"][CLIMATE] == "unconfirmed_stop"
+        assert controller.data["held"][CLIMATE]
+        assert not controller.data.get("auto_stopped")
+        return
+    assert controller.data["auto_stopped"][CLIMATE]
+    if feedback == "restart_reload":
+        freezer.tick(timedelta(minutes=16))
+        hass.states.async_set(ROOM, "21.6", ROOM_ATTRS)
+        with patch.object(
+            controller.selection, "choose", return_value=expected_command()
+        ):
+            await refresh(hass, entry)
+        assert writes[-1] == temperature_write()
+    hass.states.async_set(CLIMATE, "unavailable", {})
+    await hass.async_block_till_done()
+    assert controller.data["auto_stopped"][CLIMATE]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    controller = entry.runtime_data.native
+    hass.states.async_set(CLIMATE, "off", attrs)
+    await hass.async_block_till_done()
+    if feedback == "restart_reload":
+        assert controller.data["selection_attention"][CLIMATE] == "unconfirmed_restart"
+        assert controller.data["held"][CLIMATE]
+        assert not controller.data.get("auto_stopped")
+    else:
+        assert controller.data["auto_stopped"][CLIMATE]
+        assert not controller.data.get("held")
+
+
+@pytest.mark.parametrize(
+    "heat_plant",
+    [
+        {
+            "initial_mode": "heat",
+            "selection": True,
+            "attrs": {"temperature": 22.5},
+            "measured_selection": True,
+            "mpc_control": True,
+            "unit": {"max_c": 24},
+        }
+    ],
+    indirect=True,
+)
+async def test_last_head_thermal_trial_at_normal_target_with_mpc(
+    hass, heat_plant, freezer
+):
+    entry, writes, *_ = heat_plant
+    controller = entry.runtime_data.native
+    for _ in range(61):
+        freezer.tick(timedelta(seconds=30))
+        hass.states.async_set(ROOM, "22.9", ROOM_ATTRS)
+        hass.states.async_set("sensor.selection_outdoor", "8", ROOM_ATTRS)
+        hass.states.async_set(
+            "sensor.selection_power",
+            "450",
+            {"device_class": "power", "unit_of_measurement": "W"},
+        )
+        await refresh(hass, entry)
+    assert controller.mpc.loaded
+    assert writes == [("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})]
+    assert controller.selection.diagnostics[CLIMATE] == "thermal_trial"
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, "temperature": 22.5})
+    await hass.async_block_till_done()
+    assert controller.data["readback"][CLIMATE]["reason"] == "thermal_trial"
+
+
+@pytest.mark.parametrize(
+    "heat_plant",
+    [
+        {
+            "selection": True,
+            "initial_mode": "heat",
+            "attrs": {"temperature": 21.5},
+            "adaptive_range": True,
+            "unit": {"setpoint_reduction_c": 1},
+        }
+    ],
+    indirect=True,
+)
+async def test_no_stop_to_bypass_missing_reduction_evidence(hass, heat_plant, freezer):
+    entry, writes, *_ = heat_plant
+    freezer.tick(timedelta(minutes=31))
+    for _ in range(8):
+        freezer.tick(timedelta(minutes=3))
+        await set_feedback_room(hass, entry, "23.5")
+    assert entry.runtime_data.data[0]["effective_setpoint_margin_c"] == 0
+    assert not writes
+    # A missing recommendation should not strand a continuously hot room.
+    for _ in range(4):
+        freezer.tick(timedelta(minutes=3))
+        await set_feedback_room(hass, entry, "23.5")
+    assert writes == [("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})]
+
+
+@pytest.mark.parametrize(
+    "heat_plant",
+    [
+        {
+            "initial_mode": "heat",
+            "selection": True,
+            "other_mode": "off",
+            "attrs": {"temperature": 22.5},
+        }
+    ],
+    indirect=True,
+)
+async def test_stale_independent_peer_does_not_veto_owned_recovery(
+    hass, heat_plant, freezer
+):
+    entry, writes, *_ = heat_plant
+    controller = entry.runtime_data.native
+    # Isolate recovery from the initial warm-stop decision.
+    offer = {"index": 0, "from_c": 22.5, "to_c": 22.5, "hvac_mode": "off"}
+    with patch.object(controller.selection, "choose", return_value=offer):
+        await set_feedback_room(hass, entry, "22.2")
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, "temperature": 22.5})
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(minutes=16))
+    for temp in ("21.9", "21.8", "21.7"):
+        freezer.tick(timedelta(minutes=3))
+        await set_feedback_room(hass, entry, temp)
+    assert writes[-1] == mode_write()

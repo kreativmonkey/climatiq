@@ -52,6 +52,8 @@ class _EconomicBooleanSelector(selector.BooleanSelector):
         return data
 
 
+_SETPOINT_MARGIN_FIELDS = ("setpoint_margin_c", "setpoint_reduction_c")
+
 _OBSERVATION_INPUTS = {
     "ventilation_flow": "volume_flow_rate",
     "supply_temperature": "temperature",
@@ -860,6 +862,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         "native_control": False,
                         "shadow_control": True,
                         "automatic_heat": [],
+                        "automatic_selection": [],
                     },
                 )
             automatic = user_input.get(
@@ -1052,22 +1055,20 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["step_override_c"] = "invalid_step_override"
             # A suggestion is visual only: omitted input must retain the saved
             # margin, whereas an explicit zero removes this optional setting.
-            margin = user_input.get(
-                "setpoint_margin_c", template.get("setpoint_margin_c", 0)
-            )
-            unit.pop("setpoint_margin_c", None)
-            if (
-                type(margin) not in (int, float)
-                or not 0 <= margin <= 3
-                or not math.isfinite(margin)
-                or margin % 0.5 != 0
-            ):
-                errors["setpoint_margin_c"] = "invalid_setpoint_margin"
-            elif margin > 0:
-                if not temperature or "temperature" in errors:
-                    errors["setpoint_margin_c"] = "setpoint_margin_requires_sensor"
-                else:
-                    unit["setpoint_margin_c"] = float(margin)
+            for field in _SETPOINT_MARGIN_FIELDS:
+                margin = user_input.get(field, template.get(field, 0))
+                unit.pop(field, None)
+                if (
+                    type(margin) not in (int, float)
+                    or not 0 <= margin <= 3
+                    or margin % 0.5 != 0
+                ):
+                    errors[field] = "invalid_setpoint_margin"
+                elif margin > 0:
+                    if not temperature or "temperature" in errors:
+                        errors[field] = "setpoint_margin_requires_sensor"
+                    else:
+                        unit[field] = float(margin)
             if self._data.get("native_control", False):
                 errors.update(self._native_unit_errors(unit))
             if self._data.get("native_control") or self._data.get("shadow_control"):
@@ -1088,15 +1089,18 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     vol.Optional(key): _sensor_selector(kind)
                     for key, kind in _LOCAL_AIR.items()
                 },
-                vol.Optional("setpoint_margin_c"): _SetpointMarginSelector(
-                    selector.NumberSelectorConfig(
-                        min=0,
-                        max=3,
-                        step=0.5,
-                        unit_of_measurement="K",
-                        mode=selector.NumberSelectorMode.BOX,
+                **{
+                    vol.Optional(field): _SetpointMarginSelector(
+                        selector.NumberSelectorConfig(
+                            min=0,
+                            max=3,
+                            step=0.5,
+                            unit_of_measurement="K",
+                            mode=selector.NumberSelectorMode.BOX,
+                        )
                     )
-                ),
+                    for field in _SETPOINT_MARGIN_FIELDS
+                },
                 vol.Optional("step_override_c"): selector.SelectSelector(
                     selector.SelectSelectorConfig(
                         options=["auto", "1.0"],
@@ -1151,7 +1155,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
         state = self.hass.states.get(climate)
         suggestions = {
-            "setpoint_margin_c": template.get("setpoint_margin_c", 0),
+            **{field: template.get(field, 0) for field in _SETPOINT_MARGIN_FIELDS},
             **suggestions,
         }
         return self.async_show_form(
@@ -1314,22 +1318,46 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if unit_errors := self._native_unit_errors(unit):
                     errors["base"] = next(iter(unit_errors.values()))
                     break
+        starts = self._data.get("automatic_heat", [])
+        selection = [
+            entity
+            for entity in self._data.get("automatic_selection", [])
+            if entity in starts
+        ]
         if user_input is not None:
+            selection = user_input.get("automatic_selection", [])
+            if (
+                not isinstance(selection, list)
+                or any(
+                    not isinstance(entity, str) or entity not in starts
+                    for entity in selection
+                )
+                or len(selection) != len(set(selection))
+            ):
+                errors["automatic_selection"] = "invalid_automatic_selection"
             if user_input.get("confirm_other_controllers_disabled") is not True:
                 errors["confirm_other_controllers_disabled"] = (
                     "native_confirmation_required"
                 )
             if not errors:
                 self._control_release_confirmed = True
+                self._data["automatic_selection"] = selection
                 return self._async_finish()
+        fields = {
+            vol.Required(
+                "confirm_other_controllers_disabled"
+            ): selector.BooleanSelector()
+        }
+        if starts:
+            fields[vol.Optional("automatic_selection")] = selector.EntitySelector(
+                selector.EntitySelectorConfig(
+                    domain="climate", multiple=True, include_entities=starts
+                )
+            )
         return self.async_show_form(
             step_id="native_confirm",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("confirm_other_controllers_disabled"): (
-                        selector.BooleanSelector()
-                    )
-                }
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema(fields), {"automatic_selection": selection}
             ),
             errors=errors,
             description_placeholders={
@@ -1358,6 +1386,13 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             climates = {unit["climate"] for unit in self._units}
             data["automatic_heat"] = [
                 entity for entity in data["automatic_heat"] if entity in climates
+            ]
+        if "automatic_selection" in data:
+            data["automatic_selection"] = [
+                entity
+                for entity in data["automatic_selection"]
+                if data.get("native_control")
+                and entity in data.get("automatic_heat", [])
             ]
         if self._existing:
             return self.async_update_reload_and_abort(

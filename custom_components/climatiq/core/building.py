@@ -468,6 +468,7 @@ def profiles(state, frame):
             confidence=confidence,
             samples=home.get("samples", 0),
             heat_samples=heat_samples,
+            passive_samples=home.get("passive", 0),
             rate_mae_k_h=home.get("rate_mae"),
             forecast_c={
                 h: _calibrate(home if same else {}, h, zone["room_c"], t)[0]
