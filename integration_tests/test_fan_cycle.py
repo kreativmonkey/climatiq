@@ -45,7 +45,8 @@ def test_adjacent_with_two_limits(current, expected):
     "fan_plant", [{"config": {"fan_exploration": True}}], indirect=True
 )
 @pytest.mark.parametrize(
-    "outcome", ["success", "missing_power", "manual", "more_power", "recheck"]
+    "outcome",
+    ["success", "missing_power", "zero_power", "manual", "more_power", "recheck"],
 )
 async def test_measured_trial_and_restore(hass, fan_plant, freezer, outcome):
     entry, writes, _, _ = fan_plant
@@ -57,6 +58,10 @@ async def test_measured_trial_and_restore(hass, fan_plant, freezer, outcome):
     fan.outdoor = 7
     fan.watts = 500
     context = key(CLIMATE, "20%", "40%", {"setpoint_c": 24})
+    if outcome == "zero_power":
+        fan.watts = 0
+        assert key(CLIMATE, "20%", "40%", {"setpoint_c": 24}) is None
+        fan.watts = 500
     start = dt_util.utcnow().timestamp()
     for seconds in range(-17100, 0, 30):
         fan_trials.tick(fan.ledger, start + seconds, context, 21.8, 500, 7)
@@ -111,8 +116,8 @@ async def test_measured_trial_and_restore(hass, fan_plant, freezer, outcome):
             assert fan.ledger["trial"] is None
             assert fan.ledger["recent"][-1]["result"] == "aborted"
             return
-        if outcome == "missing_power":
-            meter[0] = None
+        if outcome in ("missing_power", "zero_power"):
+            meter[0] = 0 if outcome == "zero_power" else None
             await observe(hass, entry, freezer, 30, "21.8")
             assert writes == [UP, DOWN]
             await echo(hass, entry, "20%")

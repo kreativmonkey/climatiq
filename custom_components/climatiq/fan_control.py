@@ -251,6 +251,11 @@ class FanControl:
             _LOGGER.warning("Fan call failed, waiting for device readback")
 
     def _trial_key(self, entity, before, after, profile):
+        if self.watts is None or self.watts <= 0:
+            return None
+        return self._assist_key(entity, before, after, profile)
+
+    def _assist_key(self, entity, before, after, profile):
         if self.outdoor is None:
             return None
         return f"{entity}:{before}>{after}:{math.floor(self.outdoor / 5)}:{profile['setpoint_c']:g}"
@@ -291,8 +296,6 @@ class FanControl:
         key = room = None
         if (
             len(active) == 1
-            and self.watts is not None
-            and self.watts > 0
             and self.config.get("fan_exploration") is True
             and not self.inhibited
             and not command
@@ -453,7 +456,7 @@ class FanControl:
                 info["reason"] = "no_adjacent_level"
                 continue
             cooldown = (info["last_assist"] or {}).get("retry_at", 0) > now.timestamp()
-            context = self._trial_key(entity, before, target, p)
+            context = self._assist_key(entity, before, target, p)
             if context is None:
                 # Missing weather cannot rule out any previously harmful bin.
                 prefix = f"{entity}:{before}>{target}:"

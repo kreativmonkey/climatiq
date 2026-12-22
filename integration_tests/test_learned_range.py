@@ -242,3 +242,22 @@ def test_jittered_room_reports_survive_frequent_refreshes():
         day, offset = divmod(at - START, DAY)
         data["room_reported_at"] = START + day * DAY + (offset // 300.1) * 300.1
     assert learned_range(rows, 20, 23, 0.5)["status"] == "supported_observation"
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_missed_poll_at_bin_boundary(dense):
+    rows = history(step=30 if dense else 300, duration=3300)
+    if dense:
+        rows = [row for row in rows if (row[0] - START) % DAY != 1530]
+    for row in rows:
+        day, offset = divmod(row[0] - START, DAY)
+        if not dense and offset == 1500:
+            row[0] += 59.9
+        if dense:
+            report = offset // 300 * 300
+            if 1500 <= offset < 1560:
+                report = 1200
+            elif report == 1500:
+                report = 1560
+            row[2]["room_reported_at"] = START + day * DAY + report
+    assert learned_range(rows, 20, 23, 0.5)["status"] == "supported_observation"
