@@ -1186,10 +1186,11 @@ async def test_unverified_climate_state_cannot_authorize_increase(hass, plant, f
     await refresh(hass, entry)
     assert writes == []
     assert requests[-1]["units"][0]["blocked"]
+    assert entry.runtime_data.data[0]["automation_state"] == "unverified_device"
 
 
 @pytest.mark.parametrize("flag", ["restored", "assumed_state"])
-async def test_unverified_echo_waits_for_real_readback(hass, plant, flag):
+async def test_unverified_echo_waits_for_real_readback(hass, plant, flag, freezer):
     entry, writes, _ = plant
     seed(entry)
     await refresh(hass, entry)
@@ -1202,9 +1203,11 @@ async def test_unverified_echo_waits_for_real_readback(hass, plant, flag):
     assert controller.data["pending"] is not None
     assert CLIMATE not in controller.boosts
 
+    freezer.tick(timedelta(seconds=31))
     hass.states.async_set(CLIMATE, "heat", attrs)
     await hass.async_block_till_done()
     assert controller.data["pending"] is None
     assert controller.data["readback"][CLIMATE]["result"] == "confirmed"
     assert CLIMATE in controller.boosts
+    assert CLIMATE not in controller.data["paused"]
     assert len(writes) == 1

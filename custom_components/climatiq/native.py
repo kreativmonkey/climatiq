@@ -1021,12 +1021,16 @@ class NativeControl:
     def status(self, entity):
         if not self.running or not self.online or not self._compatible():
             return "disconnected", None
+        state = self.hass.states.get(entity)
+        if state and (
+            state.attributes.get("assumed_state") or state.attributes.get("restored")
+        ):
+            return "unverified_device", None
         if (
             entity in self.holding
             and entity not in self.restoring
             and not self.data["pending"]
         ):
-            state = self.hass.states.get(entity)
             if (
                 state
                 and (

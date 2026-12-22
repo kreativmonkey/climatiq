@@ -625,3 +625,38 @@ async def test_mismatched_checkpoint_is_preserved_and_replaced(hass, plant, mism
     await restored.load()
     assert restored.sources[CLIMATE] == "restored"
     assert len(restored.rows[CLIMATE]) == 1
+
+
+@pytest.mark.parametrize("plant", [{"humidity": "sensor.room_humidity"}], indirect=True)
+@pytest.mark.parametrize("scenario", ["re_report", "on_change", "rise_before_room"])
+async def test_heater_rise_veto_with_sparse_updates(hass, plant, freezer, scenario):
+    entry, _, _ = plant
+    attrs = {**ATTRS, "temperature": 23, "current_temperature": 22}
+    hass.states.async_set(CLIMATE, "heat", attrs)
+    with patch(
+        "custom_components.climatiq.coordinator._shared_device", return_value="shared"
+    ):
+        await refresh(hass, entry)
+        if scenario == "rise_before_room":
+            freezer.tick(timedelta(seconds=10))
+            attrs = {**attrs, "current_temperature": 24}
+            hass.states.async_set(CLIMATE, "heat", attrs)
+        freezer.tick(timedelta(seconds=420 if scenario == "on_change" else 15))
+        hass.states.async_set(ROOM, "22", {"unit_of_measurement": "°C"})
+        freezer.tick(timedelta(seconds=5))
+        if scenario != "on_change":
+            hass.states.async_set(CLIMATE, "heat", attrs)
+        if scenario == "on_change":
+            await refresh(hass, entry)
+        freezer.tick(timedelta(seconds=10))
+        hass.states.async_set(CLIMATE, "heat", {**attrs, "current_temperature": 24})
+        await refresh(hass, entry)
+        for tick in range(8):
+            freezer.tick(timedelta(seconds=240))
+            hass.states.async_set(
+                "sensor.room_humidity", str(51 + tick), {"unit_of_measurement": "%"}
+            )
+            await refresh(hass, entry)
+        assert entry.runtime_data.room_quality[CLIMATE]["status"] == (
+            "holding" if scenario == "rise_before_room" else "stale"
+        )
