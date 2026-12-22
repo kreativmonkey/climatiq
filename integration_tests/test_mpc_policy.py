@@ -442,3 +442,21 @@ def test_extreme_price_still_corrects_cold(price):
     result = plan({}, current, slots(*([price] * 8)), None, predictor=forecast)
     assert result["change"] == {"setpoint_c": 22.5}
     assert result["cost_eur"] == pytest.approx(price * result["energy_kwh"])
+
+
+def test_zero_fixed_tariff_still_prefers_lower_consumption():
+    from custom_components.climatiq.mpc import _price_window
+    from integration_tests.test_economic_slots import NOW
+
+    def forecast(state, current, actions):
+        return {
+            **steady(state, current, actions),
+            "confidence": 1,
+            "power_w": 560 if actions[0]["setpoint_c"] < 22 else 600,
+        }
+
+    current = frame(room(options=[{"setpoint_c": 21.5}]))
+    window = _price_window({}, {"fixed_eur_kwh": 0.0}, NOW, {})
+    result = plan({}, current, window, None, predictor=forecast)
+    assert result["energy_kwh"] == pytest.approx(1.12)
+    assert result["cost_eur"] == 0

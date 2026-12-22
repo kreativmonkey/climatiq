@@ -261,7 +261,7 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None):
     if window and not window[0].get("flat"):
         secondary = max(0.01, 0.1 * mean(abs(s["price"]) for s in window))
     elif fallback <= 0:
-        secondary = 0.01
+        secondary = NOMINAL_EUR_KWH
     window.extend([{"price": fallback, "solar_kw": 0}] * (HORIZON - len(window)))
     export = export_eur_kwh if _number(export_eur_kwh, -100, 100) else None
 
