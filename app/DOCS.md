@@ -1,6 +1,6 @@
-# ClimatIQ · 0.9.0
+# ClimatIQ app for Home Assistant
 
-Follow heating proposals and device reports in the app log. Automatic heating starts require an explicit selection in the integration. Update the app before the integration. Existing clients can keep sending their original requests.
+Follow heating proposals and device reports in the app log. Automatic heating starts require an explicit selection in the integration. Update the app before the integration.
 
 The app provides comfort assessment, a separate heating preview, and an opt-in heating planner with command validation. It has no Home Assistant credentials, entity IDs or service access. Only the HA integration relays validated commands. No HA token is required.
 
@@ -32,6 +32,8 @@ The optional HTTP headers `X-ClimatIQ-Mode` and `X-ClimatIQ-Readback` carry diag
 
 ## HTTP API v1
 
+### Health and comfort assessment
+
 `GET /v1/health` reports the service and API version. `POST /v1/assess` returns comfort assessments and estimated defrosts per compressor operating hour. Temperatures are in °C. Use `null` for missing measurements.
 
 ```json
@@ -46,15 +48,19 @@ The response preserves the order of the indoor units.
 
 Comfort values are `below`, `within`, `above`, or `unknown`. The defrost estimate applies once to the whole outdoor unit. Do not sum it across room cards. Without outdoor temperature it is unknown. Missing humidity uses a conservative saturation assumption. It does not detect actual defrost events or predict their timing.
 
+### Heating preview
+
 `POST /v1/preview` calculates one stateless regulator preview per indoor unit. Sample ages are relative seconds. Responses preserve unit order and include `reason` and `setpoint_c` or `null`. Mode `other` blocks heating proposals for the whole system.
 
 ```json
 {"outdoor_c":4,"units":[{"mode":"heat","min_c":21,"max_c":23,"setpoint_c":22,"device_min_c":16,"device_max_c":30,"step_c":0.5,"samples":[[300,20.5],[0,20.4]]}]}
 ```
 
+### Command validation
+
 `POST /v1/control` takes `request_id` (32 hexadecimal characters), `outdoor_c`, and `units` in the preview format with an additional required boolean `blocked` per unit. It returns the same request ID and either `command: null` or `command: {index, from_c, to_c}`. A command changes one already-heating unit by one reported step within both device limits and 16–30 °C. Standard trend-based planning requires reports at least 60 seconds apart within the last ten minutes. The newest must be at most five minutes old. The deviation must persist without a recovering trend. Fresh comfort requests take priority over older reports. The largest deviation wins within each group.
 
-For a running heater, HA can attest `last_known: true` when the last real report is over 300 and at most 1800 seconds old and the sensor is still valid. The planner uses that single temperature (5–35 °C) as unchanged. It can propose one step toward comfort outside the band, including within a margin approved by HA after 15 minutes of stable settings. HA enforces one correction per report across units sharing a sensor and rechecks the age before sending. This flag cannot be combined with a start, economic step or rollback. The app log preserves the actual age. With an older app that rejects the flag, HA excludes these units and submits the remaining requests again.
+For a running heater, HA can attest `last_known: true` when the last real report is over 300 and at most 1800 seconds old and the sensor is still valid. The planner uses that single temperature (5–35 °C) as unchanged. It can propose one step toward comfort outside the band, including within a margin approved by HA after 15 minutes of stable settings. HA enforces one correction per report across units sharing a sensor and rechecks the age before sending. This flag cannot be combined with a start, economic step or rollback. The app log preserves the actual age.
 
 When `GET /v1/health` advertises `setpoint_margin: true`, the caller may include `setpoint_margin_c` per control unit. Omission or zero stops upward steps at the upper comfort limit and downward steps at the lower limit. A positive value (0.5 to 3 K in 0.5 K increments) extends those directional limits symmetrically. The caller must first observe stable device settings for 15 minutes. For fresh reports a step beyond the original limit also requires a continuous deviation spanning at least 300 seconds, measured back from the latest reading, with no gaps over 300 seconds. The ten-minute trend and freshness checks still apply. The endpoint is stateless and never executes commands. The HA integration owns timing, manual pauses and confirmation.
 
@@ -65,7 +71,6 @@ When health advertises `heat_start: true`, the caller may set `allow_heat_start:
 `POST /v1/economy` compares equivalent heating now and at first predicted demand. The adapter sends up to eight 15-minute slots, export compensation and anonymous room readings, forecast temperatures, electrical load and cooling rates. No entity IDs leave HA. Decisions include estimated costs in EUR, signed electrical energy difference in kWh and a reason. The model uses a bounded temperature-lift approximation and a retention factor derived from room cooling. A 1 kW normalized calculation can never authorize an advance.
 
 `POST /v1/control` accepts an optional `economic_step` of `advance` or `return` after adapter checks. It independently verifies the half-degree step, operating mode, samples and limits. It handles regular commands and safety rollback first. Only the HA adapter can relay a step and verify its ownership and readback. The app log distinguishes comparisons, proposals and readbacks.
-
 
 ## Fan decisions
 

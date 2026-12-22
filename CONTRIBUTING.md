@@ -1,25 +1,20 @@
-# Zu ClimatIQ beitragen
+# Contributing to ClimatIQ
 
-ClimatIQ besteht aus einer Home-Assistant-Integration und einer separaten lokalen
-App. Installationsanleitung und Betriebsgrenzen stehen in
-[docs/ac/INTEGRATION.md](docs/ac/INTEGRATION.md).
+Start with the [installation guide](README.md#get-started) and [heating permissions](docs/heating.md). The Home Assistant integration owns device access. The local app receives measurements and checks proposed adjustments.
 
-## Öffentliche Projektstruktur
+## Project layout
 
-- `custom_components/climatiq/`: Integration, Konfigurationsdialog und Karten.
-- `app/`: lokale Berechnung und die mitgelieferten öffentlichen Reglermodule.
-- `integration_tests/`: synthetische Tests für App, Integration und Oberfläche.
-- `scripts/package_ha.py`: erstellt die getrennten Installationsarchive.
-- `docs/ac/INTEGRATION.md` und Screenshots: öffentliche Benutzerdokumentation.
+| Path | Contents |
+| --- | --- |
+| `custom_components/climatiq/` | Home Assistant integration, setup dialogs, heating model and dashboard cards |
+| `app/` | Local app, HTTP API and container definition |
+| `integration_tests/` | Tests with synthetic measurements, simulated devices and browser fixtures |
+| `scripts/package_ha.py` | File lists for the distribution archives |
+| `docs/` | User guides, reference material and dashboard screenshots |
 
-Die Integration wird als Custom Integration verteilt, nicht als installierbares
-Python-Paket aus diesem Repository. Die App hat ihr eigenes Container-Image.
-`pyproject.toml` enthält nur Werkzeugkonfiguration; eine gemeinsame
-`requirements.txt` für die frühere Implementierung gibt es nicht mehr.
+## Set up and test
 
-## Umgebung und Prüfungen
-
-Nix mit aktivierten Flakes und `just` verwenden. Tooling nicht global installieren.
+Run these commands from the repository root with Nix flakes enabled. The development shell provides the tools. Initial setup downloads Python and browser dependencies.
 
 ```sh
 nix develop -c just
@@ -28,32 +23,23 @@ nix develop -c just ha-check
 nix develop -c just ha-smoke
 ```
 
-`ha-setup` richtet die deklarierte Python-/Browser-Testumgebung ein und benötigt
-beim ersten Mal Downloads. `ha-check` prüft Packaging, Python-Code, App-HTTP,
-HA-Integration und Karten im Browser. `ha-smoke` prüft die Installationsarchive in
-einer isolierten lokalen HA-Instanz; es verbindet sich nicht mit einer laufenden
-Hausinstallation. Die Einrichtung seiner Testumgebung kann Downloads benötigen.
+- `ha-check` builds the packages, runs Ruff and tests the app, integration and cards.
+- `ha-smoke` installs the archives in a temporary local Home Assistant instance with simulated devices.
+- `ha-package` builds the archives in `dist/`. Include any new guide linked from the packaged README in the integration file list.
 
-Für einen gezielten Test in der bereits eingerichteten Umgebung:
+To run a single test module after setup, use the test environment directly.
 
 ```sh
 nix develop -c .venv/bin/python -m pytest -c /dev/null -p no:cacheprovider --asyncio-mode=auto -q integration_tests/test_integration.py
 ```
 
-Tests verwenden synthetische Zustände und gemockte Schnittstellen. Für
-Oberflächenänderungen auch schmale Ansichten, HA-Sprache, Themes und
-Tastaturbedienung prüfen. Formatierung und Linting erfolgen mit Ruff.
+For dashboard changes, check narrow screens, Home Assistant languages and themes, and keyboard navigation.
 
-## Private Daten und Arbeitsabläufe
+## Prepare a contribution
 
-`/ac_optimizer/` ist ein privater Arbeitsbereich und wird vollständig ignoriert.
-Aktive öffentliche Reglermodule liegen unter `app/`; private Analysen und deren
-Tests gehören nicht in öffentliche Commits. Lokale Daten, Modelle,
-Zugangsdaten und die in `.gitignore` einzeln aufgeführten privaten Dokumente unter
-`docs/ac/` bleiben ausgeschlossen. Öffentliche Integrationsdoku und Screenshots
-unter `docs/ac/` bleiben versioniert.
+Write public documentation in English. Use fictional entity IDs and synthetic observations. Keep private notes, measurements, models, credentials and identifying information out of commits. Review both the file list and the content before submitting changes.
 
-Vor einem Beitrag die tatsächlich ausgewählten Dateien mit
-`git diff --cached --name-only` und `git diff --cached` prüfen. Keine echten
-Entity-IDs, Messreihen, Zugangsdaten oder personenbezogenen Angaben ergänzen.
-Eine Ignore-Regel entfernt bereits versionierte Dateien nicht aus dem Index.
+```sh
+git diff --cached --name-only
+git diff --cached
+```

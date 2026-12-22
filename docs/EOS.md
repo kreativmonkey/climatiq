@@ -1,6 +1,6 @@
-# Use the AC consumption forecast with EOS
+# AC consumption forecast
 
-Enable MPC for the ClimatIQ system. Its **AC consumption forecast** sensor reports the predicted electrical demand of the entire split system in W, including the shared outdoor unit. Its state covers the **remainder of the current quarter-hour**. Open the entity in Home Assistant to find its installation-specific entity ID.
+Enable [model predictive control (MPC)](planning.md#predictive-heating-and-load-forecast) for the ClimatIQ system. Its **AC consumption forecast** sensor reports the predicted electrical demand of the entire split system in W, including the shared outdoor unit. Its state covers the **remainder of the current quarter-hour**. Open the entity in Home Assistant to find its installation-specific entity ID.
 
 | Attribute | Meaning |
 | --- | --- |
@@ -12,7 +12,7 @@ Enable MPC for the ClimatIQ system. Its **AC consumption forecast** sensor repor
 
 `mpc` uses the active controller's expected whole-system consumption. ClimatIQ weights overlapping MPC intervals by duration. Beyond the MPC horizon, `profile` uses the median measured power for the same local quarter of the day in the preceding 14 days. The estimate prefers workday or weekend records when two matching quarters exist and otherwise pools both day types. A historical quarter needs at least 75% time coverage. Gaps over ten minutes break measurement integration. `mpc+profile` marks a quarter spanning both forecasts. During cold start, `persistence` can carry the fresh meter value to the end of the current quarter. Future quarters without coverage remain empty. The sensor is unavailable if no estimate covers the current quarter.
 
-## Compose the EOS load input
+## Use the forecast in an EOS load calculation
 
 A whole-house meter already includes the AC. Keep the existing whole-house profile available as a fallback. Build a second profile by subtracting measured AC power from the historical house measurements **before** aggregating into quarter-hour profiles. Match timestamps, units and measurement coverage. Preserve the existing treatment of EV charging and other separately modelled loads.
 
