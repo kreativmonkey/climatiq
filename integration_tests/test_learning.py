@@ -11,6 +11,7 @@ from homeassistant.util import dt as dt_util
 from scripts.prepare_history import prepare
 from custom_components.climatiq.learning import Learning
 from custom_components.climatiq.thermal import ThermalModel
+from custom_components.climatiq.thermal_store import store
 from integration_tests.test_native import ATTRS, CLIMATE, ROOM, plant as plant, refresh
 
 
@@ -604,3 +605,23 @@ async def test_range_with_poll_jitter_and_manual_refresh(hass, plant):
                 {"mode": "heat", "setpoint_c": 25, "room_reported_at": at - 1},
             )
     assert model.suggestions[CLIMATE]["status"] == "supported_observation"
+
+
+@pytest.mark.parametrize("mismatch", [{"schema": 2}, {"entry_id": "other"}])
+async def test_mismatched_checkpoint_is_preserved_and_replaced(hass, plant, mismatch):
+    entry, _, _ = plant
+    model = Learning(hass, entry, {CLIMATE: ThermalModel()})
+    bad = {"schema": 1, "entry_id": entry.entry_id, "rooms": {}, **mismatch}
+    await model.storage.async_save(bad)
+    await model.load()
+    assert model.writable
+    assert model.diagnostics(CLIMATE, None)["thermal_history"] == "checkpoint_mismatch"
+    model.record(
+        CLIMATE, dt_util.utcnow().timestamp(), 22, {"mode": "heat", "setpoint_c": 23}
+    )
+    await model.save(force=True)
+    assert await store(hass, entry.entry_id, rejected=True).async_load() == bad
+    restored = Learning(hass, entry, {CLIMATE: ThermalModel()})
+    await restored.load()
+    assert restored.sources[CLIMATE] == "restored"
+    assert len(restored.rows[CLIMATE]) == 1

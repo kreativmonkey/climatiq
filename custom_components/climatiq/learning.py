@@ -128,10 +128,14 @@ class Learning:
 
     def _restore(self, snapshot, now, first):
         if (
-            snapshot.get("schema") != 1
+            not isinstance(snapshot, dict)
+            or snapshot.get("schema") != 1
+            or not isinstance(snapshot.get("rooms"), dict)
             or snapshot.get("entry_id") != self.entry.entry_id
         ):
-            raise ValueError("Wrong checkpoint")
+            if first:
+                raise ValueError("Wrong checkpoint")
+            return False
         rooms = snapshot["rooms"]
         if first and set(rooms) != set(self.units):
             raise ValueError("Seed does not match installation")
@@ -167,6 +171,7 @@ class Learning:
             self.imported[key] = count
             self.sources[key] = "imported" if first else "restored"
             self._suggest(key)
+        return True
 
     async def load(self):
         try:
@@ -175,9 +180,18 @@ class Learning:
             if first:
                 snapshot = await self.hass.async_add_executor_job(_read_seed, self.seed)
             if snapshot is not None:
-                await self.hass.async_add_executor_job(
+                valid = await self.hass.async_add_executor_job(
                     self._restore, snapshot, dt_util.utcnow().timestamp(), first
                 )
+                if not valid:
+                    backup = store(self.hass, self.entry.entry_id, rejected=True)
+                    await backup.async_save(snapshot)
+                    self.sources.update(
+                        dict.fromkeys(self.units, "checkpoint_mismatch")
+                    )
+                    _LOGGER.warning(
+                        "Saved incompatible thermal checkpoint as %s", backup.key
+                    )
             self.writable = True
             if first and snapshot is not None:
                 await self.save(force=True)
