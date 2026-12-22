@@ -502,7 +502,10 @@ class PredictiveControl:
                     j = command["index"]
                     room = frame["units"][j]
                     low, high = room["min_c"], room["max_c"]
-                    if (
+                    if {"setpoint_c": command["to_c"]} not in room["options"]:
+                        self.diagnostics["reason"] = "comfort_correction"
+                        plan = {}
+                    elif (
                         not low <= room["room_c"] <= high
                         and not low <= plan["rooms_c"][1][j] <= high
                     ):

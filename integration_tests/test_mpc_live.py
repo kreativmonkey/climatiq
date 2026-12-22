@@ -533,3 +533,26 @@ async def test_indefinite_covariance_resets_at_update(hass, fan_plant, freezer):
     await observe(hass, entry, freezer, 47, "21.01")
     assert mpc.diagnostics["status"] == "active"
     assert mpc.model["covariance"][0][3] == 0
+
+
+@pytest.mark.parametrize(
+    "fan_plant", [{"config": CONFIG, "attrs": {"temperature": 22}}], indirect=True
+)
+async def test_stale_meter_cannot_veto_native_correction(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    await refresh(hass, entry)
+    await observe(hass, entry, freezer, 412, "21.0")
+    with (
+        patch(
+            "custom_components.climatiq.native.control",
+            return_value={"index": 0, "from_c": 22, "to_c": 22.5},
+        ),
+        patch(
+            "custom_components.climatiq.core.mpc_policy.plan",
+            return_value=chosen(None, {}, [21.6]),
+        ),
+    ):
+        await observe(hass, entry, freezer, 191, "20.98")
+    assert writes == [("set_temperature", {"entity_id": CLIMATE, "temperature": 22.5})]
+    assert entry.runtime_data.native.mpc.diagnostics["reason"] == "comfort_correction"
