@@ -210,6 +210,7 @@ class PredictiveControl:
         self.diagnostics = {"status": "starting"}
         self.loaded = False
         self.model_reset = False
+        self.deviations = {}
         self.checkpoint = 0
         self.inputs = None
         self.reference_frame = None
@@ -436,6 +437,22 @@ class PredictiveControl:
         )
         return model, result, plan
 
+    def _track_deviations(self, units, now):
+        """Only observed recovery clears the original prediction deadline."""
+        for entity, unit in zip(self.native.devices, units, strict=True):
+            if not unit["samples"]:
+                continue
+            age, temp = unit["samples"][-1]
+            if unit["min_c"] <= temp <= unit["max_c"]:
+                self.deviations.pop(entity, None)
+                continue
+            stamp = now - age
+            record = self.deviations.setdefault(entity, {"cold_s": 0})
+            if "below_since" in record:
+                record["cold_s"] += max(0, stamp - record.pop("below_since"))
+            if temp < unit["min_c"]:
+                record["below_since"] = stamp
+
     async def decide(self, units, command, priority):
         """Return (index, change, fan label) or None for native fallback."""
         if not self.loaded or self.inputs is None:
@@ -448,6 +465,7 @@ class PredictiveControl:
             "samples": self.model.get("samples", 0),
         }
         try:
+            self._track_deviations(units, now.timestamp())
             frame = self._frame(units)
             self.reference_frame = frame
             labels = {}
@@ -502,16 +520,23 @@ class PredictiveControl:
                     j = command["index"]
                     room = frame["units"][j]
                     low, high = room["min_c"], room["max_c"]
+                    record = self.deviations.get(room["entity"], {})
+                    missed = record.get("deadline", float("inf")) <= frame["ts"]
+                    prolonged = record.get("cold_s", 0) > 1800
                     if {"setpoint_c": command["to_c"]} not in room["options"]:
                         self.diagnostics["reason"] = "comfort_correction"
                         plan = {}
-                    elif (
-                        not low <= room["room_c"] <= high
-                        and not low <= plan["rooms_c"][1][j] <= high
+                    elif not low <= room["room_c"] <= high and (
+                        missed or prolonged or not low <= plan["rooms_c"][1][j] <= high
                     ):
                         self.diagnostics["reason"] = "emergency_correction"
+                        if missed or prolonged:
+                            self.diagnostics["sub_reason"] = (
+                                "prediction_missed" if missed else "prolonged_cold"
+                            )
                         plan = {}
                     elif i != j or change.get("setpoint_c") != command["to_c"]:
+                        record.setdefault("deadline", frame["ts"] + 1800)
                         overrode = {
                             "entity": room["entity"],
                             "setpoint_c": command["to_c"],

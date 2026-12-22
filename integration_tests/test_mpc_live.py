@@ -556,3 +556,53 @@ async def test_stale_meter_cannot_veto_native_correction(hass, fan_plant, freeze
         await observe(hass, entry, freezer, 191, "20.98")
     assert writes == [("set_temperature", {"entity_id": CLIMATE, "temperature": 22.5})]
     assert entry.runtime_data.native.mpc.diagnostics["reason"] == "comfort_correction"
+
+
+@pytest.mark.parametrize(
+    "fan_plant", [{"config": CONFIG, "attrs": {"temperature": 22}}], indirect=True
+)
+@pytest.mark.parametrize("case", ["prediction_missed", "prolonged_cold", "recovered"])
+async def test_emergency_uses_observed_recovery(hass, fan_plant, freezer, case):
+    entry, writes, _, _ = fan_plant
+    cold = case == "prolonged_cold"
+    value = "21.1" if cold else "22.7"
+    target = 22.5 if cold else 21.5
+    command = {"index": 0, "from_c": 22, "to_c": target}
+    meters(hass)
+    hass.states.async_set(ROOM, value, ROOM_ATTRS)
+    await refresh(hass, entry)
+    mpc = entry.runtime_data.native.mpc
+    with patch(
+        "custom_components.climatiq.core.mpc_policy.plan",
+        return_value=chosen(None, {}, [22.0]),
+    ):
+        with patch(
+            "custom_components.climatiq.native.control",
+            return_value=None if cold else command,
+        ):
+            await observe(hass, entry, freezer, 129, value)
+        if not cold:
+            assert mpc.diagnostics["overrode_correction"]["setpoint_c"] == target
+        for k, seconds in enumerate([294, 292, 297, 298, 293, 298]):
+            meters(hass)
+            reading = "22.2" if case == "recovered" and k == 3 else value
+            with patch(
+                "custom_components.climatiq.native.control",
+                return_value=None
+                if cold or (case == "recovered" and k in (3, 4))
+                else command,
+            ):
+                await observe(hass, entry, freezer, seconds, reading)
+        assert not writes
+        meters(hass)
+        with patch("custom_components.climatiq.native.control", return_value=command):
+            await observe(hass, entry, freezer, 43, value)
+    if case == "recovered":
+        assert not writes
+        assert mpc.diagnostics["overrode_correction"]["setpoint_c"] == target
+    else:
+        assert writes == [
+            ("set_temperature", {"entity_id": CLIMATE, "temperature": target})
+        ]
+        assert mpc.diagnostics["reason"] == "emergency_correction"
+        assert mpc.diagnostics["sub_reason"] == case
