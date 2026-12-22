@@ -108,6 +108,10 @@ def main():
         integration["hacs.json"] = "hacs.json"
         for path in (
             "README.md",
+            "CONTRIBUTING.md",
+            "docs/heating.md",
+            "docs/planning.md",
+            "docs/history.md",
             "docs/ac/room-card.png",
             "docs/ac/flow-card.png",
             "docs/ac/room-dialog.png",
