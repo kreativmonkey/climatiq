@@ -115,6 +115,34 @@ async def test_setup_then_one_successful_write_and_readback(hass, plant):
     assert len(writes) == 2
 
 
+@pytest.mark.parametrize("manual_target", [22.5, 23])
+async def test_restart_does_not_own_unconfirmed_temperature(hass, plant, manual_target):
+    entry, writes, _ = plant
+    seed(entry)
+    await refresh(hass, entry)
+    controller = entry.runtime_data.native
+    assert writes == [{"entity_id": CLIMATE, "temperature": 22.5}]
+    assert (await controller.store.async_load())["pending"]["settings"][1] == 22.5
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    hass.states.async_set(CLIMATE, "unavailable")
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    # A user can select the same target as the interrupted command. The first
+    # complete report of the new session cannot establish who set that target.
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": manual_target})
+    await hass.async_block_till_done()
+    controller = entry.runtime_data.native
+    assert controller.data["pending"] is None
+    assert controller.data["observed"][CLIMATE][1] == manual_target
+    assert CLIMATE not in controller.boosts
+    if manual_target != 22.5:
+        assert CLIMATE in controller.data["paused"]
+    assert writes == [{"entity_id": CLIMATE, "temperature": 22.5}]
+
+
 async def test_manual_pause_persists_reload_and_resume_action(hass, plant):
     entry, writes, _ = plant
     await refresh(hass, entry)

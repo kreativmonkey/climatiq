@@ -50,6 +50,7 @@ async def async_setup_entry(hass, entry):
             translation_key="legacy_entry",
         )
     from .coordinator import ClimatIQCoordinator
+    from .selection_repairs import async_setup_selection_issues
 
     coordinator = ClimatIQCoordinator(hass, entry)
     if coordinator.native:
@@ -62,6 +63,7 @@ async def async_setup_entry(hass, entry):
             await coordinator.native.mpc.load()
             if coordinator.reference:
                 await coordinator.reference.load()
+    await async_setup_selection_issues(hass, entry, coordinator.native)
     await coordinator.learning.load()
     await coordinator.async_config_entry_first_refresh()
 
@@ -107,6 +109,7 @@ async def async_remove_entry(hass, entry):
     from .actions import history
     from .comfort_metrics import comfort_metrics_store
     from .native import controller_store
+    from .selection_repairs import clear_selection_issue
     from .thermal_store import store
     from .habitat import building_store
     from .trip import trip_store
@@ -117,6 +120,7 @@ async def async_remove_entry(hass, entry):
     await store(hass, entry.entry_id).async_remove()
     await history(hass, entry.entry_id).async_remove()
     await controller_store(hass, entry.entry_id).async_remove()
+    clear_selection_issue(hass, entry)
     from .mpc import mpc_store
     from .reference import reference_store
 

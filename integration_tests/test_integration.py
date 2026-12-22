@@ -1013,14 +1013,13 @@ async def margin_room(hass, aioclient_mock, reconfigure, *, outdoor=None, **save
 
 @pytest.mark.parametrize("reconfigure", [False, True])
 @pytest.mark.parametrize("margin", [0, 0.5, 1, 1.5, 2, 2.5, 3])
+@pytest.mark.parametrize("margin_field", ["setpoint_margin_c", "setpoint_reduction_c"])
 async def test_setpoint_margin_setup_and_reconfigure(
-    hass, enable_custom_integrations, aioclient_mock, reconfigure, margin
+    hass, enable_custom_integrations, aioclient_mock, reconfigure, margin, margin_field
 ):
     entry, flow, result = await margin_room(hass, aioclient_mock, reconfigure)
-    assert suggested(result)["setpoint_margin_c"] == 0
-    marker = next(
-        key for key in result["data_schema"].schema if key == "setpoint_margin_c"
-    )
+    assert suggested(result)[margin_field] == 0
+    marker = next(key for key in result["data_schema"].schema if key == margin_field)
     field = result["data_schema"].schema[marker]
     assert field.config == {
         "min": 0,
@@ -1031,13 +1030,13 @@ async def test_setpoint_margin_setup_and_reconfigure(
     }
     assert field.serialize() == {"selector": {"number": field.config}}
     # Visual defaults must not materialize an omitted value during validation.
-    assert "setpoint_margin_c" not in result["data_schema"](LIMITS)
+    assert margin_field not in result["data_schema"](LIMITS)
     with (
         patch("custom_components.climatiq.async_setup_entry", return_value=True),
         patch.object(type(hass.services), "async_call") as services,
     ):
         result = await hass.config_entries.flow.async_configure(
-            flow, {**LIMITS, "temperature": "sensor.room", "setpoint_margin_c": margin}
+            flow, {**LIMITS, "temperature": "sensor.room", margin_field: margin}
         )
         await hass.async_block_till_done()
         services.assert_not_called()
@@ -1051,10 +1050,10 @@ async def test_setpoint_margin_setup_and_reconfigure(
     assert saved["slot"] == (4 if reconfigure else 0)
     assert "step_override_c" not in saved
     if margin:
-        assert saved["setpoint_margin_c"] == margin
-        assert type(saved["setpoint_margin_c"]) is float
+        assert saved[margin_field] == margin
+        assert type(saved[margin_field]) is float
     else:
-        assert "setpoint_margin_c" not in saved
+        assert margin_field not in saved
 
 
 @pytest.mark.parametrize("reconfigure", [False, True])
@@ -1075,33 +1074,39 @@ async def test_disabled_setpoint_margin_adds_no_unit_fields(
 @pytest.mark.parametrize(
     "submitted, expected",
     [
-        ({}, 1.5),
-        ({"setpoint_margin_c": 0}, None),
-        ({"setpoint_margin_c": 3}, 3),
+        (None, 1.5),
+        (0, None),
+        (3, 3),
     ],
 )
+@pytest.mark.parametrize("margin_field", ["setpoint_margin_c", "setpoint_reduction_c"])
 async def test_existing_setpoint_margin_preserved_changed_or_removed(
-    hass, enable_custom_integrations, aioclient_mock, submitted, expected
+    hass, enable_custom_integrations, aioclient_mock, submitted, expected, margin_field
 ):
+    other_field = (
+        "setpoint_reduction_c"
+        if margin_field == "setpoint_margin_c"
+        else "setpoint_margin_c"
+    )
     entry, flow, result = await margin_room(
-        hass, aioclient_mock, True, setpoint_margin_c=1.5
+        hass, aioclient_mock, True, **{margin_field: 1.5, other_field: 0.5}
     )
-    assert suggested(result)["setpoint_margin_c"] == 1.5
-    assert "setpoint_margin_c" not in result["data_schema"](
-        {"temperature": "sensor.room"}
-    )
+    assert suggested(result)[margin_field] == 1.5
+    assert margin_field not in result["data_schema"]({"temperature": "sensor.room"})
+    submitted_fields = {} if submitted is None else {margin_field: submitted}
     with patch("custom_components.climatiq.async_setup_entry", return_value=True):
         result = await hass.config_entries.flow.async_configure(
-            flow, {"temperature": "sensor.room", **submitted}
+            flow, {"temperature": "sensor.room", **submitted_fields}
         )
         await hass.async_block_till_done()
     assert result["reason"] == "reconfigure_successful"
     saved = entry.data["units"][0]
     assert (saved["min_c"], saved["max_c"]) == (20, 23)
+    assert saved[other_field] == 0.5
     if expected is None:
-        assert "setpoint_margin_c" not in saved
+        assert margin_field not in saved
     else:
-        assert saved["setpoint_margin_c"] == expected
+        assert saved[margin_field] == expected
 
 
 @pytest.mark.parametrize(
@@ -1123,24 +1128,26 @@ async def test_existing_setpoint_margin_preserved_changed_or_removed(
         {},
     ],
 )
+@pytest.mark.parametrize("margin_field", ["setpoint_margin_c", "setpoint_reduction_c"])
 async def test_invalid_setpoint_margin_is_not_saved(
-    hass, enable_custom_integrations, aioclient_mock, margin
+    hass, enable_custom_integrations, aioclient_mock, margin, margin_field
 ):
-    entry, flow, _ = await margin_room(hass, aioclient_mock, True, setpoint_margin_c=1)
+    entry, flow, _ = await margin_room(hass, aioclient_mock, True, **{margin_field: 1})
     original = dict(entry.data)
     result = await hass.config_entries.flow.async_configure(
-        flow, {"temperature": "sensor.room", "setpoint_margin_c": margin}
+        flow, {"temperature": "sensor.room", margin_field: margin}
     )
     assert result["type"] is FlowResultType.FORM
-    assert result["errors"] == {"setpoint_margin_c": "invalid_setpoint_margin"}
+    assert result["errors"] == {margin_field: "invalid_setpoint_margin"}
     assert entry.data == original
 
 
 @pytest.mark.parametrize(
     "temperature", [None, "sensor.missing", "sensor.humidity", "sensor.outdoor"]
 )
+@pytest.mark.parametrize("margin_field", ["setpoint_margin_c", "setpoint_reduction_c"])
 async def test_positive_setpoint_margin_requires_external_room_sensor(
-    hass, enable_custom_integrations, aioclient_mock, temperature
+    hass, enable_custom_integrations, aioclient_mock, temperature, margin_field
 ):
     hass.states.async_set("sensor.humidity", "40", {"device_class": "humidity"})
     hass.states.async_set("sensor.outdoor", "5", {"device_class": "temperature"})
@@ -1153,11 +1160,11 @@ async def test_positive_setpoint_margin_requires_external_room_sensor(
         {
             **LIMITS,
             **({"temperature": temperature} if temperature else {}),
-            "setpoint_margin_c": 0.5,
+            margin_field: 0.5,
         },
     )
     assert result["type"] is FlowResultType.FORM
-    assert result["errors"]["setpoint_margin_c"] == "setpoint_margin_requires_sensor"
+    assert result["errors"][margin_field] == "setpoint_margin_requires_sensor"
 
 
 def test_setpoint_margin_translations_and_compatibility_hint():
@@ -1171,6 +1178,8 @@ def test_setpoint_margin_translations_and_compatibility_hint():
     for text in texts:
         room = text["config"]["step"]["room"]
         assert room["data"]["setpoint_margin_c"]
+        assert room["data"]["setpoint_reduction_c"]
+        assert room["data_description"]["setpoint_reduction_c"]
         assert "App ≥0.4.0" in room["data_description"]["setpoint_margin_c"]
         for error in ("invalid_setpoint_margin", "setpoint_margin_requires_sensor"):
             assert text["config"]["error"][error]
@@ -1992,6 +2001,99 @@ async def test_automatic_heat_saved_only_for_selected_units(
     assert entry.data["shadow_control"] and not entry.data["native_control"]
 
 
+@pytest.mark.parametrize("selection", [[], ["climate.one"]])
+async def test_native_automatic_selection_requires_start_permission_and_confirmation(
+    hass, enable_custom_integrations, aioclient_mock, selection
+):
+    from unittest.mock import AsyncMock
+
+    from homeassistant.data_entry_flow import InvalidData
+
+    entry, result = await quick_entry(hass, aioclient_mock, count=2)
+    original = deepcopy(dict(entry.data))
+    flow = result["flow_id"]
+    start_settings = {
+        "mode": "native",
+        "automatic_heat": ["climate.one"],
+        "confirm_mode_change": True,
+    }
+    with (
+        patch(
+            "custom_components.climatiq.config_flow.check_backend",
+            new_callable=AsyncMock,
+        ),
+        patch("custom_components.climatiq.async_setup_entry", return_value=True),
+    ):
+        result = await hass.config_entries.flow.async_configure(flow, start_settings)
+        assert result["step_id"] == "native_confirm"
+        field = result["data_schema"].schema["automatic_selection"]
+        assert field.config["include_entities"] == ["climate.one"]
+        assert suggested(result)["automatic_selection"] == []
+        with pytest.raises(InvalidData):
+            await hass.config_entries.flow.async_configure(
+                flow,
+                {
+                    "automatic_selection": ["climate.unit_1"],
+                    "confirm_other_controllers_disabled": True,
+                },
+            )
+        result = await hass.config_entries.flow.async_configure(
+            flow,
+            {
+                "automatic_selection": ["climate.one", "climate.one"],
+                "confirm_other_controllers_disabled": True,
+            },
+        )
+        assert result["errors"]["automatic_selection"] == "invalid_automatic_selection"
+        result = await hass.config_entries.flow.async_configure(
+            flow,
+            {
+                "automatic_selection": ["climate.one"],
+                "confirm_other_controllers_disabled": False,
+            },
+        )
+        assert result["errors"] == {
+            "confirm_other_controllers_disabled": "native_confirmation_required"
+        }
+        assert entry.data == original
+        result = await hass.config_entries.flow.async_configure(
+            flow,
+            {
+                **({"automatic_selection": selection} if selection else {}),
+                "confirm_other_controllers_disabled": True,
+            },
+        )
+        await hass.async_block_till_done()
+        assert result["reason"] == "reconfigure_successful"
+        assert entry.data["automatic_selection"] == selection
+        assert entry.data["automatic_heat"] == ["climate.one"]
+
+        result = await hass.config_entries.flow.async_init(
+            "climatiq",
+            context={
+                "source": config_entries.SOURCE_RECONFIGURE,
+                "entry_id": entry.entry_id,
+            },
+        )
+        flow = result["flow_id"]
+        await hass.config_entries.flow.async_configure(
+            flow, {"url": URL, "name": "Ignored", "control_only": True}
+        )
+        result = await hass.config_entries.flow.async_configure(flow, start_settings)
+        assert suggested(result)["automatic_selection"] == selection
+        result = await hass.config_entries.flow.async_configure(
+            flow,
+            {
+                "automatic_selection": [],
+                "confirm_other_controllers_disabled": True,
+            },
+        )
+        await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data["automatic_selection"] == []
+    assert entry.data["automatic_heat"] == ["climate.one"]
+
+
 async def test_regular_reconfigure_removes_renamed_automatic_ids_preserves_enable(
     hass, enable_custom_integrations, aioclient_mock
 ):
@@ -2072,6 +2174,7 @@ async def test_quick_stop_even_when_planner_and_unit_are_unavailable(
         [unit("climate.one", temperature="sensor.room")],
         native_control=True,
         automatic_heat=["climate.one"],
+        automatic_selection=["climate.one"],
         control_enable="input_boolean.missing",
     )
     hass.states.async_set("climate.one", "unavailable")
@@ -2093,4 +2196,5 @@ async def test_quick_stop_even_when_planner_and_unit_are_unavailable(
     assert result["reason"] == "reconfigure_successful"
     assert entry.data["shadow_control"] and not entry.data["native_control"]
     assert entry.data["automatic_heat"] == []
+    assert entry.data["automatic_selection"] == []
     assert entry.data["control_enable"] == "input_boolean.missing"

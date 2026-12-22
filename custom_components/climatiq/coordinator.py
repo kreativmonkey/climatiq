@@ -255,6 +255,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         samples = self.samples[unit["climate"]]
         if (
             not source
+            or source.attributes.get("restored")
+            or source.attributes.get("assumed_state")
             or room["room_c"] is None
             or not 0 <= (now - source.last_reported).total_seconds() <= 1800
         ):
@@ -556,7 +558,14 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 if source
                 else None,
             }
-            if unit["climate"] in self.suspect:
+            if unit["climate"] in self.suspect or any(
+                state
+                and (
+                    state.attributes.get("restored")
+                    or state.attributes.get("assumed_state")
+                )
+                for state in (source, climate)
+            ):
                 temperature = None
                 inputs["hold_last_forecast"] = False
             observations.append((unit["climate"], temperature, inputs))
@@ -702,47 +711,51 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             for unit, profile, result in zip(
                 config["units"], profiles, results, strict=True
             ):
-                if not unit.get("setpoint_margin_c"):
+                margin = unit.get("setpoint_margin_c", 0)
+                reduction = unit.get("setpoint_reduction_c", 0)
+                if not (margin or reduction):
                     continue
-                active = (
-                    self.shadow or self.native.status(unit["climate"])[0] == "active"
+                entity = unit["climate"]
+                active = self.shadow or self.native.status(entity)[0] == "active"
+                # A lowering-only allowance can never authorize a higher target.
+                reducing = bool(
+                    profile["samples"] and profile["samples"][-1][1] > profile["max_c"]
                 )
-                original = unit
-                away = result.get("occupancy_plan", {}).get("mode") in (
-                    "away",
-                    "vacation",
-                )
+                limit = max(margin, reduction) if reducing else margin
                 if config.get("adaptive_range") and profile["samples"]:
-                    direction = (
-                        "raise"
-                        if profile["samples"][-1][1] < profile["min_c"]
-                        else "reduce"
-                    )
-                    suggestion = self.learning.suggestions.get(unit["climate"], {})
-                    limit = suggestion.get("directional_margin_c", {}).get(direction)
+                    direction = "reduce" if reducing else "raise"
+                    suggestion = self.learning.suggestions.get(entity, {})
+                    learned = suggestion.get("directional_margin_c", {}).get(direction)
                     step = profile["step_c"]
                     supported = (
-                        (limit // step) * step if limit and step in (0.5, 1) else 0
+                        (learned // step) * step if learned and step in (0.5, 1) else 0
                     )
-                    unit = {
-                        **unit,
-                        "setpoint_margin_c": min(supported, unit["setpoint_margin_c"]),
-                    }
-                if (
-                    away
-                    and profile["samples"]
-                    and profile["samples"][-1][1] > profile["max_c"]
+                    limit = min(supported, limit)
+                if reducing and result.get("occupancy_plan", {}).get("mode") in (
+                    "away",
+                    "vacation",
                 ):
-                    # Never extend a reduction beyond the temporary lower bound.
-                    unit = {**unit, "setpoint_margin_c": 0}
+                    limit = 0
                 result["setpoint_margin_status"] = self.guard.apply(
-                    unit, profile, now, compatible and active
+                    {**unit, "setpoint_margin_c": limit},
+                    profile,
+                    now,
+                    compatible and active,
                 )
-                unit = original
-                result["configured_setpoint_margin_c"] = unit["setpoint_margin_c"]
+                result["configured_setpoint_margin_c"] = margin
+                if reduction:
+                    result["configured_setpoint_reduction_c"] = reduction
                 result["effective_setpoint_margin_c"] = profile.get(
                     "setpoint_margin_c", 0
                 )
+                if isinstance(self.native, NativeControl):
+                    # Reserve the gentler step even while its evidence accumulates.
+                    self.native.selection.reserve_reduction(
+                        entity,
+                        profile,
+                        max(margin, reduction) if reducing else 0,
+                        limit,
+                    )
         self.ventilation = {}
         try:
             forecasts = await self._async_thermal(config, dt_util.utcnow())
@@ -796,6 +809,22 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 )
         if isinstance(self.native, NativeControl):
             self.native.economics = economics
+            if config.get("automatic_selection"):
+                self.native.selection.passive_samples = {
+                    u["climate"]: info["building_model"]["passive_samples"]
+                    for u, info in zip(config["units"], diagnostics, strict=True)
+                    if "passive_samples" in info.get("building_model", {})
+                }
+                self.native.selection.home = all(
+                    info.get("occupancy_plan", {}).get("mode") == "home"
+                    for info in diagnostics
+                )
+                self.native.selection.watts = _thermal_reading(
+                    self.hass, config.get("power_sensor"), dt_util.utcnow(), "power", 75
+                )
+                self.native.selection.inhibited = self.activity.get(
+                    "defrost_state"
+                ) in ("possible", "active")
             if self.native.mpc:
                 current = dt_util.utcnow()
                 self.native.mpc.air = {

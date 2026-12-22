@@ -445,6 +445,17 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
         if self.climate in self.coordinator.config_entry.data.get("automatic_heat", []):
             result["automatic_heat"] = True
         if self.coordinator.native:
+            native = self.coordinator.native
+            if self.climate in self.coordinator.config_entry.data.get(
+                "automatic_selection", []
+            ):
+                result["automatic_selection"] = True
+                result["auto_stopped_at"] = native.data.get("auto_stopped", {}).get(
+                    self.climate
+                )
+                result["selection_proposal"] = native.selection.diagnostics.get(
+                    self.climate
+                )
             if self.coordinator.native.data.get("held", {}).get(self.climate):
                 result["resume_required"] = True
             result["last_readback"] = self.coordinator.native.data.get(
