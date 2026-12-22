@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import logging
 from math import isfinite
 from pathlib import Path
+from statistics import mean
 
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
@@ -17,6 +18,41 @@ from .fan_levels import _percent
 from .learning import _read_seed
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _price_window(raw, config, now, meter):
+    fixed = config.get("fixed_eur_kwh")
+    if type(fixed) not in (int, float) or not 0 <= fixed <= 5:
+        fixed = None
+    variable = any(
+        config.get(key)
+        for key in ("price_entity", "pv_entity", "pv_tomorrow_entity", "surplus_entity")
+    )
+    enabled = config.get("economic_control") is True
+    window = slots(
+        raw,
+        {**config, "fixed_eur_kwh": fixed},
+        now,
+        ac_power_w=meter.get("power_w") if meter.get("power_fresh") else None,
+        allow_unpriced=enabled and variable and not config.get("price_entity"),
+    )
+    if variable and not enabled:
+        # A single ranking price gives no incentive to shift load or chase PV.
+        price = mean(s["price"] for s in window) if window else fixed
+        if price is None:
+            return []
+        return [
+            {"price": price, "solar_kw": 0, "flat": True, "ranking_only": True}
+            for _ in range(mpc_policy.HORIZON)
+        ]
+    for slot in window:
+        if not variable:
+            slot["flat"] = True
+        if not enabled:
+            slot["outdoor_c"] = None
+        if slot["price"] is None:
+            slot.update(price=mpc_policy.NOMINAL_EUR_KWH, ranking_only=True)
+    return window
 
 
 def mpc_store(hass, entry_id):
@@ -396,11 +432,7 @@ class PredictiveControl:
             frame = self._frame(units)
             self.reference_frame = frame
             labels = {}
-            window = (
-                slots(raw, self.config, now)
-                if self.config.get("economic_control") is True
-                else []
-            )
+            window = _price_window(raw, self.config, now, self.meter)
             if not frame:
                 mpc_learning.reset_pending(self.model)
                 plan = {}
@@ -462,7 +494,7 @@ class PredictiveControl:
                 "power_fresh": frame["power_fresh"],
                 "imported": self.imported,
                 "target_samples": list(self.model.get("target_samples", [])),
-                "price_slots": len(window),
+                "price_slots": sum(not s.get("ranking_only") for s in window),
                 "ventilation_correction_k": {
                     u["entity"]: mpc_learning.air_correction(self.model, u)
                     for u in frame["units"]

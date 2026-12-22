@@ -8,10 +8,11 @@ available PV is allocated independently to every indoor unit.
 
 from dataclasses import dataclass
 from math import isfinite
-from statistics import median
+from statistics import mean, median
 
 HORIZON = 8
 STEP_HOURS = 0.25
+NOMINAL_EUR_KWH = 0.30
 # Bound work in the HA executor even with many rooms and admissible actions.
 BEAM_WIDTH = 5
 MAX_CHANGES = 16
@@ -20,6 +21,7 @@ MAX_CHANGES = 16
 @dataclass
 class _Path:
     frame: dict
+    cold_slots: tuple = ()
     steps: tuple = ()
     power: tuple = ()
     rooms: tuple = ()
@@ -96,17 +98,19 @@ def _moves(path, initial):
                 return
 
 
-def _comfort(unit, temp, confidence):
+def _comfort(unit, temp, confidence, preceding):
     """Asymmetric discomfort, with a reserve for uncertain forecasts near the band."""
     # The reserve is capped for narrow comfort bands. Penalize the cold side
     # more heavily, especially when a deficit persists over several slots.
     reserve = min(0.15 * (1 - confidence), (unit["max_c"] - unit["min_c"]) / 4)
     cold = max(0.0, unit["min_c"] + reserve - temp)
     hot = max(0.0, temp - unit["max_c"] + reserve)
-    return 8 * cold + 4 * cold**2 + 4 * hot + 2 * hot**2
+    return (
+        (8 * cold + 4 * cold**2) * min(2, 1 + 0.25 * preceding) + 4 * hot + 2 * hot**2
+    )
 
 
-def _advance(path, move, predict, state, slot, export, terminal):
+def _advance(path, move, predict, state, slot, export, terminal, secondary=0):
     frame = path.frame
     index, change = move
     actions = list(frame["units"])
@@ -135,12 +139,12 @@ def _advance(path, move, predict, state, slot, export, terminal):
         return None
 
     # Charge all solar consumption at the forgone export tariff. In the
-    # objective, bound price leverage and never reward wasting electricity.
+    # objective, never reward wasting electricity at negative prices.
     kw = watts / 1000
     solar = min(kw, slot["solar_kw"]) if export is not None else 0
     price = slot["price"]
     cost = STEP_HOURS * ((kw - solar) * price + solar * (export or 0))
-    score = path.score + min(kw * STEP_HOURS, max(0, cost)) + 0.04 * kw * STEP_HOURS
+    score = path.score + max(0, cost) + secondary * kw * STEP_HOURS
     if change:
         # Keep a reversible quiet fan reduction cheaper than a temperature
         # change. Mode transitions also incur a compressor cycling penalty.
@@ -148,13 +152,18 @@ def _advance(path, move, predict, state, slot, export, terminal):
         score += 0.008 * (1 - confidence)
 
     units = []
-    for u, t in zip(actions, rooms, strict=True):
+    cold_slots = []
+    for i, (u, t) in enumerate(zip(actions, rooms, strict=True)):
         # A long-range recovery can begin inside this two-hour rollout.
         band = u.get("return_band")
         if band and frame["ts"] + 900 >= band["resume_ts"]:
             u = {**u, "min_c": band["home_min_c"], "max_c": band["home_max_c"]}
         delta = t - u["room_c"]
-        score += (STEP_HOURS + (0.5 if terminal else 0)) * _comfort(u, t, confidence)
+        preceding = path.cold_slots[i] if path.cold_slots else 0
+        cold_slots.append(preceding + 1 if t < u["min_c"] else 0)
+        score += (STEP_HOURS + (0.5 if terminal else 0)) * _comfort(
+            u, t, confidence, preceding
+        )
         score += 0.04 * abs(delta)
         if u["mode"] == "heat":
             score += STEP_HOURS * 0.18 * (u["fan"] / 100) ** 2
@@ -162,6 +171,7 @@ def _advance(path, move, predict, state, slot, export, terminal):
         units.append({**u, "room_c": t, "trend": delta, "air_k_h": 0})
 
     return _Path(
+        cold_slots=tuple(cold_slots),
         frame={
             **frame,
             "ts": frame["ts"] + 900,
@@ -211,7 +221,7 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None):
     """Return one admissible move and its joint forecast. Replan on new evidence.
 
     Prices are EUR/kWh. With incomplete prices use the median known price for
-    ranking uncovered slots, or just energy when none are known. In both cases
+    ranking uncovered slots, or the nominal price when none are known. In both cases
     suppress the total EUR estimate. Unsupported model branches are discarded.
     """
     if predictor is None:
@@ -241,8 +251,15 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None):
         for s in window
     ):
         raise ValueError("invalid economic forecast")
-    complete = len(window) == HORIZON
-    fallback = median(s["price"] for s in window) if window else 0
+    complete = len(window) == HORIZON and not any(s.get("ranking_only") for s in window)
+    fallback = median(s["price"] for s in window) if window else NOMINAL_EUR_KWH
+    # Keep consumption secondary to shifting cost. A cent per kWh still
+    # discourages waste when all available prices are near zero.
+    secondary = 0
+    if window and not window[0].get("flat"):
+        secondary = max(0.01, 0.1 * mean(abs(s["price"]) for s in window))
+    elif fallback <= 0:
+        secondary = 0.01
     window.extend([{"price": fallback, "solar_kw": 0}] * (HORIZON - len(window)))
     export = export_eur_kwh if _number(export_eur_kwh, -100, 100) else None
 
@@ -254,7 +271,14 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None):
         for path in paths:
             for move in _moves(path, initial):
                 candidate = _advance(
-                    path, move, predictor, state, slot, export, step == HORIZON - 1
+                    path,
+                    move,
+                    predictor,
+                    state,
+                    slot,
+                    export,
+                    step == HORIZON - 1,
+                    secondary,
                 )
                 if candidate is not None and isfinite(candidate.score):
                     if path is baseline and move[0] is None:

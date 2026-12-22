@@ -288,3 +288,140 @@ def test_prefer_quieter_fan_when_returning_from_slight_overheating():
 
     current = frame(room(room_c=23.1, options=[{"fan": 20}]))
     assert plan({}, current, [], None, predictor=forecast)["change"] == {"fan": 20}
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("fixed", [None, 0.42, -1])
+def test_flat_consumption_and_real_total(enabled, fixed):
+    from custom_components.climatiq.mpc import _price_window
+    from integration_tests.test_economic_slots import NOW
+
+    current = frame(room(options=[{"setpoint_c": 21.5}]))
+
+    def forecast(state, current, actions):
+        return {
+            **steady(state, current, actions),
+            "confidence": 1,
+            "power_w": 600 - 50 * (actions[0]["setpoint_c"] < 22),
+        }
+
+    window = _price_window(
+        {}, {"economic_control": enabled, "fixed_eur_kwh": fixed}, NOW, {}
+    )
+    result = plan({}, current, window, None, predictor=forecast)
+    assert result["change"] == {"setpoint_c": 21.5}
+    assert result["energy_kwh"] == pytest.approx(1.1)
+    if fixed == 0.42:
+        assert result["cost_eur"] == pytest.approx(1.1 * fixed)
+    else:
+        assert result["cost_eur"] is None
+
+
+def test_nominal_ranking_beats_hold():
+    def forecast(state, current, actions):
+        return {
+            **steady(state, current, actions),
+            "confidence": 1,
+            "power_w": 600 - 50 * (actions[0]["setpoint_c"] < 22),
+        }
+
+    result = plan(
+        {}, frame(room(options=[{"setpoint_c": 21.5}])), [], None, predictor=forecast
+    )
+    assert result["change"] == {"setpoint_c": 21.5}
+    assert result["cost_eur"] is None
+
+
+def test_dynamic_shift_requires_permission():
+    from custom_components.climatiq.mpc import _price_window
+    from integration_tests.test_economic_slots import NOW, CONFIG, plan as context
+
+    data = context()
+    data["prices"][0]["eur_per_kwh"] = 0.05
+    data["prices"][1]["eur_per_kwh"] = 0.85
+    data["pv_production"] = []
+    data["current_surplus_kw"] = 0
+    current = frame(room(options=[{"setpoint_c": 22.5}]))
+
+    def forecast(state, current, actions):
+        # Preheating during the first hour saves slightly less in hour two.
+        early = current["ts"] < 4600
+        boost = actions[0]["setpoint_c"] > 22
+        warm = current["units"][0]["room_c"] > 22
+        return {
+            "rooms_c": [22.1 if warm or (early and boost) else 22],
+            "power_w": 300
+            + (
+                800
+                if early and boost and not warm
+                else 750
+                if current["ts"] == 4600 and not warm
+                else 0
+            ),
+            "confidence": 1,
+        }
+
+    def solve(enabled):
+        window = _price_window(data, {**CONFIG, "economic_control": enabled}, NOW, {})
+        if not enabled:
+            assert [s["price"] for s in window] == pytest.approx([0.45] * 8)
+        return plan({}, current, window, 0.08, predictor=forecast)
+
+    flat, shift = solve(False), solve(True)
+    assert flat["change"] == {} and flat["cost_eur"] is None
+    assert shift["energy_kwh"] > flat["energy_kwh"]
+    assert (
+        shift["cost_eur"]
+        < sum(
+            w * p for w, p in zip(flat["power_w"], [0.05] * 4 + [0.85] * 4, strict=True)
+        )
+        / 4000
+    )
+
+
+@pytest.mark.parametrize("price", [0, -0.25])
+def test_no_waste_at_nonpositive_prices(price):
+    def forecast(state, current, actions):
+        return {
+            **steady(state, current, actions),
+            "power_w": 1000 if actions[0]["setpoint_c"] > 22 else 300,
+        }
+
+    result = plan(
+        {},
+        frame(room(options=[{"setpoint_c": 22.5}])),
+        slots(*([price] * 8)),
+        None,
+        predictor=forecast,
+    )
+    assert result["energy_kwh"] == pytest.approx(0.6)
+
+
+def test_persistent_cold_cost_and_early_recovery():
+    from custom_components.climatiq.core.mpc_policy import _advance, _Path
+
+    current = frame(room(room_c=20.7, fan=0, options=[{"setpoint_c": 22.5}]))
+
+    def cold(state, current, actions):
+        return {"rooms_c": [20.7], "power_w": 0, "confidence": 1}
+
+    path = _Path(current)
+    costs = []
+    for _ in range(8):
+        previous = path.score
+        path = _advance(path, (None, {}), cold, {}, slots(0)[0], None, False)
+        costs.append(path.score - previous)
+    assert sum(costs) > 8 * costs[0]
+    assert costs == pytest.approx(
+        [costs[0] * f for f in (1, 1.25, 1.5, 1.75, 2, 2, 2, 2)]
+    )
+
+    def recover(state, current, actions):
+        return {
+            **cold(state, current, actions),
+            "rooms_c": [21 if actions[0]["setpoint_c"] > 22 else 20.7],
+        }
+
+    assert plan({}, current, [], None, predictor=recover)["change"] == {
+        "setpoint_c": 22.5
+    }
