@@ -138,7 +138,7 @@ For example, the room remains below 21.5 °C with the indoor unit already set to
 
 **Optional learning trials** use up to 5% of eligible running time per outdoor unit. The first 15-minute trial needs five hours of credit-earning operation. One indoor unit must be heating alone with fresh outdoor temperature and measured system power. The room must be stable in the lower half of its comfort band with at least 0.25 K of margin on either side. Each trial compares 15 minutes before, 15 minutes at the next speed and 15 minutes after returning. These comparisons cannot establish causation or guarantee savings. Missing data, changed conditions or user intervention invalidate the comparison. Delayed returns count against the budget.
 
-See the room sensor's `fan_decision` attribute for the reason, device readback, previous assistance and learning budget. A negative result blocks the same combination of room, speed pair, target and outdoor temperature bin. Positive results also retire that trial. Uncertain results require more observation before a retry.
+See the room sensor's `fan_decision` attribute for the reason, device readback, previous assistance and learning budget. A negative result blocks the same combination of room, speed pair, target and outdoor temperature bin. This still applies without a power reading. If outdoor temperature is missing, a negative result in any outdoor bin blocks that combination. Positive results also retire that trial. Uncertain results require more observation before a retry.
 
 ### Predictive heating and load forecast
 

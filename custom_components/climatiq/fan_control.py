@@ -1,5 +1,6 @@
 """One reversible indoor fan change per outdoor system, serialized by NativeControl."""
 
+from copy import deepcopy
 from datetime import timedelta
 import logging
 import math
@@ -188,6 +189,10 @@ class FanControl:
             # Reserve from the request, including the time spent waiting for the echo.
             if not fan_trials.ready(self.ledger, step["key"], issued.timestamp()):
                 return
+            # Persist the reservation with pending so a restart cannot lose it.
+            # Keep the original ledger until the final preflight succeeds.
+            prior_ledger = self.ledger
+            data["fan_learning"] = deepcopy(prior_ledger)
             fan_trials.start(self.ledger, step["key"], issued.timestamp())
         previous = data["next_at"]
         data["pending"] = {
@@ -229,8 +234,7 @@ class FanControl:
             or (returning and self._next(entity, target) != original)
         ):
             if step["action"] == "explore":
-                fan_trials.abort(self.ledger, check.timestamp(), "inputs_changed")
-                fan_trials.restore(self.ledger, check.timestamp())
+                data["fan_learning"] = prior_ledger
             data["pending"] = None
             data["next_at"] = previous
             await parent._save()
@@ -247,7 +251,7 @@ class FanControl:
             _LOGGER.warning("Fan call failed, waiting for device readback")
 
     def _trial_key(self, entity, before, after, profile):
-        if self.outdoor is None or self.watts is None or self.watts <= 0:
+        if self.outdoor is None:
             return None
         return f"{entity}:{before}>{after}:{math.floor(self.outdoor / 5)}:{profile['setpoint_c']:g}"
 
@@ -287,6 +291,8 @@ class FanControl:
         key = room = None
         if (
             len(active) == 1
+            and self.watts is not None
+            and self.watts > 0
             and self.config.get("fan_exploration") is True
             and not self.inhibited
             and not command
@@ -441,12 +447,28 @@ class FanControl:
                 or command["to_c"] <= command["from_c"]
             ):
                 continue
-            cooldown = (info["last_assist"] or {}).get("retry_at", 0) > now.timestamp()
             before = data["observed"][entity][2]
             target = self._next(entity, before)
+            if not target:
+                info["reason"] = "no_adjacent_level"
+                continue
+            cooldown = (info["last_assist"] or {}).get("retry_at", 0) > now.timestamp()
             context = self._trial_key(entity, before, target, p)
-            learned = fan_trials.status(self.ledger, context)["last_result"]
-            if cooldown or learned == "negative":
+            if context is None:
+                # Missing weather cannot rule out any previously harmful bin.
+                prefix = f"{entity}:{before}>{target}:"
+                suffix = f":{p['setpoint_c']:g}"
+                negative = any(
+                    candidate.startswith(prefix)
+                    and candidate.endswith(suffix)
+                    and evidence["result"] == "negative"
+                    for candidate, evidence in self.ledger["evidence"].items()
+                )
+            else:
+                negative = (
+                    fan_trials.status(self.ledger, context)["last_result"] == "negative"
+                )
+            if cooldown or negative:
                 info["reason"] = "cooldown" if cooldown else "negative_trial"
                 continue
             assist = not explore_only and _evidence(p, False)

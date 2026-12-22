@@ -45,7 +45,7 @@ def test_adjacent_with_two_limits(current, expected):
     "fan_plant", [{"config": {"fan_exploration": True}}], indirect=True
 )
 @pytest.mark.parametrize(
-    "outcome", ["success", "missing_power", "manual", "more_power"]
+    "outcome", ["success", "missing_power", "manual", "more_power", "recheck"]
 )
 async def test_measured_trial_and_restore(hass, fan_plant, freezer, outcome):
     entry, writes, _, _ = fan_plant
@@ -84,6 +84,22 @@ async def test_measured_trial_and_restore(hass, fan_plant, freezer, outcome):
         for _ in range(29):
             await observe(hass, entry, freezer, 30, "21.8")
         assert writes == []
+        if outcome == "recheck":
+            save = native._save
+
+            async def change_after_save():
+                await save()
+                if native.data["pending"]:
+                    hass.states.async_set(ROOM, "21.9", ROOM_ATTRS)
+
+            with patch.object(native, "_save", side_effect=change_after_save):
+                await observe(hass, entry, freezer, 30, "21.8")
+            assert writes == []
+            assert native.data["pending"] is None
+            assert fan.ledger["evidence"][context]["attempts"] == 0
+            assert fan.ledger["recent"] == []
+            assert fan_trials.ready(fan.ledger, context, dt_util.utcnow().timestamp())
+            return
         await observe(hass, entry, freezer, 30, "21.8")
         assert writes == [UP]
         assert fan.ledger["reserved_s"] == 900
@@ -212,3 +228,50 @@ async def test_reload_can_only_restore_still_confirmed_fan(hass, fan_plant, free
     assert writes == [UP, DOWN]
     await echo(hass, entry, "20%")
     assert "fan_owned" not in entry.runtime_data.native.data
+
+
+@pytest.mark.parametrize(
+    "outdoor,watts,blocked", [(None, 500, True), (7, None, True), (12, None, False)]
+)
+async def test_negative_assist_without_meter_or_weather(
+    hass, fan_plant, freezer, outdoor, watts, blocked
+):
+    entry, writes, _, _ = fan_plant
+    fan = entry.runtime_data.native.fan
+    key = f"{CLIMATE}:20%>40%:1:24"
+    fan_trials.tick(fan.ledger, dt_util.utcnow().timestamp(), key, 21.8, 500, 7)
+    fan.ledger["evidence"][key]["result"] = "negative"
+
+    def reading(hass, entity, now, kind, *args, **kwargs):
+        return {"temperature": outdoor, "power": watts}.get(kind)
+
+    with patch(
+        "custom_components.climatiq.coordinator._thermal_reading", side_effect=reading
+    ):
+        await stalled(hass, fan_plant, freezer)
+    assert writes == ([] if blocked else [UP])
+    if blocked:
+        assert fan.diagnostics[CLIMATE]["reason"] == "negative_trial"
+
+
+async def test_lost_adjacent_level_before_assist(hass, fan_plant, freezer):
+    entry, writes, requests, _ = fan_plant
+    fan = entry.runtime_data.native.fan
+    await refresh(hass, entry)
+    for _ in range(3):
+        await observe(hass, entry, freezer)
+    account = fan._account
+
+    async def lose_level(*args):
+        result = await account(*args)
+        state = hass.states.get(CLIMATE)
+        hass.states.async_set(
+            CLIMATE, "heat", {**state.attributes, "fan_modes": ["20%"]}
+        )
+        return result
+
+    with patch.object(fan, "_account", side_effect=lose_level):
+        await observe(hass, entry, freezer)
+    assert writes == []
+    assert requests == []
+    assert fan.diagnostics[CLIMATE]["reason"] == "no_adjacent_level"
