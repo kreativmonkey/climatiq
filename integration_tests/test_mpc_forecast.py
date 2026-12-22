@@ -138,3 +138,17 @@ def test_malformed_quarter_is_skipped(caplog):
     assert result["power_w"][0] == 400
     assert history["quarters"] == {"900": [360000, 900]}
     assert "quarter" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"), [("trim_day", {}), ("quarters", []), ("sample", [None, 370])]
+)
+def test_bad_profile_field_recovers_in_place(field, bad, caplog):
+    history = {"quarters": {"900": [360000, 900]}, field: bad}
+    assert forecast(history, frame(2711, 400), {}, [])["power_w"][0] == 400
+    assert field in caplog.text
+    assert forecast(history, frame(2948, 420), {}, [])["power_w"][0] == 420
+    assert history["trim_day"] == 0
+    assert history["quarters"]["2700"] == [400 * 237, 237]
+    if field != "quarters":
+        assert history["quarters"]["900"] == [360000, 900]
