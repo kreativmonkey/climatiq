@@ -85,7 +85,7 @@ def test_short_heating_bursts_never_settle():
 
 def test_five_minute_spacing_works_but_longer_gaps_do_not():
     assert learned_range(history(step=300), 20, 23, 0.5)["margin_c"] == 1
-    result = learned_range(history(step=301, duration=3010), 20, 23, 0.5)
+    result = learned_range(history(step=361, duration=3610), 20, 23, 0.5)
     assert result["margin_c"] is None
     assert result["evidence"]["rejected"]["gap"] > 0
 
@@ -234,3 +234,11 @@ def test_invalid_configuration_is_json_safe(low, high, step):
     assert result["status"] == "invalid_config"
     assert result["margin_c"] is None
     json.dumps(result, allow_nan=False)
+
+
+def test_jittered_room_reports_survive_frequent_refreshes():
+    rows = history(step=30, duration=3300)
+    for at, _, data in rows:
+        day, offset = divmod(at - START, DAY)
+        data["room_reported_at"] = START + day * DAY + (offset // 300.1) * 300.1
+    assert learned_range(rows, 20, 23, 0.5)["status"] == "supported_observation"

@@ -587,3 +587,20 @@ async def test_last_known_rejects_economy_even_with_favorable_validated_plan(
     assert requests[-1]["units"][0]["last_known"] is True
     assert "economic_step" not in requests[-1]["units"][0]
     assert writes == []
+
+
+async def test_range_with_poll_jitter_and_manual_refresh(hass, plant):
+    entry, _, _ = plant
+    model = Learning(hass, entry, {CLIMATE: ThermalModel()})
+    start = dt_util.utcnow().timestamp() // 300 * 300 - 3 * 86400
+    for day in range(3):
+        polls = [30.05 * i + 12 for i in range(120)]
+        for offset in sorted([*polls, 1201]):
+            at = start + day * 86400 + offset
+            model.record(
+                CLIMATE,
+                at,
+                22,
+                {"mode": "heat", "setpoint_c": 25, "room_reported_at": at - 1},
+            )
+    assert model.suggestions[CLIMATE]["status"] == "supported_observation"
