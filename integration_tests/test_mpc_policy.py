@@ -149,7 +149,7 @@ def test_preheat_ahead_of_higher_prices_instead_of_waiting_for_a_deficit():
             "confidence": 1,
         }
 
-    current = frame(room(room_c=21.5, options=[{"setpoint_c": 22.5}]))
+    current = frame(room(room_c=21.5, target_c=21.1, options=[{"setpoint_c": 22.5}]))
     cheap = slots(0.05, 0.05, *([0.8] * 6))
     result = plan({}, current, cheap, 0, predictor=predict)
     assert result["change"] == {"setpoint_c": 22.5}
@@ -245,7 +245,9 @@ def test_real_model_during_warmup_prefers_the_quieter_first_move():
 
 
 def test_repeated_mode_switches_are_not_a_valid_way_to_exploit_prices():
-    current = frame(room(mode="off", room_c=20.9, options=[{"mode": "heat"}]))
+    current = frame(
+        room(mode="off", room_c=20.9, target_c=21.1, options=[{"mode": "heat"}])
+    )
 
     def predict(state, current, actions):
         on = actions[0]["mode"] == "heat"
@@ -400,7 +402,9 @@ def test_no_waste_at_nonpositive_prices(price):
 def test_persistent_cold_cost_and_early_recovery():
     from custom_components.climatiq.core.mpc_policy import _advance, _Path
 
-    current = frame(room(room_c=20.7, fan=0, options=[{"setpoint_c": 22.5}]))
+    current = frame(
+        room(room_c=20.7, target_c=21, fan=0, options=[{"setpoint_c": 22.5}])
+    )
 
     def cold(state, current, actions):
         return {"rooms_c": [20.7], "power_w": 0, "confidence": 1}
@@ -460,3 +464,55 @@ def test_zero_fixed_tariff_still_prefers_lower_consumption():
     result = plan({}, current, window, None, predictor=forecast)
     assert result["energy_kwh"] == pytest.approx(1.12)
     assert result["cost_eur"] == 0
+
+
+@pytest.mark.parametrize("target", [None, 22.4])
+def test_flat_heat_holds_near_comfort_target(target):
+    unit = room(options=[{"setpoint_c": 21.5}, {"setpoint_c": 22.5}])
+    if target is not None:
+        unit["target_c"] = target
+
+    def forecast(state, current, actions):
+        u = actions[0]
+        offset = u["setpoint_c"] - 22
+        return {
+            "rooms_c": [u["room_c"] + 0.25 * offset],
+            "power_w": 600 + 800 * offset,
+            "confidence": 0.95,
+        }
+
+    result = plan({}, frame(unit), [], None, predictor=forecast)
+    assert all(abs(t[0] - (target or 22)) <= 0.25 for t in result["rooms_c"][3:])
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_dip_requires_cheaper_preheat(enabled):
+    from custom_components.climatiq.mpc import _price_window
+    from integration_tests.test_economic_slots import NOW, CONFIG, plan as context, at
+
+    data = context()
+    data["prices"] = [
+        {"start": at(i), "end": at(i + 30), "eur_per_kwh": 0.05 if i == 0 else 0.65}
+        for i in range(0, 120, 30)
+    ]
+    config = {"price_entity": CONFIG["price_entity"], "economic_control": enabled}
+    window = _price_window(data, config, NOW, {})
+
+    def forecast(state, current, actions):
+        u = actions[0]
+        boost = u["setpoint_c"] > 22
+        return {
+            "rooms_c": [u["room_c"] + (0.20 if boost else -0.15)],
+            "power_w": 750 if boost else 300,
+            "confidence": 1,
+        }
+
+    current = frame(room(options=[{"setpoint_c": 22.5}]))
+    result = plan({}, current, window, None, predictor=forecast)
+    temps = [t[0] for t in result["rooms_c"]]
+    if enabled:
+        assert result["change"] == {"setpoint_c": 22.5}
+        assert min(temps[:2]) > 22
+        assert 21.5 <= min(temps[2:]) < 21.75
+    else:
+        assert min(temps) >= 21.75

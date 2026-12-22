@@ -140,7 +140,7 @@ def _options(native, i, p, u, now, command):
     if low <= room <= high:
         # Keep a comfort reserve. Never increase above the band or lower
         # through it. A high heating target may unwind one step at a time.
-        middle = (low + high) / 2
+        middle = u["target_c"]
         if (
             room >= middle
             and room + u["trend"] >= middle
@@ -149,12 +149,8 @@ def _options(native, i, p, u, now, command):
             u["options"].append({"setpoint_c": target - step})
         if (
             room < middle
-            and target + step <= min(high, p["device_max_c"])
-            and (
-                room + u["trend"] <= low
-                or native.entry.data.get("economic_control") is True
-            )
-        ):
+            or (room == middle and native.entry.data.get("economic_control") is True)
+        ) and target + step <= min(high, p["device_max_c"]):
             u["options"].append({"setpoint_c": target + step})
     labels = _fan_choices(native, i, p, u, now)
     u["options"].extend({"fan": v} for v in labels)
@@ -211,6 +207,7 @@ class PredictiveControl:
         self.loaded = False
         self.model_reset = False
         self.deviations = {}
+        self.preheats = {}
         self.checkpoint = 0
         self.inputs = None
         self.reference_frame = None
@@ -361,6 +358,11 @@ class PredictiveControl:
             )
             return None
         frame = {**self.meter, "outdoor_c": outdoor, "units": []}
+        preferences = {
+            sensor.climate: sensor.comfort_preference()
+            for sensor in self.hass.data.get(DOMAIN, ())
+            if sensor.coordinator.config_entry is self.native.entry
+        }
         for i, p in enumerate(units):
             entity = self.native.devices[i]
             device = self.hass.states.get(entity)
@@ -392,6 +394,9 @@ class PredictiveControl:
                     "room_c": samples[-1][1],
                     "min_c": p["min_c"],
                     "max_c": p["max_c"],
+                    "target_c": mpc_policy.comfort_target(
+                        p, preferences.get(entity, {})
+                    ),
                     "setpoint_c": p["setpoint_c"],
                     "fan": _level(device.attributes.get("fan_mode")),
                     "trend": _trend(samples),
@@ -453,6 +458,25 @@ class PredictiveControl:
             if temp < unit["min_c"]:
                 record["below_since"] = stamp
 
+    def _confirmed_preheat(self, room, now):
+        """Carry a cheap step into replans only after an echo and a measured rise."""
+        entity = room["entity"]
+        step = self.preheats.get(entity)
+        if not step:
+            return
+        age = now - step["ts"]
+        if age >= 7200 or room["room_c"] < room["min_c"] or room["mode"] != "heat":
+            del self.preheats[entity]
+            return
+        if (
+            age <= 900
+            and room["setpoint_c"] == step["setpoint"]
+            and room["room_c"] > max(step["start"], room["target_c"])
+        ):
+            step["confirmed"] = True
+        if step.get("confirmed"):
+            room["preheat_price"] = step["price"]
+
     async def decide(self, units, command, priority):
         """Return (index, change, fan label) or None for native fallback."""
         if not self.loaded or self.inputs is None:
@@ -474,6 +498,9 @@ class PredictiveControl:
                 mpc_learning.reset_pending(self.model)
                 plan = {}
             else:
+                if window and not window[0].get("flat"):
+                    for room in frame["units"]:
+                        self._confirmed_preheat(room, frame["ts"])
                 if not priority and frame["power_fresh"]:
                     for i, (p, u) in enumerate(zip(units, frame["units"], strict=True)):
                         labels[i] = _options(self.native, i, p, u, now, command)
@@ -570,6 +597,22 @@ class PredictiveControl:
             }
             if overrode:
                 self.diagnostics["overrode_correction"] = overrode
+            if "setpoint_c" in change and window and not window[0].get("flat"):
+                room = frame["units"][i]
+                if (
+                    change["setpoint_c"] > room["setpoint_c"]
+                    and room["room_c"] >= room["min_c"]
+                ):
+                    self.preheats[room["entity"]] = {
+                        "ts": frame["ts"],
+                        "start": room["room_c"],
+                        "setpoint": change["setpoint_c"],
+                        "price": mpc_policy.effective_price(
+                            window[0],
+                            self.config.get("export_eur_kwh"),
+                            plan["power_w"][0],
+                        ),
+                    }
             selection = i, change, labels[i][change["fan"]] if "fan" in change else None
             self.rollout = frame, plan
             return selection

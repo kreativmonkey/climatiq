@@ -606,3 +606,61 @@ async def test_emergency_uses_observed_recovery(hass, fan_plant, freezer, case):
         ]
         assert mpc.diagnostics["reason"] == "emergency_correction"
         assert mpc.diagnostics["sub_reason"] == case
+
+
+@pytest.mark.parametrize(
+    "fan_plant", [{"config": CONFIG, "attrs": {"temperature": 22}}], indirect=True
+)
+@pytest.mark.parametrize(
+    ("suggestion", "expected"), [(22.25, 22.25), (24, 22.5), (None, 22.1)]
+)
+async def test_live_target_from_comfort_learning(
+    hass, fan_plant, freezer, suggestion, expected
+):
+    entry, _, _, _ = fan_plant
+    meters(hass)
+    hass.states.async_set(ROOM, "22.03", ROOM_ATTRS)
+    await refresh(hass, entry)
+    (sensor,) = hass.data["climatiq"]
+    preference = {
+        **sensor.comfort_preference(),
+        "suggested_target_c": suggestion,
+        "baseline_target_c": 22.1,
+    }
+    with patch.object(sensor, "comfort_preference", return_value=preference):
+        await observe(hass, entry, freezer, 139, "22.04")
+    unit = entry.runtime_data.native.mpc.reference_frame["units"][0]
+    assert unit["target_c"] == expected
+    assert {"setpoint_c": 22.5} in unit["options"]
+
+
+@pytest.mark.parametrize(
+    "fan_plant",
+    [{"config": {**CONFIG, "economic_control": True}, "attrs": {"temperature": 22}}],
+    indirect=True,
+)
+async def test_replan_requires_measured_preheating(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    hass.states.async_set(ROOM, "22.0", ROOM_ATTRS)
+    await refresh(hass, entry)
+    mpc = entry.runtime_data.native.mpc
+    window = [{"price": 0.07, "solar_kw": 0}] * 2 + [{"price": 0.7, "solar_kw": 0}] * 6
+    with patch("custom_components.climatiq.mpc._price_window", return_value=window):
+        with patch(
+            "custom_components.climatiq.core.mpc_policy.plan",
+            return_value=chosen(0, {"setpoint_c": 22.5}, [22.2]),
+        ):
+            await observe(hass, entry, freezer, 129, "22.0")
+        assert writes == [
+            ("set_temperature", {"entity_id": CLIMATE, "temperature": 22.5})
+        ]
+        state = hass.states.get(CLIMATE)
+        hass.states.async_set(
+            CLIMATE, "heat", {**state.attributes, "temperature": 22.5}
+        )
+        await hass.async_block_till_done()
+        await observe(hass, entry, freezer, 41, "22.0")
+        assert "preheat_price" not in mpc.reference_frame["units"][0]
+        await observe(hass, entry, freezer, 116, "22.2")
+        assert mpc.reference_frame["units"][0]["preheat_price"] == pytest.approx(0.07)
