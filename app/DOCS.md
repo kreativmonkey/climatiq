@@ -32,6 +32,8 @@ The optional HTTP headers `X-ClimatIQ-Mode` and `X-ClimatIQ-Readback` carry diag
 
 ## HTTP API v1
 
+The server allows five seconds to read the entire request, including headers and body.
+
 `GET /v1/health` reports the service and API version. `POST /v1/assess` returns comfort assessments and estimated defrosts per compressor operating hour. Temperatures are in °C. Use `null` for missing measurements.
 
 ```json
@@ -46,7 +48,7 @@ The response preserves the order of the indoor units.
 
 Comfort values are `below`, `within`, `above`, or `unknown`. The defrost estimate applies once to the whole outdoor unit. Do not sum it across room cards. Without outdoor temperature it is unknown. Missing humidity uses a conservative saturation assumption. It does not detect actual defrost events or predict their timing.
 
-`POST /v1/preview` calculates one stateless regulator preview per indoor unit. Sample ages are relative seconds. Responses preserve unit order and include `reason` and `setpoint_c` or `null`. Mode `other` blocks heating proposals for the whole system. The preview assumes a previous vote for an increase. A hot room already at the minimum keeps its setpoint. The planner never switches a unit off.
+`POST /v1/preview` calculates one stateless regulator preview per indoor unit. Sample ages are relative seconds. Responses preserve unit order and include `reason` and `setpoint_c` or `null`. Mode `other` blocks heating proposals for the whole system. The preview assumes a previous vote for an increase. A hot room already at the minimum keeps its setpoint. If the reported value there is off the device grid, the preview uses the lowest valid device setting. The planner never switches a unit off.
 
 The preview can reduce the setpoint by up to 2 K when both the current temperature and the 10-minute prediction are at least 1.5 K above the band midpoint. The 15-minute trend must be rising. To check for sustained warmth, the regulator takes the median of readings from the last 10 minutes and one reading 10–15 minutes old. That median must also be at least 1.5 K above the midpoint.
 

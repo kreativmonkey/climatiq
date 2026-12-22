@@ -1120,6 +1120,16 @@ class TestRoomRegulator(unittest.TestCase):
         )
         self.assertEqual(decision.setpoint_c, inp.setpoint_c)
 
+    def test_hot_off_grid_setpoint_rounds_clamp_minimum_up(self):
+        inp = replace(
+            INPUT, temps=readings((0.2, 24)), setpoint_c=19.9, clamp=(19.8, 26)
+        )
+        decision, _ = regulate(CONFIG, TARGET, inp, RoomState())
+        self.assertEqual(
+            (decision.hvac, decision.setpoint_c, decision.reason),
+            ("heat", 20, "hold_far_above"),
+        )
+
     def test_hold_far_above_at_clamp(self):
         for clamp, lower in (
             ((16.0, 30.0), 19.0),

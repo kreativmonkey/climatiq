@@ -594,7 +594,13 @@ def regulate(
         state.unwind_trial = {}
         fan = _fan(cfg, target, inp, state, temp=None, cold=False)
         # The device minimum can be below the normal regulation range.
-        minimum = current if on_grid and current >= inp.clamp[0] else None
+        minimum = (
+            current
+            if on_grid and current >= inp.clamp[0]
+            else ceil(inp.clamp[0] / grid) * grid
+        )
+        if minimum > inp.clamp[1]:
+            minimum = None
         return finish(Decision(hvac, minimum, fan, "hold_far_above", predicted))
     elif not inp.heating and min(temp, raw_temp) < target.target_c:
         hvac, reason = target.hvac, "on_below_target"

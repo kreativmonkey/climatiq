@@ -1,5 +1,6 @@
 """Stateless internal ClimatIQ HTTP API; Python 3.13+, no HA access."""
 
+import io
 import json
 import math
 import re
@@ -136,17 +137,37 @@ def assess(data):
     return {"comfort": comfort, "defrost_per_hour": rate}
 
 
+class RequestReader(io.RawIOBase):
+    """Bound all socket reads, including those inside buffered readline()."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.deadline = monotonic() + TIMEOUT
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        self.sock.settimeout(remaining)
+        return self.sock.recv_into(buffer)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
     def setup(self):
-        self.request.settimeout(TIMEOUT)
         super().setup()
+        self.rfile.close()
+        self.rfile = io.BufferedReader(RequestReader(self.request))
 
     def log_message(self, *args):
         pass
 
     def reply(self, status, payload):
+        self.request.settimeout(TIMEOUT)
         body = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
         self.close_connection = True
         self.send_response(status)
@@ -322,24 +343,6 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
 
-    def read_body(self, size):
-        deadline = monotonic() + TIMEOUT
-        body = bytearray()
-        try:
-            while len(body) < size:
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise TimeoutError
-                self.request.settimeout(remaining)
-                # read1 performs at most one socket read per deadline check.
-                chunk = self.rfile.read1(size - len(body))
-                if not chunk:
-                    raise ValueError
-                body.extend(chunk)
-            return body
-        finally:
-            self.request.settimeout(TIMEOUT)
-
     def do_POST(self):
         if self.path not in (
             "/v1/assess",
@@ -372,7 +375,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(415)
             return
         try:
-            raw = self.read_body(size)
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise ValueError
             data = json.loads(
                 raw.decode("utf-8"),
                 object_pairs_hook=unique_object,
