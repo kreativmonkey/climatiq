@@ -1550,6 +1550,8 @@ class NativeControl:
                     else {}
                 )
                 if index is None:
+                    if command:
+                        return
                     if self.entry.data.get(
                         "fan_exploration"
                     ) is True and await self.fan.cycle(
@@ -1591,6 +1593,10 @@ class NativeControl:
                     or requested
                     or continuation
                     or any(u.get("economic_step") for u in units)
+                    or (
+                        self.mpc
+                        and self.mpc.diagnostics.get("reason") == "emergency_correction"
+                    )
                 ),
             ):
                 return

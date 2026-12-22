@@ -54,17 +54,13 @@ def _level(label):
 def _fan_choices(native, i, p, u, now):
     entity = u["entity"]
     fan = native.fan
-    if (
-        fan.config.get("fan_control") is not True
-        or not u["fan"]
-        or not _window(fan.config, now, 900)
-        or fan.inhibited
-    ):
+    if fan.config.get("fan_control") is not True or not u["fan"] or fan.inhibited:
         return {}
     current = native.data["observed"][entity][2]
     choices = {}
     if (
-        u["room_c"] < u["min_c"]
+        _window(fan.config, now, 900)
+        and u["room_c"] < u["min_c"]
         and fan._eligible(i, p, now) == "observing"
         and _evidence(p, False)
     ):
@@ -89,7 +85,7 @@ def _options(native, i, p, u, now, command):
         or not u["fresh"]
         or not native._fresh(i)
         or not native._unused_report(i)
-        or (command and (command["index"] != i or "hvac_mode" in command))
+        or (command and "hvac_mode" in command)
     ):
         return {}
     low, high, room = u["min_c"], u["max_c"], u["room_c"]
@@ -103,9 +99,9 @@ def _options(native, i, p, u, now, command):
     # Use two real reports before adding any discretion beyond the normal relay.
     if not any(60 <= age - p["samples"][-1][0] <= 900 for age, _ in p["samples"]):
         return {}
-    if command:
+    if command and command["index"] == i:
         u["options"].append({"setpoint_c": command["to_c"]})
-    elif low <= room <= high:
+    if low <= room <= high:
         # Keep a comfort reserve. Never increase above the band or lower
         # through it. A high heating target may unwind one step at a time.
         middle = (low + high) / 2
@@ -425,6 +421,7 @@ class PredictiveControl:
                         input_issue="power",
                         input_entity=self.config.get("power_sensor"),
                     )
+            overrode = None
             if plan:
                 i, change = plan["index"], plan["change"]
                 if not (
@@ -440,9 +437,22 @@ class PredictiveControl:
                     )
                 ):
                     raise ValueError("MPC selected an inadmissible step")
-                if not change and command:
-                    self.diagnostics["reason"] = "comfort_correction"
-                    plan = {}
+                if command:
+                    # Native has already checked sustained evidence with _safe_step.
+                    j = command["index"]
+                    room = frame["units"][j]
+                    low, high = room["min_c"], room["max_c"]
+                    if (
+                        not low <= room["room_c"] <= high
+                        and not low <= plan["rooms_c"][1][j] <= high
+                    ):
+                        self.diagnostics["reason"] = "emergency_correction"
+                        plan = {}
+                    elif i != j or change.get("setpoint_c") != command["to_c"]:
+                        overrode = {
+                            "entity": room["entity"],
+                            "setpoint_c": command["to_c"],
+                        }
             await self.publish(plan, window)
             if not plan:
                 return None
@@ -470,6 +480,8 @@ class PredictiveControl:
                     if k in plan
                 },
             }
+            if overrode:
+                self.diagnostics["overrode_correction"] = overrode
             selection = i, change, labels[i][change["fan"]] if "fan" in change else None
             self.rollout = frame, plan
             return selection

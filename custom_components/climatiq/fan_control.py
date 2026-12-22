@@ -216,8 +216,13 @@ class FanControl:
                             entity, check, trial=step["action"] == "explore"
                         )
                     )
-                    or not _window(
-                        self.config, check, 1800 if step["action"] == "explore" else 900
+                    or (
+                        not quieter
+                        and not _window(
+                            self.config,
+                            check,
+                            1800 if step["action"] == "explore" else 900,
+                        )
                     )
                     or (
                         self._next(entity, target) != original

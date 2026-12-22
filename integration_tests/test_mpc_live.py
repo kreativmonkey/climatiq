@@ -255,3 +255,169 @@ async def test_mpc_conventional_heating_survives_solver_exception(
     assert entry.runtime_data.data[0]["mpc_decision"]["status"] == "fallback"
     (sensor,) = hass.data["climatiq"]
     assert "mpc_plan" not in hass.states.get(sensor.entity_id).attributes
+
+
+@pytest.mark.parametrize(
+    "fan_plant", [{**PLANT, "config": {**CONFIG, "fan_end_hour": 1}}], indirect=True
+)
+async def test_quiet_hours_only_allow_decrease(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    hass.states.async_set(ROOM, "22.11", ROOM_ATTRS)
+    await refresh(hass, entry)
+    await observe(hass, entry, freezer, 237, "22.22")
+    assert writes == [DOWN]
+    await echo(hass, entry, "20%")
+    native = entry.runtime_data.native
+    await observe(hass, entry, freezer, 903, "22.1")
+    with patch.object(native.fan, "_quiet", return_value=False):
+        await native.fan._issue(
+            CLIMATE,
+            "40%",
+            {"action": "assist", "before": "20%", "room_c": 22.1},
+            dt_util.utcnow(),
+            native.snapshot(),
+        )
+    assert writes == [DOWN]
+    assert native.data["pending"] is None
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_change_interval_forecasts_hold(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    hass.states.async_set(ROOM, "22.11", ROOM_ATTRS)
+    await refresh(hass, entry)
+    await observe(hass, entry, freezer, 237, "22.22")
+    assert writes == [DOWN]
+    await echo(hass, entry, "20%")
+    meters(hass)
+    await observe(hass, entry, freezer, 243, "22.3")
+    mpc = entry.runtime_data.native.mpc
+    assert mpc.diagnostics["reason"] == "hold"
+    assert mpc.room_plans()[CLIMATE]["setpoint_c"] == [24] * 8
+    assert writes == [DOWN]
+
+
+def chosen(index, change, temps):
+    return {
+        "index": index,
+        "change": change,
+        "rooms_c": [temps] * 8,
+        "power_w": [400] * 8,
+        "reason": "hold" if not change else "quieter",
+        "confidence": 1,
+        "steps": [{"index": index, "change": change}]
+        + [{"index": None, "change": {}}] * 7,
+    }
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+@pytest.mark.parametrize("fan", [True, False])
+async def test_mpc_overrides_correction(hass, fan_plant, freezer, fan):
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    hass.states.async_set(ROOM, "22.6", ROOM_ATTRS)
+    await refresh(hass, entry)
+    plan = chosen(0, {"fan": 20}, [22.4]) if fan else chosen(None, {}, [22.4])
+    with (
+        patch(
+            "custom_components.climatiq.native.control",
+            return_value={"index": 0, "from_c": 24, "to_c": 23.5},
+        ),
+        patch("custom_components.climatiq.core.mpc_policy.plan", return_value=plan),
+    ):
+        await observe(hass, entry, freezer, 193, "22.61")
+    assert writes == ([DOWN] if fan else [])
+    decision = entry.runtime_data.native.mpc.diagnostics
+    assert decision["overrode_correction"] == {"entity": CLIMATE, "setpoint_c": 23.5}
+
+
+@pytest.mark.parametrize(
+    "fan_plant", [{"config": CONFIG, "attrs": {"temperature": 22}}], indirect=True
+)
+@pytest.mark.parametrize("recovery", [True, False])
+async def test_cold_emergency_at_thirty_minutes(hass, fan_plant, freezer, recovery):
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    await refresh(hass, entry)
+    plan = chosen(None, {}, [21.25])
+    plan["rooms_c"][1] = [21.5 if recovery else 21.49]
+    with (
+        patch(
+            "custom_components.climatiq.native.control",
+            return_value={"index": 0, "from_c": 22, "to_c": 22.5},
+        ),
+        patch("custom_components.climatiq.core.mpc_policy.plan", return_value=plan),
+    ):
+        await observe(hass, entry, freezer, 172, "20.98")
+    assert writes == (
+        []
+        if recovery
+        else [("set_temperature", {"entity_id": CLIMATE, "temperature": 22.5})]
+    )
+    assert entry.runtime_data.native.mpc.diagnostics["reason"] == (
+        "hold" if recovery else "emergency_correction"
+    )
+
+
+async def test_other_room_move_wins(hass, enable_custom_integrations, freezer):
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from integration_tests.test_fan_native import ATTRS
+    from custom_components.climatiq import api
+
+    writes = []
+
+    async def actuator(call):
+        writes.append(dict(call.data))
+
+    hass.services.async_register("climate", "set_temperature", actuator)
+    units = []
+    for suffix, temp in [("a", "21.1"), ("b", "22.2")]:
+        entity = "climate." + suffix
+        sensor = "sensor." + suffix
+        hass.states.async_set(
+            entity, "heat", {**ATTRS, "temperature": 22 if suffix == "a" else 24}
+        )
+        hass.states.async_set(sensor, temp, ROOM_ATTRS)
+        units.append(dict(climate=entity, temperature=sensor, min_c=21.5, max_c=22.5))
+    entry = MockConfigEntry(
+        domain="climatiq",
+        title="Two rooms",
+        data={
+            **CONFIG,
+            "name": "Two rooms",
+            "native_control": True,
+            "url": "http://backend",
+            "units": units,
+            "outdoor_humidity": None,
+        },
+    )
+    entry.add_to_hass(hass)
+
+    async def backend(hass, url, path, payload=None, *, headers=None):
+        if path == "health":
+            return {"service": "climatiq", "api": 1, "setpoint_margin": True}
+        if path == "assess":
+            return {"comfort": ["below", "within"], "defrost_per_hour": None}
+        return {"request_id": payload["request_id"], "command": None}
+
+    meters(hass)
+    with patch.object(api, "_request", side_effect=backend):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await refresh(hass, entry)
+        freezer.tick(137)
+        hass.states.async_set("sensor.a", "21.09", ROOM_ATTRS)
+        hass.states.async_set("sensor.b", "22.25", ROOM_ATTRS)
+        with (
+            patch(
+                "custom_components.climatiq.native.control",
+                return_value={"index": 0, "from_c": 22, "to_c": 22.5},
+            ),
+            patch(
+                "custom_components.climatiq.core.mpc_policy.plan",
+                return_value=chosen(1, {"setpoint_c": 23.5}, [21.6, 22.2]),
+            ),
+        ):
+            await refresh(hass, entry)
+    assert writes == [{"entity_id": "climate.b", "temperature": 23.5}]
