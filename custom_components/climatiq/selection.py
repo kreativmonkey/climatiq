@@ -204,11 +204,7 @@ class DeviceSelection:
 
     def _overheat_allowed(self, entity, now, excess):
         config = self.control.entry.data
-        if (
-            excess <= 1
-            and ("fan_start_hour" in config or "fan_end_hour" in config)
-            and not _window(config, now)
-        ):
+        if excess <= 1 and not _window(config, now):
             return False
         cycle = self.control.data.get("overheat_cycles", {}).get(entity)
         return (
@@ -248,6 +244,8 @@ class DeviceSelection:
                 # Prefer reducing the target. An off action must be reversible.
                 stop = (
                     profile["mode"] == "heat"
+                    and c.data.get("selection_attention", {}).get(entity)
+                    != "unconfirmed_stop"
                     and now - device.last_changed >= MIN_HEAT
                     and rate is not None
                     and (

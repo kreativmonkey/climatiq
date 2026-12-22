@@ -164,12 +164,14 @@ def _valid_restored(data):
         or result["result"] not in ("confirmed", "timeout", "changed")
         or _timestamp(result["at"]) is None
         or ("stop_expires" in result and _timestamp(result["stop_expires"]) is None)
+        or ("priority_after" in result and _timestamp(result["priority_after"]) is None)
         or (
             "awaiting_mode" in result
             and (
                 result["awaiting_mode"] is not True
                 or result.get("requested_mode") != "off"
-                or result.get("observed_mode") is not None
+                or "stop_expires" not in result
+                or result.get("observed_mode") not in (None, "heat")
                 or result["result"] != "timeout"
             )
         )
@@ -203,7 +205,14 @@ def _valid_restored(data):
     if not isinstance(stopped, dict) or any(
         not _climate_id(entity)
         or _timestamp(at) is None
-        or data["observed"].get(entity, [None])[0] != "off"
+        or (
+            data["observed"].get(entity, [None])[0] != "off"
+            and not (
+                data["observed"].get(entity, [None])[0] == "heat"
+                and readback.get(entity, {}).get("awaiting_mode")
+                and attention.get(entity) == "unconfirmed_stop"
+            )
+        )
         for entity, at in stopped.items()
     ):
         return False
@@ -952,26 +961,46 @@ class NativeControl:
             self.data.setdefault("selection_attention", {})[entity] = (
                 "unconfirmed_stop" if stopping else "unconfirmed_restart"
             )
-            if settings is None or settings[0] == "off":
+            if restarting:
+                # Yield the next slot to a peer. Measure from dispatch so
+                # polling jitter cannot cost the cold room a second slot.
+                record["priority_after"] = (
+                    _timestamp(pending["expires"]) - READBACK + 2 * INTERVAL
+                ).isoformat()
+            if (
+                settings is None
+                or settings[0] == "off"
+                or (stopping and settings == old)
+            ):
                 # Incomplete off feedback is not a manual handover. Retain the
                 # stop and require fresh demand before retrying a restart.
-                if settings:
+                if stopping and (settings is None or settings == old):
+                    record["awaiting_mode"] = True
+                    self.data.setdefault("auto_stopped", {})[entity] = now.isoformat()
+                elif settings:
                     self.data["observed"][entity] = settings
                     if stopping:
                         self.selection.stopped(entity, now, pending.get("reason"))
-                elif stopping:
-                    record["awaiting_mode"] = True
                 self.data["pending"] = None
                 self.boosts.pop(entity, None)
                 self.prepared = None
                 return True
         if not expected and settings:
             readback = self.data.get("readback", {}).get(entity, {})
-            if readback.pop("awaiting_mode", False):
+            if readback.get("awaiting_mode"):
+                # Give a slow stop until the next control slot. If the device
+                # stays in heat, release it without inventing a manual pause.
+                if (
+                    settings == old
+                    and now < _timestamp(readback["stop_expires"]) + INTERVAL - READBACK
+                ):
+                    return False
+                del readback["awaiting_mode"]
                 if settings[0] == "off":
                     self.selection.stopped(entity, now, readback.get("reason"))
                     self.data["observed"][entity] = settings
                     return True
+                self.data.get("auto_stopped", {}).pop(entity, None)
                 if settings == old:
                     return True
             if (
@@ -980,10 +1009,10 @@ class NativeControl:
                 and settings != old
                 and (
                     old[1] is None
+                    or old[1] == settings[1]
                     or (
                         "stop_expires" in readback
                         and now < _timestamp(readback["stop_expires"])
-                        and old[1] == settings[1]
                     )
                     or (
                         self.data.get("selection_attention", {}).get(entity)
@@ -993,8 +1022,8 @@ class NativeControl:
                     )
                 )
             ):
-                # Let the off fan settle within the original window. A late
-                # target may complete a partial report or our own preparation.
+                # Off fan reports never establish a handover. A late target
+                # may complete a partial report or our own preparation.
                 self.data["observed"][entity] = settings
                 return True
         if acknowledged:
@@ -1039,7 +1068,7 @@ class NativeControl:
                 and settings
                 and settings[0] == "off"
             ):
-                # A changed target or fan can be a handover. Never infer
+                # A changed target can be a handover. Never infer
                 # permission to restart from it, but surface the lost recovery.
                 self.data.setdefault("selection_attention", {})[entity] = (
                     "changed_while_stopped"
@@ -1435,10 +1464,12 @@ class NativeControl:
             _permit_starts(self.hass, self.entry.data, profiles)
             if self.selection.observe(profiles, outdoor, now):
                 await self._save()
+            readbacks = self.data.get("readback", {})
             self.allowed = {
                 entity
                 for i, entity in enumerate(self.devices)
                 if entity not in self.restoring
+                and not readbacks.get(entity, {}).get("awaiting_mode")
                 and (
                     self._can_use(i, profiles[i])
                     or (entity in self.last_known and profiles[i]["mode"] == "off")
@@ -1587,6 +1618,10 @@ class NativeControl:
                 if self.devices[i] in self.data.get("auto_stopped", {})
                 and unit["samples"]
                 and unit["samples"][-1][1] < unit["min_c"]
+                and not (
+                    (after := readbacks.get(self.devices[i], {}).get("priority_after"))
+                    and now < _timestamp(after)
+                )
             }
             if (
                 (command is None or (cold_owned and "hvac_mode" not in command))

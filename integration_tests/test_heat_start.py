@@ -728,7 +728,14 @@ async def test_expired_preparation_cannot_restart_a_feedback_request(
     indirect=True,
 )
 @pytest.mark.parametrize(
-    "changed", [{"temperature": 21}, {"fan_mode": "high"}, {"fan_mode": None}]
+    "changed",
+    [
+        {"temperature": 21},
+        {"fan_mode": "high"},
+        {"fan_mode": None},
+        {"fan_mode": "auto"},
+        {"mode": "heat"},
+    ],
 )
 async def test_selected_stop_requires_exact_echo(hass, heat_plant, changed, freezer):
     from homeassistant.helpers import issue_registry as ir
@@ -745,10 +752,28 @@ async def test_selected_stop_requires_exact_echo(hass, heat_plant, changed, free
     await hass.async_block_till_done()
     assert CLIMATE in controller.data["auto_stopped"]
     assert controller.prepared is None
-    freezer.tick(timedelta(seconds=100))
-    hass.states.async_set(CLIMATE, "off", {**ATTRS, "fan_mode": "low", **changed})
+    freezer.tick(timedelta(minutes=4))
+    mode = changed.get("mode", "off")
+    hass.states.async_set(
+        CLIMATE,
+        mode,
+        {
+            **ATTRS,
+            "fan_mode": "low",
+            **{k: v for k, v in changed.items() if k != "mode"},
+        },
+    )
     await hass.async_block_till_done()
+    if "fan_mode" in changed:
+        assert CLIMATE in controller.data["auto_stopped"]
+        assert not controller.data.get("held")
+        assert not controller.data["paused"]
+        return
     assert CLIMATE not in controller.data["auto_stopped"]
+    if mode == "heat":
+        assert controller.data["paused"][CLIMATE]
+        assert not controller.data.get("held")
+        return
     assert controller.data["held"][CLIMATE]
     assert controller.data["selection_attention"][CLIMATE] == "changed_while_stopped"
     assert ir.async_get(hass).async_get_issue(
@@ -799,7 +824,16 @@ async def test_pending_selected_stop_remains_owned_after_reload(
 
 
 @pytest.mark.parametrize(
-    "heat_plant", [{"selection": True, "initial_mode": "heat"}], indirect=True
+    "heat_plant",
+    [
+        {
+            "selection": True,
+            "fan_start_hour": 0,
+            "fan_end_hour": 24,
+            "initial_mode": "heat",
+        }
+    ],
+    indirect=True,
 )
 async def test_selected_restart_prepares_then_switches(hass, heat_plant, freezer):
     entry, writes, _, responses, _ = heat_plant
@@ -965,6 +999,8 @@ async def test_selected_trial_learns_paired_combinations_from_live_meter(
     [
         {
             "selection": True,
+            "fan_start_hour": 0,
+            "fan_end_hour": 24,
             "initial_mode": "heat",
             "attrs": {"temperature": 21.5},
             "unit": {"setpoint_reduction_c": 0.5},
@@ -1124,6 +1160,8 @@ async def test_last_head_thermal_trial_at_normal_target_with_mpc(
     [
         {
             "selection": True,
+            "fan_start_hour": 0,
+            "fan_end_hour": 24,
             "initial_mode": "heat",
             "attrs": {"temperature": 21.5},
             "adaptive_range": True,
@@ -1303,17 +1341,36 @@ async def test_cold_owned_restart_precedes_peer_correction(hass, heat_plant, fre
     entry, writes, _, _, override = heat_plant
     controller = entry.runtime_data.native
     controller.data["auto_stopped"] = {CLIMATE: dt_util.utcnow().isoformat()}
-    freezer.tick(timedelta(minutes=16))
-    hass.states.async_set(ROOM, "20", ROOM_ATTRS)
-    hass.states.async_set("sensor.other_heat_room", "21", ROOM_ATTRS)
-    seed_cold(entry)
-    entry.runtime_data.samples[OTHER].clear()
-    entry.runtime_data.samples[OTHER].extend(
-        (at, 21) for at, _ in entry.runtime_data.samples[CLIMATE]
-    )
-    override["command"] = {"index": 1, "from_c": 20, "to_c": 20.5}
-    await refresh(hass, entry)
+
+    async def demand(seconds, peer_target):
+        freezer.tick(timedelta(seconds=seconds))
+        hass.states.async_set(ROOM, "20", ROOM_ATTRS)
+        hass.states.async_set("sensor.other_heat_room", "21", ROOM_ATTRS)
+        seed_cold(entry)
+        entry.runtime_data.samples[OTHER].clear()
+        entry.runtime_data.samples[OTHER].extend(
+            (at, 21) for at, _ in entry.runtime_data.samples[CLIMATE]
+        )
+        override["command"] = {
+            "index": 1,
+            "from_c": peer_target,
+            "to_c": peer_target + 0.5,
+        }
+        await refresh(hass, entry)
+
+    await demand(960, 20)
     assert writes == [temperature_write()]
+    # The first restart gets no echo. At the next slot, let the peer act.
+    freezer.tick(timedelta(seconds=95))
+    await refresh(hass, entry)
+    assert controller.data["selection_attention"][CLIMATE] == "unconfirmed_restart"
+    await demand(805, 20)
+    assert writes[-1] == ("set_temperature", {"entity_id": OTHER, "temperature": 20.5})
+    assert CLIMATE in controller.data["auto_stopped"]
+    hass.states.async_set(OTHER, "heat", {**ATTRS, "temperature": 20.5})
+    await hass.async_block_till_done()
+    await demand(900, 20.5)
+    assert writes[2:] == [temperature_write()]
 
 
 @pytest.mark.parametrize(
@@ -1359,3 +1416,65 @@ async def test_manual_off_resume_while_unverified(hass, heat_plant, flag):
     assert controller.status(CLIMATE) == ("blocked", None)
     assert entry.runtime_data.data[0]["automation_reason"] == "unverified_device"
     assert not writes
+
+
+@pytest.mark.parametrize(
+    "heat_plant", [{"selection": True, "initial_mode": "heat"}], indirect=True
+)
+@pytest.mark.parametrize("delay", [110, 300, None])
+async def test_stop_timeout_while_still_heating(hass, heat_plant, freezer, delay):
+    entry, writes, _, _, override = heat_plant
+    controller = entry.runtime_data.native
+    offer = {"index": 0, "from_c": 20, "to_c": 20, "hvac_mode": "off"}
+    override["command"] = None
+    with patch.object(controller.selection, "choose", return_value=offer):
+        await refresh(hass, entry)
+    freezer.tick(timedelta(seconds=91))
+    await refresh(hass, entry)
+    assert controller.data["selection_attention"][CLIMATE] == "unconfirmed_stop"
+    assert CLIMATE in controller.data["auto_stopped"]
+    assert not controller.data.get("held")
+    assert not controller.data["paused"]
+    freezer.tick(timedelta(seconds=10))
+    await refresh(hass, entry)
+    if delay is None:
+        freezer.tick(timedelta(minutes=16))
+        await set_feedback_room(hass, entry, "22")
+        assert CLIMATE not in controller.data["auto_stopped"]
+        assert controller.status(CLIMATE) == ("active", None)
+        assert len(writes) == 1
+        return
+    freezer.tick(timedelta(seconds=delay - 101))
+    hass.states.async_set(CLIMATE, "off", ATTRS)
+    await hass.async_block_till_done()
+    assert CLIMATE in controller.data["auto_stopped"]
+    assert not controller.data.get("held")
+    await restart_cold_room(hass, entry, freezer, writes, ATTRS)
+
+
+@pytest.mark.parametrize(
+    "heat_plant",
+    [
+        {"selection": True, "initial_mode": "heat"},
+        {
+            "selection": True,
+            "initial_mode": "heat",
+            "fan_start_hour": 0,
+            "fan_end_hour": 24,
+        },
+    ],
+    indirect=True,
+)
+async def test_default_and_all_day_stop_hours(hass, heat_plant, freezer):
+    entry, writes, *_ = heat_plant
+    start = dt_util.as_local(dt_util.utcnow()).replace(hour=23, minute=0) + timedelta(
+        days=1
+    )
+    freezer.move_to(start)
+    hass.states.async_set(ROOM, "23.2", ROOM_ATTRS)
+    seed_cold(entry, [(age, 23.2) for age in (360, 180, 0)])
+    await refresh(hass, entry)
+    if entry.data.get("fan_end_hour") == 24:
+        assert writes == [("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})]
+    else:
+        assert writes == []
