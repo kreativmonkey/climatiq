@@ -291,6 +291,8 @@ async def test_save_preserves_permissions_units_and_existing_veto(hass, learning
     before = deepcopy(dict(entry.data))
     result = await open_learning(hass, result)
     await save(hass, result, OPTIONS)
+    if not before.get("native_control"):
+        before["automatic_heat"] = []
     assert dict(entry.data) == {**before, **OPTIONS}
     assert entry.state is config_entries.ConfigEntryState.LOADED
     assert writes == []
@@ -428,6 +430,8 @@ async def test_mode_only_switch_retains_learning_values(hass, learning_plant):
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {"mode": "native", "confirm_mode_change": True}
     )
+    assert result["step_id"] == "native_start"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     assert result["step_id"] == "native_confirm"
     await save(hass, result, {"confirm_other_controllers_disabled": True})
     assert {key: entry.data[key] for key in OPTIONS} == OPTIONS
@@ -442,3 +446,26 @@ async def test_initial_setup_does_not_offer_learning_reconfiguration(
     )
     assert "learning_only" not in result["data_schema"].schema
     hass.config_entries.flow.async_abort(result["flow_id"])
+
+
+async def test_replace_price_entity_with_fixed_tariff(hass, learning_plant):
+    entry, result, _ = learning_plant
+    await save(
+        hass,
+        await open_learning(hass, result),
+        {"price_entity": INPUTS["price_entity"]},
+    )
+    result = await open_learning(hass, await reopen(hass, entry))
+    assert suggested(result)["price_entity"] == INPUTS["price_entity"]
+    await save(hass, result, {"fixed_eur_kwh": 0.284})
+    assert "price_entity" not in entry.data
+    assert entry.data["fixed_eur_kwh"] == 0.284
+
+
+@pytest.mark.parametrize("learning_plant", ["monitor", "shadow"], indirect=True)
+async def test_non_native_sensor_hides_stale_start(hass, learning_plant):
+    entry, _, _ = learning_plant
+    sensor = next(
+        item for item in hass.data["climatiq"] if item.coordinator.config_entry is entry
+    )
+    assert "automatic_heat" not in hass.states.get(sensor.entity_id).attributes

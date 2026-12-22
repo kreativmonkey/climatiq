@@ -149,13 +149,20 @@
         "description": "All existing room assignments are preserved. Shadow only calculates proposals. Native controls devices after another confirmation. Existing manual pauses remain. A previous controller veto still requires explicit release. Revoking permission leaves devices that were automatically switched off in Off mode. Switch them back on manually if needed.",
         "data": {
           "mode": "Control mode",
-          "automatic_heat": "Automatic heating start (optional)",
           "control_enable": "Native enable signal (optional)",
           "confirm_mode_change": "I confirm this mode change"
         },
         "data_description": {
-          "automatic_heat": "Empty means no automatic starts. Only selected devices may change from Off to Heat after sustained confirmed heating demand. Switching off manually blocks restart until hand-back. Paused or excluded devices stay blocked. Requires a supporting App version.",
-          "control_enable": "Optional input_boolean or binary_sensor. Must be On for final Native approval. It may be Off in Shadow. A saved signal is preserved during reconfiguration. Other controllers must still be safely disabled."
+          "control_enable": "Optional input_boolean or binary_sensor. Must be On for final Native approval. It may be Off in Shadow. Clear this field to remove the signal. Other controllers must still be safely disabled."
+        }
+      },
+      "native_start": {
+        "title": "Automatic heating start",
+        "data": {
+          "automatic_heat": "Automatic heating start (optional)"
+        },
+        "data_description": {
+          "automatic_heat": "Empty means no automatic starts. Only selected devices may change from Off to Heat after sustained confirmed heating demand. Switching off manually blocks restart until hand-back. Paused or excluded devices stay blocked. Requires a supporting App version."
         }
       },
       "learning_options": {
@@ -253,7 +260,8 @@
       "invalid_control_grid": "The device grid is no longer valid. Check its limits and step, then restart setup. Changes have not been saved.",
       "legacy_entry": "This entry belongs to the earlier device integration. Disable it and add a new ClimatIQ system. Your previous settings are preserved.",
       "control_release_required": "Reconfigure and explicitly confirm safe release of the previous controller.",
-      "learning_reconfigure_required": "Open learning options by reconfiguring an existing system."
+      "learning_reconfigure_required": "Open learning options by reconfiguring an existing system.",
+      "no_units": "Select at least one indoor unit."
     }
   },
   "entity": {
