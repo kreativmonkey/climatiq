@@ -2,41 +2,73 @@
 (() => {
   const minute = 60000, hour = 60 * minute;
   const number = value => value == null || value === "" || !Number.isFinite(+value) ? null : +value;
-  const format = (v, digits = 1) => number(v) == null ? "–" : (+v).toFixed(digits).replace(".", ",");
-  const time = t => new Date(t).toLocaleTimeString("de-DE", { hour:"2-digit", minute:"2-digit" });
+  const languageOf = hass => hass?.locale?.language || hass?.language || "en";
+  function presentation(hass) {
+    const language = languageOf(hass), locale = hass.locale || {};
+    const tr = (en, de) => language.toLowerCase().startsWith("de") ? de : en;
+    const nf = locale.number_format;
+    const numberLocale = nf === "system" ? undefined : ({
+      comma_decimal:"en-US", decimal_comma:"de", space_comma:"fr", quote_decimal:"de-CH", none:"en-US"
+    })[nf] || language;
+    const numbers = [0,1,2,3].map(digits => new Intl.NumberFormat(numberLocale, {
+      minimumFractionDigits:digits, maximumFractionDigits:digits, useGrouping:nf !== "none"
+    }));
+    const format = (v, digits = 1) => number(v) == null ? "–" : numbers[digits].format(+v);
+    const tf = locale.time_format;
+    const ampm = tf === "12" || (tf !== "24" && new Intl.DateTimeFormat(
+      tf === "system" ? undefined : language, {hour:"numeric"}).resolvedOptions().hour12);
+    const options = {hour:"numeric", minute:"2-digit", hourCycle:ampm ? "h12" : "h23",
+      timeZone:locale.time_zone === "local" ? undefined : hass.config?.time_zone};
+    const time = new Intl.DateTimeFormat(language,options).format;
+    const dateTime = new Intl.DateTimeFormat(language,{...options,day:"2-digit",month:"2-digit"}).format;
+    return {tr,format,time,dateTime};
+  }
+  const temperatureUnit = (hass,id) => {
+    const a = hass.states[id]?.attributes;
+    return a?.temperature_unit || a?.unit_of_measurement || hass.config?.unit_system?.temperature || "°C";
+  };
+  // Comfort limits and MPC temperatures are always in Celsius.
+  const fromC = (v,unit) => number(v) == null ? null : unit === "°F" ? 32 + v * 1.8 : +v;
+  function roomScale(hass,a) {
+    const targetUnit = temperatureUnit(hass,a.climate_entity);
+    const roomUnit = a.temperature_entity ? temperatureUnit(hass,a.temperature_entity) : targetUnit;
+    return {targetUnit, roomUnit, band:[fromC(a.min_c,roomUnit),fromC(a.max_c,roomUnit)]};
+  }
   const escape = value => String(value).replace(/[&<>"']/g, c => ({
     "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
   })[c]);
   const timestamp = s => Date.parse(s?.last_updated || s?.last_changed);
-  const modes = { heat:"Heizen", cool:"Kühlen", dry:"Trocknen", fan_only:"Lüften",
-                  heat_cool:"Automatik", auto:"Automatik", off:"Aus" };
+  const modes = {
+    heat:["Heating","Heizen"], cool:["Cooling","Kühlen"], dry:["Drying","Trocknen"],
+    fan_only:["Fan only","Lüften"], heat_cool:["Auto","Automatik"], auto:["Auto","Automatik"], off:["Off","Aus"]
+  };
   function device(s) {
     const mode = s?.state;
-    if (!Object.hasOwn(modes, mode) || mode === "off") return {mode, target:null, fan:null};
+    if (!Object.hasOwn(modes,mode) || mode === "off") return {mode, target:null, fan:null};
     const a = s.attributes || {};
     const fan = String(a.fan_mode ?? "").trim();
     return {mode, target:number(a.temperature), fan:number(fan.replace(/%$/, "")),
             auto:/^auto(matik)?$/i.test(fan)};
   }
-  function getPlan(a, now) {
+  function getPlan(a, now, roomUnit, targetUnit) {
     const p = a.mpc_plan, at = Date.parse(p?.generated_at);
     if (a.mpc_decision?.status !== "active" || !(now - at < 3 * minute && now - at >= -minute)
       || p.interval_minutes !== 15 || !["room_c","setpoint_c","fan_percent","mode"].every(
         k => Array.isArray(p[k]) && p[k].length === 8)) return null;
     return {at, rows:p.mode.map((mode, i) => ({
       start:at + i * 15 * minute, end:at + (i + 1) * 15 * minute,
-      mode, temp:number(p.room_c[i]), target:mode === "heat" ? number(p.setpoint_c[i]) : null,
+      mode, temp:fromC(p.room_c[i],roomUnit), target:mode === "heat" ? fromC(p.setpoint_c[i],targetUnit) : null,
       fan:mode === "heat" ? number(p.fan_percent[i]) : null,
       auto:mode === "heat" && p.fan_percent[i] === null
     }))};
   }
-  function reason(d = {}) {
-    const issue = {power:"Leistungsmessung fehlt oder ist zu alt", room:"Raumwert fehlt oder ist zu alt",
-      climate:"Gerätedaten unvollständig", outdoor:"Außenwert fehlt oder ist zu alt", defrost:"Abtauung läuft"};
-    return issue[d.input_issue] || ({native_priority:"Geräteschutz hat Vorrang",
-      comfort_correction:"Komfortkorrektur hat Vorrang", planner_error:"Fehler in der Planung",
-      storage:"Lerndaten noch nicht verfügbar", inputs:"Eingangsdaten unvollständig"})[d.reason]
-      || (d.status === "active" ? "Plan fehlt oder ist zu alt" : "Planung pausiert");
+  function reason(tr,d = {}) {
+    const issue = {power:tr("Power reading missing or stale","Leistungsmessung fehlt oder ist zu alt"), room:tr("Room reading missing or stale","Raumwert fehlt oder ist zu alt"),
+      climate:tr("Incomplete device data","Gerätedaten unvollständig"), outdoor:tr("Outdoor reading missing or stale","Außenwert fehlt oder ist zu alt"), defrost:tr("Defrosting","Abtauung läuft")};
+    return issue[d.input_issue] || ({native_priority:tr("Device protection takes priority","Geräteschutz hat Vorrang"),
+      comfort_correction:tr("Comfort correction takes priority","Komfortkorrektur hat Vorrang"), planner_error:tr("Planning error","Fehler in der Planung"),
+      storage:tr("Learning data not yet available","Lerndaten noch nicht verfügbar"), inputs:tr("Incomplete inputs","Eingangsdaten unvollständig")})[d.reason]
+      || (d.status === "active" ? tr("Plan missing or stale","Plan fehlt oder ist zu alt") : tr("Planning inactive","Planung inaktiv"));
   }
   const styles = `
     :host {display:block;--ink:var(--primary-text-color,#202933);--muted:var(--secondary-text-color,#536471);
@@ -99,7 +131,8 @@
     getCardSize() { return 12; }
     setConfig(config) {
       if (!config.rooms?.length || !config.rooms.every(r => r.entity && r.name))
-        throw Error("ClimatIQ benötigt Räume mit entity und name");
+        throw Error(languageOf(this._hass).startsWith("de") ? "ClimatIQ benötigt Räume mit entity und name"
+          : "ClimatIQ requires rooms with entity and name");
       this.config = config;
       this.index = 0;
       this.hours = 6;
@@ -109,15 +142,15 @@
       this.root.innerHTML = `<style>${styles}</style><main>
         <header><h1>ClimatIQ</h1><small id="status"></small></header>
         <ha-card class="metrics"></ha-card><article>
-        <ha-card><nav aria-label="Raum"><h2>Räume</h2>
+        <ha-card><nav><h2></h2>
           ${config.rooms.map((r,i) => `<button type="button" data-room="${i}"></button>`).join("")}
         </nav></ha-card>
         <ha-card><section><div class="between"><div><h2 id="room"></h2><small id="range"></small></div>
-        <div class="ranges" role="group" aria-label="Rückblick">
+        <div class="ranges" role="group">
           ${[6,12,24].map(h => `<button type="button" data-hours="${h}">${h} h</button>`).join("")}
         </div></div>
-        <div class="legend"><span>Verlauf</span><span class="plan">MPC-Plan</span><span class="band">Komfortbereich</span></div>
-        <svg tabindex="0" role="img" aria-label="Raumtemperatur, Gerätesollwert und Lüfter. Mit Pfeiltasten Werte ablesen."></svg>
+        <div class="legend"><span></span><span class="plan"></span><span class="band"></span></div>
+        <svg tabindex="0" role="img"></svg>
         <div aria-live="polite" id="readout"></div><footer></footer></section></ha-card>
         </article></main>`;
       for (const b of this.root.querySelectorAll("button")) b.onclick = () => {
@@ -148,9 +181,11 @@
     }
     disconnectedCallback() { this.resize.disconnect(); clearInterval(this.timer); }
     set hass(hass) {
-      const sameTheme = this._hass?.themes?.darkMode === hass.themes?.darkMode;
+      const old = this._hass;
+      const unchanged = old && old.themes?.darkMode === hass.themes?.darkMode &&
+        old.config === hass.config && old.locale === hass.locale && old.language === hass.language;
       this._hass = hass;
-      if (sameTheme && this.watch?.every(([id, s]) => hass.states[id] === s)) return;
+      if (unchanged && this.watch?.every(([id, s]) => hass.states[id] === s)) return;
       this.update();
     }
     update() {
@@ -159,55 +194,68 @@
       this.style.colorScheme = themes?.darkMode ? "dark" : "light";
       const {rooms,power,today,outdoor,price} = this.config;
       const now = Date.now(), $ = selector => this.root.querySelector(selector);
+      const display = presentation(this._hass);
+      const {format,tr} = display;
+      $("nav").setAttribute("aria-label",tr("Room","Raum"));
+      $("nav h2").textContent = tr("Rooms","Räume");
+      $(".ranges").setAttribute("aria-label",tr("History range","Rückblick"));
+      $(".legend span").textContent = tr("History","Verlauf");
+      $(".plan").textContent = tr("MPC plan","MPC-Plan");
+      $(".band").textContent = tr("Comfort range","Komfortbereich");
+      this.svg.setAttribute("aria-label",tr("Room temperature, device setpoint and fan. Use arrow keys to inspect values.",
+        "Raumtemperatur, Gerätesollwert und Lüfter. Mit Pfeiltasten Werte ablesen."));
       const ids = new Set([power,today,outdoor,price].filter(Boolean));
       let active = 0, within = 0;
       for (const [i,r] of rooms.entries()) {
         const s = states[r.entity], a = s?.attributes || {};
         for (const id of [r.entity, a.climate_entity, a.temperature_entity]) if (id) ids.add(id);
         const unit = device(states[a.climate_entity]);
-        const mode = modes[unit.mode] || "Unbekannt";
+        const mode = Object.hasOwn(modes,unit.mode) ? tr(...modes[unit.mode]) : tr("Unknown","Unbekannt");
         const value = number(states[a.temperature_entity]?.state);
-        const inside = value != null && a.min_c != null && a.max_c != null && value >= a.min_c && value <= a.max_c;
+        const {targetUnit,roomUnit,band:[low,high]} = roomScale(this._hass,a);
+        const inside = value != null && low != null && high != null && value >= low && value <= high;
         if (inside) within++;
         if (a.automation_state === "active" && a.native_control) active++;
         const b = $(`[data-room="${i}"]`);
         b.setAttribute("aria-pressed", i === this.index);
-        b.innerHTML = `<div class="between"><b>${escape(r.name)}</b><strong class="${inside?"":"alert"}">${format(value)} °C</strong></div>
-          <small>${escape(mode)}${unit.target != null ? ` · ${format(unit.target)} °C` : ""}
+        b.innerHTML = `<div class="between"><b>${escape(r.name)}</b><strong class="${inside?"":"alert"}">${format(value)} ${escape(roomUnit)}</strong></div>
+          <small>${escape(mode)}${unit.target != null ? ` · ${format(unit.target)} ${escape(targetUnit)}` : ""}
           ${unit.fan != null ? ` · ${format(unit.fan,0)} %` : unit.auto ? " · Auto" : ""}
-          ${a.automation_state === "active" ? "" : " · Pause"}</small>`;
+          ${a.automation_state === "paused" ? tr(" · Paused"," · Pause") : ""}</small>`;
       }
       this.watch = [...ids].map(id => [id, states[id]]);
-      $("#status").textContent = `${active}/${rooms.length} automatisch · ${within}/${rooms.length} im Komfortbereich`;
+      $("#status").textContent = `${active}/${rooms.length} ${tr("automatic","automatisch")} · ${within}/${rooms.length} ${tr("in range","im Komfortbereich")}`;
       const metric = (label,id,digits,unit) => `<div><small>${label}</small>
-        <strong>${format(states[id]?.state,digits)} <span>${unit}</span></strong></div>`;
-      $(".metrics").innerHTML = metric("Leistung",power,0,"W") + metric("Heute",today,2,"kWh")
-        + metric("Außen",outdoor,1,"°C") + metric("Strompreis",price,3,"€/kWh");
+        <strong>${format(states[id]?.state,digits)} <span>${escape(states[id]?.attributes?.unit_of_measurement || unit)}</span></strong></div>`;
+      $(".metrics").innerHTML = metric(tr("Power","Leistung"),power,0,"W") + metric(tr("Today","Heute"),today,2,"kWh")
+        + metric(tr("Outdoors","Außen"),outdoor,1,temperatureUnit(this._hass,outdoor)) + metric(tr("Electricity price","Strompreis"),price,3,"€/kWh");
       const r = rooms[this.index], a = states[r.entity]?.attributes || {};
       $("#room").textContent = r.name;
       const trip = a.occupancy_plan;
       const away = trip && ["away", "vacation"].includes(trip.mode);
-      if (away) $("#status").textContent = (trip.mode === "vacation" ? "Urlaub" : "Abwesend") + " · " + $("#status").textContent;
-      $("#range").textContent = `${away ? "Aktiver Bereich" : "Komfort"} ${format(a.min_c)}–${format(a.max_c)} °C`;
+      if (away) $("#status").textContent = (trip.mode === "vacation" ? tr("Vacation","Urlaub") : tr("Away","Abwesend")) + " · " + $("#status").textContent;
+      const {targetUnit,roomUnit,band} = roomScale(this._hass,a);
+      $("#range").textContent = `${away ? tr("Active range","Aktiver Bereich") : tr("Comfort","Komfort")} ${format(band[0])}–${format(band[1])} ${roomUnit}`;
       for (const b of this.root.querySelectorAll("[data-hours]")) b.setAttribute("aria-pressed", +b.dataset.hours === this.hours);
-      const plan = getPlan(a, now);
+      const plan = getPlan(a, now, roomUnit, targetUnit);
       $(".plan").hidden = !plan;
-      const idsToLoad = [a.temperature_entity, a.climate_entity];
+      const idsToLoad = [a.temperature_entity, a.climate_entity].filter(Boolean);
       const key = idsToLoad.join(",") + ":" + this.hours;
       let entry = this.cache.get(key);
-      if (idsToLoad.every(Boolean) && (!entry || now - entry.at > 60000) && !entry?.pending) {
+      if (idsToLoad.length && (!entry || now - entry.at > 60000) && !entry?.pending) {
         entry = {at:now, pending:true, data:entry?.data};
         this.cache.set(key,entry);
         const start = new Date(now - this.hours * hour).toISOString();
         const params = new URLSearchParams({filter_entity_id:idsToLoad.join(","), significant_changes_only:"0"});
         this._hass.callApi("GET", `history/period/${start}?${params}`).then(rows => {
-          entry.data = idsToLoad.map(id => rows.find(group => group[0]?.entity_id === id) || []);
+          entry.data = Object.fromEntries(idsToLoad.map(id =>
+            [id, rows.find(group => group[0]?.entity_id === id) || []]));
         }).catch(() => {entry.error = true; entry.data = null;}).finally(() => {
           entry.pending = false;
           if (this.view?.entry === entry && this.isConnected) this.draw();
         });
       }
-      this.view = {a, plan, entry, now, states};
+      this.view = {a, plan, entry, now, states, display, roomUnit, targetUnit, band};
       this.draw();
     }
 
@@ -215,8 +263,9 @@
     draw() {
       const w = Math.round(this.svg?.getBoundingClientRect().width);
       if (!w || !this.view) return;
-      const {a, plan, entry, now, states} = this.view;
-      const left = 37, right = w - 9, start = now - this.hours * hour;
+      const {a, plan, entry, now, states, display, roomUnit, targetUnit, band} = this.view;
+      const {format,tr,time,dateTime} = display;
+      const left = 49, right = w - 9, start = now - this.hours * hour;
       const end = plan ? plan.rows.at(-1).end : now;
       const x = t => left + (t - start) / (end - start) * (right-left);
       const h = 426, top = 48, bottom = h - 28;
@@ -235,19 +284,18 @@
         if (points.length) points.push({...points.at(-1),t:now});
         return points;
       }
-      const temps = series(entry?.data?.[0],states[a.temperature_entity],s => ({temp:number(s.state)}));
-      const units = series(entry?.data?.[1],states[a.climate_entity],device);
+      const temps = series(entry?.data?.[a.temperature_entity],states[a.temperature_entity],s => ({temp:number(s.state)}));
+      const units = series(entry?.data?.[a.climate_entity],states[a.climate_entity],device);
       const rows = plan?.rows || [];
       const plannedTemps = plan ? [{t:now,temp:temps.at(-1)?.temp},...rows.map(r => ({t:r.end,temp:r.temp}))] : [];
       const moves = rows.map(r => ({...r,t:Math.max(now,r.start)}));
       if (plan) moves.push({...moves.at(-1),t:end});
       let svg = `<defs><clipPath id="window"><rect x="${left}" y="0" width="${right-left}" height="${h}"/></clipPath></defs>`;
-      const band = [number(a.min_c),number(a.max_c)];
       const current = units.at(-1);
       const renderValue = (p,k) => {
-        if (k !== "temp" && p?.mode === "off") return "Aus";
+        if (k !== "temp" && p?.mode === "off") return tr("Off","Aus");
         if (k === "fan" && p?.auto) return "Auto";
-        return p?.[k] == null ? "–" : k === "fan" ? `${format(p[k],0)} %` : `${format(p[k])} °C`;
+        return p?.[k] == null ? "–" : k === "fan" ? `${format(p[k],0)} %` : `${format(p[k])} ${k === "temp" ? roomUnit : targetUnit}`;
       };
       function plot(k,label,color,y0,height,past,future) {
         const temp = k === "temp", fan = k === "fan";
@@ -255,12 +303,12 @@
         const low = fan ? 0 : values.length ? Math.floor(Math.min(...values)*2 - .3)/2 : 16;
         const high = fan ? 100 : values.length ? Math.ceil(Math.max(...values)*2 + .3)/2 : 30;
         const y = v => y0 + height * (high - v)/(high - low);
-        const ticks = fan ? [0,50,100] : [low,Math.round(low+high)/2,high];
+        const ticks = fan ? [0,50,100] : [low,(low+high)/2,high];
         svg += text(0,y0-16,label,"start","title") + text(right,y0-16,renderValue(past.at(-1),k),"end","title");
         if (temp && band.every(Number.isFinite) && band[1] > band[0])
           svg += rect(left,y(band[1]),right-left,y(band[0])-y(band[1]),color,.13);
         for (const tick of new Set(ticks))
-          svg += line(left,y(tick),right,y(tick)) + text(left-7,y(tick)+4,format(tick,tick%1 ? 1:0),"end");
+          svg += line(left,y(tick),right,y(tick)) + text(left-7,y(tick)+4,format(tick,tick%0.5 ? 2 : tick%1 ? 1 : 0),"end");
         if (plan) svg += rect(x(now),y0,right-x(now),height,"var(--accent)",.065)
           + line(x(now),y0,x(now),y0+height,"currentColor",'stroke-dasharray="2 3"');
         function path(points,dash) {
@@ -275,17 +323,17 @@
           return `<path data-series="${k}" d="${d}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linejoin="round" ${dash ? 'stroke-dasharray="5 3"':""}/>`;
         }
         svg += '<g clip-path="url(#window)">' + path(past,false) + path(future,true) + '</g>';
-        if (!temp && !values.length && current?.mode === "off") svg += text((left+right)/2,y0+height*.35,"Gerät aus","middle");
+        if (!temp && !values.length && current?.mode === "off") svg += text((left+right)/2,y0+height*.35,tr("Device off","Gerät aus"),"middle");
       }
-      plot("temp","Raumtemperatur","var(--teal)",top,100,temps,plannedTemps);
-      plot("target","Gerätesollwert","var(--blue)",201,69,units,moves);
-      plot("fan","Lüfterstufe","var(--gold)",322,65,units,moves);
+      plot("temp",tr("Room temperature","Raumtemperatur"),"var(--teal)",top,100,temps,plannedTemps);
+      plot("target",tr("Device setpoint","Gerätesollwert"),"var(--blue)",201,69,units,moves);
+      plot("fan",tr("Fan speed","Lüfterstufe"),"var(--gold)",322,65,units,moves);
       const ticks = Math.max(2,Math.min(6,Math.floor((right-left)/75)));
       for (let i=0;i<ticks;i++) {
         const t = start + (now-start)*i/ticks;
         if (x(now)-x(t) > 46) svg += text(x(t),h-6,time(t), i===0 ? "start":"middle");
       }
-      svg += text(x(now),h-6,"Jetzt",plan && right-x(now)>50 ? "middle":"end");
+      svg += text(x(now),h-6,tr("Now","Jetzt"),plan && right-x(now)>50 ? "middle":"end");
       if (plan) svg += text(right, right-x(now)>50 ? h-6:17,time(end),"end");
       const modeTrack = points => points.slice(0,-1).map((p,i) => {
         const l = Math.max(left,x(p.t)), width = x(points[i+1].t)-l;
@@ -300,8 +348,8 @@
         if (position == null) {
           cursor.setAttribute("visibility","hidden");
           this.cursor = null;
-          readout.textContent = plan ? `Um ${time(end)} erwartet · ${format(rows.at(-1).temp)} °C im Raum`
-            : "Kein MPC-Plan · " + reason(a.mpc_decision);
+          readout.textContent = plan ? `${tr("Expected at","Erwartet um")} ${time(end)} · ${format(rows.at(-1).temp)} ${roomUnit} ${tr("in the room","im Raum")}`
+            : tr("No MPC plan · ","Kein MPC-Plan · ") + reason(tr,a.mpc_decision);
           return;
         }
         const t = Math.max(start,Math.min(end,start+(position*w-left)/(right-left) * (end-start)));
@@ -315,38 +363,38 @@
         let temp = prev?.temp;
         if (future && next && temp != null && next.temp != null)
           temp += (next.temp-temp)*(t-prev.t)/(next.t-prev.t);
-        readout.textContent = `${future?"Plan · ":""}${time(t)} · Raum ${renderValue({temp},"temp")} · `
-          + (unit?.mode === "off" ? "Gerät aus" : `Soll ${renderValue(unit,"target")} · Lüfter ${renderValue(unit,"fan")}`);
+        readout.textContent = `${future?"Plan · ":""}${time(t)} · ${tr("Room","Raum")} ${renderValue({temp},"temp")} · `
+          + (unit?.mode === "off" ? tr("Device off","Gerät aus") : `${tr("Target","Soll")} ${renderValue(unit,"target")} · ${tr("Fan","Lüfter")} ${renderValue(unit,"fan")}`);
       };
       this.inspect(this.cursor == null ? null : x(this.cursor)/w);
       const notes = [];
       const trip = a.occupancy_plan;
       if (trip && ["away", "vacation"].includes(trip.mode)) {
-        const when = ts => new Date(ts * 1000).toLocaleString("de-DE", {day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
-        const status = {recover_now:"Komfortbereich wieder aktiv",cold_start:"Noch zu wenig Lerndaten",
-          forecast_error:"Prognose zu unsicher",limited_setback:"Begrenzte Absenkung",scheduled_setback:"Geplante Absenkung",
-          unreliable_sensor:"Messwert fehlt oder ist zu alt",insufficient_heat:"Aufheizleistung zu gering",
-          recovery_limit:"Aufheizzeit begrenzt",floor_or_limits:"Temperaturgrenze erreicht"};
-        notes.push((status[trip.reason] || "Normaler Komfortbereich") + ".");
-        if (trip.resume_ts > now/1000) notes.push("Wiederaufheizen ab " + when(trip.resume_ts) + " Uhr.");
-        if (trip.return_ts) notes.push("Rückkehr am " + when(trip.return_ts) + " Uhr.");
+        const when = ts => dateTime(ts * 1000);
+        const status = {recover_now:tr("Comfort range restored","Komfortbereich wieder aktiv"),cold_start:tr("Insufficient learning data","Noch zu wenig Lerndaten"),
+          forecast_error:tr("Forecast too uncertain","Prognose zu unsicher"),limited_setback:tr("Limited setback","Begrenzte Absenkung"),scheduled_setback:tr("Scheduled setback","Geplante Absenkung"),
+          unreliable_sensor:tr("Reading missing or stale","Messwert fehlt oder ist zu alt"),insufficient_heat:tr("Insufficient heating capacity","Aufheizleistung zu gering"),
+          recovery_limit:tr("Reheating time limited","Aufheizzeit begrenzt"),floor_or_limits:tr("Temperature limit reached","Temperaturgrenze erreicht")};
+        notes.push((status[trip.reason] || tr("Normal comfort range","Normaler Komfortbereich")) + ".");
+        if (trip.resume_ts > now/1000) notes.push(tr("Reheating starts at ","Wiederaufheizen ab ") + when(trip.resume_ts) + tr("."," Uhr."));
+        if (trip.return_ts) notes.push(tr("Return on ","Rückkehr am ") + when(trip.return_ts) + tr("."," Uhr."));
       }
-      if (entry?.error) notes.push("Verlauf konnte nicht geladen werden.");
-      else if (entry?.pending && !entry.data) notes.push("Lade Verlauf …");
-      else if (!entry?.data?.every(group => group.length)) notes.push("Verlauf unvollständig.");
+      if (entry?.error) notes.push(tr("Could not load history.","Verlauf konnte nicht geladen werden."));
+      else if (entry?.pending && !entry.data) notes.push(tr("Loading history …","Lade Verlauf …"));
+      else if (!entry?.data || !Object.values(entry.data).every(group => group.length)) notes.push(tr("Incomplete history.","Verlauf unvollständig."));
       if (plan) {
         const d = a.mpc_decision;
-        notes.push(`MPC von ${time(plan.at)} · 15-Minuten-Schritte.`);
-        if (number(d.energy_kwh) != null) notes.push(`Gesamtanlage in 2 h · ${format(d.energy_kwh,2)} kWh`
+        notes.push(`${tr("MPC at","MPC von")} ${time(plan.at)} · ${tr("15-minute intervals","15-Minuten-Schritte")}.`);
+        if (number(d.energy_kwh) != null) notes.push(`${tr("Whole system over 2 h","Gesamtanlage in 2 h")} · ${format(d.energy_kwh,2)} kWh`
           + (number(d.cost_eur) == null ? "." : ` · ${format(d.cost_eur,2)} €.`));
       }
       else if (a.mpc_decision?.input_entity) {
         const id = a.mpc_decision.input_entity;
-        notes.push(`Quelle: ${states[id]?.attributes?.friendly_name || id}.`);
+        notes.push(`${tr("Source","Quelle")}: ${states[id]?.attributes?.friendly_name || id}.`);
       }
-      if ([...units,...moves].some(p=>p.mode === "off")) notes.push("Graue Abschnitte unter dem Lüfter markieren ausgeschaltete Zeiten.");
-      if (this.config.rooms.filter(r=>states[r.entity]?.attributes.temperature_entity === a.temperature_entity).length>1)
-        notes.push("Gemeinsamer Raumfühler.");
+      if ([...units,...moves].some(p=>p.mode === "off")) notes.push(tr("Gray bars below the fan chart show when the device was off.","Graue Abschnitte unter dem Lüfter markieren ausgeschaltete Zeiten."));
+      if (a.temperature_entity && this.config.rooms.filter(r=>states[r.entity]?.attributes.temperature_entity === a.temperature_entity).length>1)
+        notes.push(tr("Shared room sensor.","Gemeinsamer Raumfühler."));
       this.root.querySelector("footer").textContent = notes.join(" ");
       this.root.querySelector("footer").hidden = !notes.length;
     }
