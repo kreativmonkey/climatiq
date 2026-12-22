@@ -55,7 +55,13 @@ def payload(**changes):
 def test_health(endpoint):
     assert request(endpoint, method="GET", path="/v1/health") == (
         200,
-        {"service": "climatiq", "api": 1, "setpoint_margin": True, "heat_start": True},
+        {
+            "service": "climatiq",
+            "api": 1,
+            "setpoint_margin": True,
+            "heat_start": True,
+            "economic_step": True,
+        },
     )
 
 

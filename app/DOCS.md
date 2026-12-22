@@ -66,7 +66,7 @@ When health advertises `heat_start: true`, the caller may set `allow_heat_start:
 
 `POST /v1/economy` compares equivalent heating now and at first predicted demand. The adapter sends up to eight 15-minute slots, export compensation and anonymous room readings, forecast temperatures, electrical load and cooling rates. No entity IDs leave HA. Decisions include estimated costs in EUR, signed electrical energy difference in kWh and a reason. The model uses a bounded temperature-lift approximation and a retention factor derived from room cooling. A 1 kW normalized calculation can never authorize an advance.
 
-`POST /v1/control` accepts an optional `economic_step` of `advance` or `return` after adapter checks. It independently verifies the half-degree step, operating mode, samples and limits. It handles regular commands and safety rollback first. Only the HA adapter can relay a step and verify its ownership and readback. The app log distinguishes comparisons, proposals and readbacks.
+When health advertises `economic_step: true`, `POST /v1/control` accepts an optional `economic_step` of `advance` or `return` after adapter checks. If an older planner rejects the request and does not advertise this capability, HA retries once without economic steps so comfort control can continue. It independently verifies the half-degree step, operating mode, samples and limits. It handles regular commands and safety rollback first. Only the HA adapter can relay a step and verify its ownership and readback. The app log distinguishes comparisons, proposals and readbacks.
 
 
 ## Fan decisions
