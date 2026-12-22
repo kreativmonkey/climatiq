@@ -130,3 +130,55 @@ async def test_retired_status_is_inert_and_cannot_resume(hass, room, state):
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.runtime_data.native is None
+
+
+@pytest.mark.parametrize("offer", ["advance", "return"])
+@pytest.mark.parametrize("carried", [True, False])
+@pytest.mark.parametrize("health_available", [True, False])
+async def test_old_planner_retries_comfort_without_economic_step(
+    hass, offer, carried, health_available
+):
+    from custom_components.climatiq import api
+
+    units = [{"blocked": False, "economic_step": offer}, {"blocked": False}]
+    if carried:
+        units.append({"blocked": False, "last_known": True, "setpoint_margin_c": 1})
+    payload = {"request_id": "a" * 32, "units": units}
+    health = (
+        {"service": "climatiq", "api": 1, "heat_start": True}
+        if health_available
+        else api.BackendError()
+    )
+    command = {"index": 1, "from_c": 21, "to_c": 21.5}
+    response = {"request_id": payload["request_id"], "command": command}
+    with patch.object(
+        api, "_request", side_effect=[api._UnsupportedRequest(), health, response]
+    ) as request:
+        assert (
+            await api.control(hass, "http://backend", payload, mode="native") == command
+        )
+    assert [call.args[2] for call in request.call_args_list] == [
+        "control",
+        "health",
+        "control",
+    ]
+    retry = request.call_args.args[3]
+    assert retry == {
+        **payload,
+        "units": [{"blocked": False}, {"blocked": False}]
+        + ([{"blocked": True}] if carried else []),
+    }
+    assert units[0]["economic_step"] == offer
+
+
+async def test_advertised_economic_step_does_not_mask_bad_request(hass):
+    from custom_components.climatiq import api
+
+    payload = {"request_id": "a" * 32, "units": [{"economic_step": "advance"}]}
+    health = {"service": "climatiq", "api": 1, "economic_step": True}
+    with patch.object(
+        api, "_request", side_effect=[api._UnsupportedRequest(), health]
+    ) as request:
+        with pytest.raises(api.BackendError):
+            await api.control(hass, "http://backend", payload, mode="native")
+    assert request.call_count == 2
