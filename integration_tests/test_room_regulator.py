@@ -1107,14 +1107,27 @@ class TestRoomRegulator(unittest.TestCase):
         self.assertNotEqual(decision.reason, "strong_down")
         self.assertEqual(decision.setpoint_c, 24.0)
 
-    def test_off_only_far_above_at_clamp(self):
+    def test_confirmation_retains_translated_tenths(self):
+        cfg = replace(CONFIG, grid_c=0.1, step_c=0.1)
+        inp = replace(
+            INPUT,
+            clamp=(0, 14),
+            setpoint_c=21.3 - 16,
+            temps=readings((10.1, 5), (0.1, 5)),
+        )
+        decision, _ = regulate(
+            cfg, RoomTarget(5, 4, "heat", "fixed:1"), inp, RoomState()
+        )
+        self.assertEqual(decision.setpoint_c, inp.setpoint_c)
+
+    def test_hold_far_above_at_clamp(self):
         for clamp, lower in (
             ((16.0, 30.0), 19.0),
             ((20.0, 26.0), 20.0),
             ((19.8, 26.0), 20.0),
         ):
             for room_temp, setpoint, hvac in (
-                (24.0, lower, "off"),
+                (24.0, lower, "heat"),
                 (24.0, lower + 0.5, "heat"),
                 (23.5, lower, "heat"),
             ):
@@ -1127,8 +1140,9 @@ class TestRoomRegulator(unittest.TestCase):
                     )
                     decision, _ = regulate(CONFIG, TARGET, inp, RoomState())
                     self.assertEqual(decision.hvac, hvac)
-                    if hvac == "off":
-                        self.assertEqual(decision.reason, "off_far_above")
+                    if room_temp == 24 and setpoint == lower:
+                        self.assertEqual(decision.setpoint_c, lower)
+                        self.assertEqual(decision.reason, "hold_far_above")
 
     def test_on_again_below_target(self):
         inp = replace(INPUT, heating=False, temps=readings((0, 22.0)))
@@ -1582,7 +1596,7 @@ class TestRoomRegulator(unittest.TestCase):
                 self.assertEqual(state, RoomState())
         fresh = replace(INPUT, temps=readings((30, 25.0)), setpoint_c=19.0)
         decision, _ = regulate(CONFIG, TARGET, fresh, RoomState())
-        self.assertEqual(decision.reason, "off_far_above")
+        self.assertEqual(decision.reason, "hold_far_above")
 
     def test_stale_sensor_respects_off_target(self):
         inp = replace(INPUT, temps=readings((31, 25.0)))

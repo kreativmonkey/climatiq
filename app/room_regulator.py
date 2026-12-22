@@ -385,6 +385,11 @@ def _fan(
     return min(fixed_level or 1, max_level)
 
 
+def _on_grid(value, grid):
+    ticks = value / grid
+    return isfinite(ticks) and abs(ticks - round(ticks)) <= 1e-7
+
+
 def _clamp(value: float, lower: float, upper: float) -> float:
     return min(max(value, lower), upper)
 
@@ -487,7 +492,7 @@ def regulate(
     grid = cfg.grid_c
     low, high = ceil(raw_low / grid) * grid, floor(raw_high / grid) * grid
     current = inp.setpoint_c
-    on_grid = current is not None and current / grid % 1 == 0
+    on_grid = current is not None and _on_grid(current, grid)
     held = current if on_grid and low <= current <= high else None
     hvac = target.hvac if inp.heating else "off"
     latest = max(
@@ -586,7 +591,11 @@ def regulate(
         and current is not None
         and current <= low
     ):
-        hvac, reason = "off", "off_far_above"
+        state.unwind_trial = {}
+        fan = _fan(cfg, target, inp, state, temp=None, cold=False)
+        # The device minimum can be below the normal regulation range.
+        minimum = current if on_grid and current >= inp.clamp[0] else None
+        return finish(Decision(hvac, minimum, fan, "hold_far_above", predicted))
     elif not inp.heating and min(temp, raw_temp) < target.target_c:
         hvac, reason = target.hvac, "on_below_target"
 
@@ -762,7 +771,7 @@ def regulate(
                 and base <= (setpoint := float(key)) <= high
                 and current is not None
                 and setpoint < current
-                and setpoint / grid % 1 == 0
+                and _on_grid(setpoint, grid)
             ),
             default=None,
         )

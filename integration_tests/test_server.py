@@ -237,7 +237,7 @@ def preview_request(endpoint, units=None, outdoor=5):
 
 
 def test_preview_single_and_stateless(endpoint):
-    expected = (200, {"units": [{"reason": "confirm_step", "setpoint_c": 22.0}]})
+    expected = (200, {"units": [{"reason": "cold_step", "setpoint_c": 23.0}]})
     assert preview_request(endpoint) == expected
     assert preview_request(endpoint) == expected
     status, data = preview_request(
@@ -297,7 +297,7 @@ def test_preview_matches_original_regulator():
                         False,
                         None,
                     ),
-                    RoomState(),
+                    RoomState(pending_direction="up", pending_count=1),
                 )
                 expected = decision.setpoint_c
                 if decision.hvac != "heat" or decision.reason == "stale_sensor":
@@ -505,7 +505,7 @@ def test_preview_standalone_import(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
-        "units": [{"reason": "confirm_step", "setpoint_c": 22.0}]
+        "units": [{"reason": "cold_step", "setpoint_c": 23.0}]
     }
 
 
@@ -1094,3 +1094,44 @@ def test_fan_docker_sibling_import():
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == server.fan_plan(data)
+
+
+@pytest.mark.parametrize(
+    "room,current,reason,expected",
+    [
+        (18, 21, "cold_step", 22),
+        (20.5, 20.5, "step_up", 21),
+        (23, 21, "confirm_step", 21),
+    ],
+)
+def test_preview_confirmed_increases(endpoint, room, current, reason, expected):
+    unit = preview_unit(max_c=22, setpoint_c=current, samples=[[606, room], [8, room]])
+    assert preview_request(endpoint, [unit]) == (
+        200,
+        {"units": [{"reason": reason, "setpoint_c": expected}]},
+    )
+
+
+@pytest.mark.parametrize("step,current", [(0.1, 21.3), (0.5, 21.5), (1, 22)])
+def test_preview_preserves_grid_setpoint(endpoint, step, current):
+    unit = preview_unit(
+        max_c=22, step_c=step, setpoint_c=current, samples=[[604, 21.5], [4, 21.5]]
+    )
+    assert preview_request(endpoint, [unit])[1]["units"][0]["setpoint_c"] == current
+
+
+@pytest.mark.parametrize("minimum", [16, 18, 20])
+def test_hot_unit_at_minimum_never_switches_off(endpoint, minimum):
+    unit = preview_unit(
+        max_c=22,
+        device_min_c=minimum,
+        setpoint_c=minimum,
+        samples=[[613, 23], [7, 23.2]],
+    )
+    assert preview_request(endpoint, [unit]) == (
+        200,
+        {"units": [{"reason": "hold_far_above", "setpoint_c": minimum}]},
+    )
+    status, data = control_request(endpoint, [dict(unit, blocked=False)])
+    assert status == 200
+    assert data["command"] is None
