@@ -49,6 +49,7 @@ async def learning_plant(hass, enable_custom_integrations, aioclient_mock, reque
         native_control=mode == "native",
         shadow_control=mode == "shadow",
         automatic_heat=["climate.one"],
+        automatic_selection=["climate.one"],
         control_enable="input_boolean.enable",
         retained_setting={"preserve": True},
         **({"controller_status": "sensor.retired"} if mode == "legacy" else {}),
@@ -468,4 +469,27 @@ async def test_non_native_sensor_hides_stale_start(hass, learning_plant):
     sensor = next(
         item for item in hass.data["climatiq"] if item.coordinator.config_entry is entry
     )
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "automatic_heat": ["climate.one"]}
+    )
+    sensor.async_write_ha_state()
     assert "automatic_heat" not in hass.states.get(sensor.entity_id).attributes
+
+
+@pytest.mark.parametrize(
+    "learning_plant", ["monitor", "shadow", "native"], indirect=True
+)
+async def test_setup_start_permissions_are_idempotent(hass, learning_plant):
+    entry, _, writes = learning_plant
+    expected = ["climate.one"] if entry.data["native_control"] else []
+    assert entry.data["automatic_heat"] == entry.data["automatic_selection"] == expected
+    assert entry.data["control_enable"] == "input_boolean.enable"
+    with patch.object(
+        hass.config_entries,
+        "async_update_entry",
+        wraps=hass.config_entries.async_update_entry,
+    ) as update:
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert not any(call.args[0] is entry for call in update.call_args_list)
+    assert writes == []

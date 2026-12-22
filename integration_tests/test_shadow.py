@@ -63,6 +63,7 @@ async def shadow_plant(hass, enable_custom_integrations, request):
             "outdoor_humidity": None,
             "enable_preview": False,
             "shadow_control": True,
+            **options.get("permissions", {}),
             "native_control": options.get("native_control", False),
             "units": [
                 unit,
@@ -351,3 +352,26 @@ async def test_ac22_reset_after_lost_temperature(hass, shadow_plant, freezer):
     await refresh(hass, entry)
     assert output(hass, entry)["setpoint_margin_status"] == "stabilizing"
     assert "setpoint_margin_c" not in requests[-1]["units"][0]
+
+
+@pytest.mark.parametrize(
+    "shadow_plant",
+    [
+        {"native_control": native, "permissions": {"automatic_heat": [CLIMATE]}}
+        for native in (False, True)
+    ],
+    indirect=True,
+)
+async def test_shadow_cold_start_ignores_stale_permissions(hass, shadow_plant):
+    entry, _, requests, _ = shadow_plant
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, "hvac_modes": ["heat", "off"]})
+    now = dt_util.utcnow()
+    samples = entry.runtime_data.samples[CLIMATE]
+    samples.clear()
+    samples.extend((now - timedelta(seconds=age), 19) for age in (367, 183, 63))
+    await refresh(hass, entry)
+    attrs = output(hass, entry)
+    assert attrs["shadow_state"] == "blocked"
+    assert "shadow_hvac_mode" not in attrs
+    assert not requests[-1]["units"][0].get("allow_heat_start")
+    assert entry.data["automatic_heat"] == []

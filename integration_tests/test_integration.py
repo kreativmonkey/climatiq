@@ -2258,10 +2258,21 @@ async def test_non_native_revokes_starts(
 async def test_starts_only_offered_after_native_choice(
     hass, enable_custom_integrations, aioclient_mock
 ):
-    _, result = await quick_entry(hass, aioclient_mock, automatic_heat=["climate.one"])
+    _, result = await quick_entry(
+        hass,
+        aioclient_mock,
+        automatic_heat=["climate.one"],
+        automatic_selection=["climate.one"],
+    )
     assert "automatic_heat" not in result["data_schema"].schema
     result = await choose_native(hass, result["flow_id"])
     assert suggested(result)["automatic_heat"] == []
+    with patch("custom_components.climatiq.config_flow.check_backend"):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"automatic_heat": ["climate.one"]}
+        )
+    assert result["step_id"] == "native_confirm"
+    assert suggested(result)["automatic_selection"] == []
 
 
 async def choose_native(hass, flow, **values):
@@ -2338,3 +2349,40 @@ def test_flow_reason_translations():
             assert not (
                 missing := {key for key in keys if not config[section].get(key)}
             ), (path, section, missing)
+
+
+@pytest.mark.parametrize("previous", ["shadow", "monitor", "both", "native"])
+async def test_full_native_starts_require_previous_native(
+    hass, enable_custom_integrations, aioclient_mock, previous
+):
+    native_states(hass, hvac_modes=["heat", "off"])
+    entry, result = await plant(
+        hass,
+        aioclient_mock,
+        [unit("climate.one", temperature="sensor.room")],
+        native_control=previous in ("native", "both"),
+        shadow_control=previous in ("shadow", "both"),
+        automatic_heat=["climate.one"],
+        automatic_selection=["climate.one"],
+    )
+    flow = result["flow_id"]
+    configure = hass.config_entries.flow.async_configure
+    expected = ["climate.one"] if previous == "native" else []
+    with (
+        patch("custom_components.climatiq.config_flow.check_backend"),
+        patch("custom_components.climatiq.async_setup_entry", return_value=True),
+    ):
+        await configure(flow, {"url": URL, "name": "Original", "native_control": True})
+        result = await configure(flow, {"temperature": "sensor.room", **LIMITS})
+        assert result["step_id"] == "native_confirm"
+        assert result["description_placeholders"]["starts"] == (
+            ", ".join(expected) or "—"
+        )
+        assert ("automatic_selection" in result["data_schema"].schema) == bool(expected)
+        assert suggested(result).get("automatic_selection", []) == expected
+        result = await configure(
+            flow, {**suggested(result), "confirm_other_controllers_disabled": True}
+        )
+        await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data["automatic_heat"] == entry.data["automatic_selection"] == expected

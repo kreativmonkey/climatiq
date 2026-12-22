@@ -17,7 +17,7 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er, 
 from homeassistant.util.unit_conversion import TemperatureConverter
 from homeassistant.util import dt as dt_util
 
-from . import DOMAIN, legacy_entry
+from . import DOMAIN, _revoke_starts, legacy_entry, native_enabled
 from .api import BackendError, check_backend, normalize_url, suggest_url
 
 
@@ -117,12 +117,6 @@ def _observation_section():
         )
     )
     return section(vol.Schema(fields), {"collapsed": True})
-
-
-def _revoke_starts(data):
-    data["automatic_heat"] = []
-    if "automatic_selection" in data:
-        data["automatic_selection"] = []
 
 
 class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -261,27 +255,18 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Select the backend and indoor units belonging to one installation."""
         errors: dict[str, str] = {}
         existing = self._existing
+        previous = dict(existing.data) if existing else {}
+        previous.pop("controller_status", None)
+        if existing and not native_enabled(previous):
+            _revoke_starts(previous)
         if existing and user_input and user_input.get("control_only") is True:
-            self._data = {
-                key: value
-                for key, value in existing.data.items()
-                if key != "controller_status"
-            }
+            self._data = previous
             self._units = [dict(unit) for unit in existing.data.get("units", [])]
             self._quick_control = True
             self._control_release_confirmed = False
             return await self.async_step_control_mode()
         if existing and user_input and user_input.get("learning_only") is True:
             return await self.async_step_learning_options()
-        previous = (
-            {
-                key: value
-                for key, value in existing.data.items()
-                if key != "controller_status"
-            }
-            if existing
-            else {}
-        )
         if user_input is not None:
             # During reconfiguration, this selection contains additions only.
             self._control_release_confirmed = False
@@ -579,7 +564,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["fan_max_percent"] = "invalid_fan_schedule"
             if not errors:
                 data = dict(self._existing.data)
-                if not data.get("native_control"):
+                if not native_enabled(data):
                     _revoke_starts(data)
                 for field in _LEARNING_INPUTS:
                     data.pop(field, None)
@@ -924,7 +909,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if user_input is not None
                 else {
                     "mode": "native"
-                    if self._existing.data.get("native_control")
+                    if native_enabled(self._existing.data)
                     else "shadow",
                     **(
                         {"control_enable": self._data["control_enable"]}
@@ -972,11 +957,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     )
                 else:
                     return await self.async_step_native_confirm()
-        previous = (
-            self._existing.data.get("automatic_heat", [])
-            if self._existing.data.get("native_control")
-            else []
-        )
+        previous = self._data.get("automatic_heat", [])
         return self.async_show_form(
             step_id="native_start",
             data_schema=self.add_suggested_values_to_schema(
