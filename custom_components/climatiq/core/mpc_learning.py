@@ -277,6 +277,10 @@ def _gain(cov, x):
             for v, w, scale in zip(row, px, scales, strict=True)
         ]
         row[i] = min(row[i], 1 / RIDGE)
+        # Forgetting amplifies roundoff in the antisymmetric part. Both rows
+        # are updated by this point, so restore symmetry for each pair once.
+        for j in range(i):
+            row[j] = cov[j][i] = (row[j] + cov[j][i]) / 2
     return gain
 
 

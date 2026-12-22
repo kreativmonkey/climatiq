@@ -225,3 +225,27 @@ def test_stationary_gain_stays_adaptive():
         model._update(state, x, [0, 0], [], [0.01, 0.5])
     assert model.valid_state(state, ["climate.a"])
     assert state["covariance"][0][0] > 0.001
+
+
+def test_year_of_mixed_excitation_preserves_symmetry(monkeypatch):
+    from random import Random
+
+    # Exercise the real update and validation on a small design matrix.
+    monkeypatch.setattr(model, "_dimension", lambda n: 7)
+    entities = ["climate.a"]
+    state = model._new(entities)
+    rng = Random(2)
+    for k in range(50000):
+        x = [1.0, *(rng.uniform(-1, 1) for _ in range(4)), float(k % 997 == 0), 0.0]
+        model._update(state, x, [0, 0], [], [0.01, 0.5])
+        if (k + 1) % 5000 == 0:
+            assert model.valid_state(state, entities)
+            for cov in (state["covariance"], *state["other_covariances"]):
+                assert (
+                    max(
+                        abs(v - cov[j][i])
+                        for i, row in enumerate(cov)
+                        for j, v in enumerate(row)
+                    )
+                    < 1e-9
+                )
