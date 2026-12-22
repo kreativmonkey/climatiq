@@ -209,9 +209,22 @@ class PredictiveControl:
         self.rollout = None
         self.diagnostics = {"status": "starting"}
         self.loaded = False
+        self.model_reset = False
         self.checkpoint = 0
         self.inputs = None
         self.reference_frame = None
+
+    async def _reset_invalid(self, payload):
+        backup = Store(
+            self.hass, 1, self.store.key + ".invalid", private=True, atomic_writes=True
+        )
+        await backup.async_save(deepcopy(payload))
+        _LOGGER.warning("Saved invalid MPC state to %s and reset the model", backup.key)
+        self.model = {}
+        self.imported = 0
+        self.model_reset = True
+        self.diagnostics["model_reset"] = "model_reset_invalid_state"
+        self.checkpoint = 0
 
     async def load(self):
         try:
@@ -225,15 +238,18 @@ class PredictiveControl:
                 )
                 saved = await self.hass.async_add_executor_job(_read_seed, path)
             if saved is not None:
-                if saved["sources"] != sources(self.config):
+                if not isinstance(saved, dict) or "sources" not in saved:
+                    await self._reset_invalid(saved)
+                elif saved["sources"] != sources(self.config):
                     _LOGGER.warning(
                         "ClimatIQ MPC sensor mapping changed, starting a new model"
                     )
                 else:
                     if not mpc_learning.valid_state(
-                        saved["model"], self.native.devices
+                        saved.get("model"), self.native.devices
                     ):
-                        raise ValueError("Invalid MPC model")
+                        await self._reset_invalid(saved)
+                        saved = {**saved, "model": {}, "imported": 0}
                     self.model = saved["model"]
                     self.imported = (
                         self.model.get("samples", 0)
@@ -316,17 +332,19 @@ class PredictiveControl:
     async def publish(self, plan=None, window=None):
         """Keep metering independent from command eligibility and model health."""
         try:
+            history = deepcopy(self.history)
             self.forecast = await self.hass.async_add_executor_job(
                 mpc_forecast.forecast,
-                self.history,
+                history,
                 self.meter,
                 plan or {},
                 window or [],
             )
+            self.history = history
         except Exception:
             self.forecast = {}
-            self.history = {}
-            _LOGGER.exception("Discarding invalid MPC meter profile")
+            self.history.pop("sample", None)
+            _LOGGER.exception("Skipping invalid MPC meter sample")
         if self.meter["ts"] - self.checkpoint >= 300:
             await self.save()
 
@@ -406,16 +424,17 @@ class PredictiveControl:
             _LOGGER.exception("Discarding invalid response diagnostics")
 
     def _compute(self, frame, window, eligible):
-        result = mpc_learning.observe(self.model, frame)
-        self._score(self.responses, result, frame["ts"])
+        # Stop-time saves can read the last committed snapshot throughout.
+        model = deepcopy(self.model)
+        if not mpc_learning.valid_state(model, self.native.devices):
+            raise mpc_learning.InvalidModel("Invalid MPC model")
+        result = mpc_learning.observe(model, frame)
         plan = (
-            mpc_policy.plan(
-                self.model, frame, window, self.config.get("export_eur_kwh")
-            )
+            mpc_policy.plan(model, frame, window, self.config.get("export_eur_kwh"))
             if eligible
             else {}
         )
-        return plan
+        return model, result, plan
 
     async def decide(self, units, command, priority):
         """Return (index, change, fan label) or None for native fallback."""
@@ -440,12 +459,21 @@ class PredictiveControl:
                 if not priority and frame["power_fresh"]:
                     for i, (p, u) in enumerate(zip(units, frame["units"], strict=True)):
                         labels[i] = _options(self.native, i, p, u, now, command)
-                plan = await self.hass.async_add_executor_job(
-                    self._compute,
-                    frame,
-                    window,
-                    not priority and frame["power_w"] is not None,
-                )
+                try:
+                    self.model, result, plan = await self.hass.async_add_executor_job(
+                        self._compute,
+                        frame,
+                        window,
+                        not priority and frame["power_w"] is not None,
+                    )
+                except mpc_learning.InvalidModel:
+                    await self._reset_invalid(
+                        {"model": self.model, "sources": sources(self.config)}
+                    )
+                    self.diagnostics["reason"] = "model_reset_invalid_state"
+                    await self.publish()
+                    return None
+                self._score(self.responses, result, frame["ts"])
                 if priority:
                     self.diagnostics["reason"] = "native_priority"
                 elif frame["power_w"] is None:
@@ -522,3 +550,6 @@ class PredictiveControl:
             self.diagnostics["reason"] = "planner_error"
             _LOGGER.exception("MPC unavailable, falling back to native heat control")
             return None
+        finally:
+            if self.model_reset:
+                self.diagnostics["model_reset"] = "model_reset_invalid_state"

@@ -134,12 +134,20 @@ def prepare(entry, legacy, rows, validation_from):
     past = deque(maxlen=3)
     counts, scores = Counter(), defaultdict(list)
     for ts, row in sorted(rows.items()):
-        power = row.get("ac_power_w")
+        power = _value(row, "ac_power_w", 5)
         if power == "":
             power = None
         # Export bins are means for the five minutes *ending* at ts. Replay
         # at their left edge because the forecast profile integrates forward.
         observe_power(forecast, {"ts": ts - 300, "power_w": power})
+        # Live metering continues through defrost, but the response model
+        # must not attribute that interval or its trend to a heating action.
+        if row.get("defrost_state") in ("possible", "active") or row.get(
+            "defrost_active"
+        ) in (True, "on"):
+            mpc_learning.reset_pending(model)
+            past.clear()
+            continue
         previous = past[0][1] if past and past[0][0] == ts - 900 else {}
         units = [
             _unit(row, ts, key, *mapping[key], previous) for key in sorted(mapping)

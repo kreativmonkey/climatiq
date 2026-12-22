@@ -421,3 +421,115 @@ async def test_other_room_move_wins(hass, enable_custom_integrations, freezer):
         ):
             await refresh(hass, entry)
     assert writes == [{"entity_id": "climate.b", "temperature": 23.5}]
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+@pytest.mark.parametrize("restore", [True, False])
+async def test_invalid_model_quarantined(hass, fan_plant, restore, freezer):
+    from custom_components.climatiq.mpc import PredictiveControl, sources
+    from homeassistant.helpers.storage import Store
+
+    entry, _, _, _ = fan_plant
+    meters(hass)
+    await refresh(hass, entry)
+    native = entry.runtime_data.native
+    mpc = native.mpc
+    broken = deepcopy(mpc.model)
+    broken["covariance"][0][0] = -1
+    if restore:
+        await mpc.store.async_save({"sources": sources(entry.data), "model": broken})
+        native.mpc = mpc = PredictiveControl(native)
+        await mpc.load()
+    else:
+        mpc.model = broken
+    await observe(hass, entry, freezer, 67, "21.2")
+    assert mpc.loaded and mpc.diagnostics["model_reset"] == "model_reset_invalid_state"
+    backup = await Store(hass, 1, mpc.store.key + ".invalid").async_load()
+    assert backup["model"]["covariance"][0][0] == -1
+    await observe(hass, entry, freezer, 63, "21.21")
+    await mpc.save()
+    assert (await mpc.store.async_load())["model"]["covariance"][0][0] > 0
+    assert mpc.diagnostics["status"] == "active"
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_forecast_failure_preserves_profile(hass, fan_plant, caplog):
+    entry, _, _, _ = fan_plant
+    meters(hass)
+    await refresh(hass, entry)
+    mpc = entry.runtime_data.native.mpc
+    mpc.history["quarters"] = {"900": [450000, 900]}
+
+    def fail(history, *args):
+        history["quarters"]["900"][0] = 0
+        raise ValueError("bad sample")
+
+    with patch("custom_components.climatiq.mpc_forecast.forecast", side_effect=fail):
+        await mpc.publish()
+    assert mpc.history["quarters"] == {"900": [450000, 900]}
+    assert "bad sample" in caplog.text
+    await mpc.publish()
+    assert mpc.forecast
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+@pytest.mark.parametrize("stage", ["observe", "forecast"])
+async def test_stop_save_sees_complete_snapshot(hass, fan_plant, stage):
+    import asyncio
+    import threading
+
+    entry, _, _, _ = fan_plant
+    meters(hass)
+    await refresh(hass, entry)
+    mpc = entry.runtime_data.native.mpc
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+
+    def halfway(state, *args):
+        key = "samples" if stage == "observe" else "trim_day"
+        state[key] = -1
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        state[key] = 0
+        return {}
+
+    module = "core.mpc_learning" if stage == "observe" else "mpc_forecast"
+    with (
+        patch(f"custom_components.climatiq.{module}.{stage}", side_effect=halfway),
+        patch.object(
+            hass,
+            "async_add_executor_job",
+            side_effect=lambda fn, *args: loop.run_in_executor(None, fn, *args),
+        ),
+    ):
+        task = asyncio.create_task(refresh(hass, entry))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            with patch.object(mpc.store, "async_save") as save_snapshot:
+                await mpc.save()
+                saved = save_snapshot.await_args.args[0]
+            assert saved["model"]["samples"] >= 0
+            assert saved["forecast"].get("trim_day", 0) >= 0
+        finally:
+            release.set()
+            await task
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_indefinite_covariance_resets_at_update(hass, fan_plant, freezer):
+    entry, _, _, _ = fan_plant
+    meters(hass)
+    await refresh(hass, entry)
+    mpc = entry.runtime_data.native.mpc
+    # Positive diagonal, but negative variance along the intercept + heat axis.
+    cov = mpc.model["covariance"]
+    cov[0][3] = cov[3][0] = -0.8
+    for seconds in (296, 303, 307):
+        meters(hass)
+        await observe(hass, entry, freezer, seconds, "21.0")
+    assert mpc.diagnostics["reason"] == "model_reset_invalid_state"
+    meters(hass)
+    await observe(hass, entry, freezer, 47, "21.01")
+    assert mpc.diagnostics["status"] == "active"
+    assert mpc.model["covariance"][0][3] == 0

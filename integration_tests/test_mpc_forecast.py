@@ -130,3 +130,11 @@ async def test_forecast_registered_with_mpc_and_coordinator_updates(
         coordinator.mpc_forecast = {}
         coordinator.async_update_listeners()
         assert hass.states.get(entity_id).state == "unavailable"
+
+
+def test_malformed_quarter_is_skipped(caplog):
+    history = {"quarters": {"900": [360000, 900], "1800": [12], "bad": [None, 900]}}
+    result = forecast(history, frame(2711, 400), {}, [])
+    assert result["power_w"][0] == 400
+    assert history["quarters"] == {"900": [360000, 900]}
+    assert "quarter" in caplog.text
