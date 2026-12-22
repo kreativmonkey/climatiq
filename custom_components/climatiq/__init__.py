@@ -42,6 +42,17 @@ def legacy_entry(entry):
     return "units" not in entry.data and "devices" in entry.data
 
 
+def native_enabled(data):
+    """Match the coordinator's Shadow precedence for conflicting flags."""
+    return data.get("native_control") is True and data.get("shadow_control") is not True
+
+
+def _revoke_starts(data):
+    data["automatic_heat"] = []
+    if "automatic_selection" in data:
+        data["automatic_selection"] = []
+
+
 async def async_setup_entry(hass, entry):
     if legacy_entry(entry):
         raise ConfigEntryError(
@@ -51,6 +62,14 @@ async def async_setup_entry(hass, entry):
         )
     from .coordinator import ClimatIQCoordinator
     from .selection_repairs import async_setup_selection_issues
+
+    # Older flows could leave start permissions behind in Shadow or monitoring.
+    if not native_enabled(entry.data) and (
+        entry.data.get("automatic_heat") or entry.data.get("automatic_selection")
+    ):
+        data = dict(entry.data)
+        _revoke_starts(data)
+        hass.config_entries.async_update_entry(entry, data=data)
 
     coordinator = ClimatIQCoordinator(hass, entry)
     if coordinator.native:

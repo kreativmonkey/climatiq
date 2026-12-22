@@ -149,13 +149,20 @@
         "description": "Alle vorhandenen Raumzuordnungen bleiben erhalten. Shadow berechnet nur Vorschläge. Native steuert die Geräte nach zusätzlicher Bestätigung. Bestehende Handpausen werden nicht aufgehoben. Beim Rückwechsel zu Shadow werden Startfreigaben entfernt. Beim Entzug der Freigabe bleiben automatisch ausgeschaltete Geräte aus. Schalte sie bei Bedarf manuell wieder ein.",
         "data": {
           "mode": "Steuerungsmodus",
-          "automatic_heat": "Automatischer Heizstart (optional)",
           "control_enable": "Freigabesignal für Native (optional)",
           "confirm_mode_change": "Ich bestätige diesen Moduswechsel"
         },
         "data_description": {
-          "automatic_heat": "Bei leerer Auswahl bleiben ausgeschaltete Geräte aus. Nur ausgewählte Geräte dürfen bei länger bestätigtem Heizbedarf von Aus nach Heizen wechseln. Manuelles Ausschalten sperrt den Wiederstart bis zur Rückgabe. Pausierte oder ausgeschlossene Geräte bleiben gesperrt. Benötigt eine unterstützende App-Version.",
-          "control_enable": "Ein ausgewählter Schalter oder Binärsensor muss zur Freigabe und vor jedem Befehl eingeschaltet sein. In Shadow darf er aus sein. Ein gespeichertes Signal bleibt bei Rekonfiguration erhalten. Andere Steuerungen müssen unabhängig davon sicher gesperrt sein."
+          "control_enable": "Ein ausgewählter Schalter oder Binärsensor muss zur Freigabe und vor jedem Befehl eingeschaltet sein. In Shadow darf er aus sein. Leere dieses Feld, um das Signal zu entfernen. Andere Steuerungen müssen unabhängig davon sicher gesperrt sein."
+        }
+      },
+      "native_start": {
+        "title": "Automatischer Heizstart",
+        "data": {
+          "automatic_heat": "Automatischer Heizstart (optional)"
+        },
+        "data_description": {
+          "automatic_heat": "Bei leerer Auswahl bleiben ausgeschaltete Geräte aus. Nur ausgewählte Geräte dürfen bei länger bestätigtem Heizbedarf von Aus nach Heizen wechseln. Manuelles Ausschalten sperrt den Wiederstart bis zur Rückgabe. Pausierte oder ausgeschlossene Geräte bleiben gesperrt. Benötigt eine unterstützende App-Version."
         }
       },
       "learning_options": {
@@ -253,7 +260,8 @@
       "invalid_control_grid": "Das Geräteraster ist nicht mehr gültig. Prüfe Grenzen und Schrittweite und starte die Einrichtung erneut. Änderungen wurden nicht gespeichert.",
       "legacy_entry": "Dieser Eintrag gehört zur früheren Geräteintegration. Deaktiviere ihn und füge eine neue ClimatIQ-Anlage hinzu. Die alten Einstellungen bleiben erhalten.",
       "control_release_required": "Bestätige die sichere Ablösung der bisherigen Steuerung beim Neukonfigurieren.",
-      "learning_reconfigure_required": "Öffne die Lernoptionen über die Neukonfiguration einer bestehenden Anlage."
+      "learning_reconfigure_required": "Öffne die Lernoptionen über die Neukonfiguration einer bestehenden Anlage.",
+      "no_units": "Wähle mindestens ein Innengerät aus."
     }
   },
   "entity": {

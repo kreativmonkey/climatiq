@@ -49,6 +49,7 @@ async def learning_plant(hass, enable_custom_integrations, aioclient_mock, reque
         native_control=mode == "native",
         shadow_control=mode == "shadow",
         automatic_heat=["climate.one"],
+        automatic_selection=["climate.one"],
         control_enable="input_boolean.enable",
         retained_setting={"preserve": True},
         **({"controller_status": "sensor.retired"} if mode == "legacy" else {}),
@@ -291,6 +292,8 @@ async def test_save_preserves_permissions_units_and_existing_veto(hass, learning
     before = deepcopy(dict(entry.data))
     result = await open_learning(hass, result)
     await save(hass, result, OPTIONS)
+    if not before.get("native_control"):
+        before["automatic_heat"] = []
     assert dict(entry.data) == {**before, **OPTIONS}
     assert entry.state is config_entries.ConfigEntryState.LOADED
     assert writes == []
@@ -428,6 +431,8 @@ async def test_mode_only_switch_retains_learning_values(hass, learning_plant):
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {"mode": "native", "confirm_mode_change": True}
     )
+    assert result["step_id"] == "native_start"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     assert result["step_id"] == "native_confirm"
     await save(hass, result, {"confirm_other_controllers_disabled": True})
     assert {key: entry.data[key] for key in OPTIONS} == OPTIONS
@@ -442,3 +447,49 @@ async def test_initial_setup_does_not_offer_learning_reconfiguration(
     )
     assert "learning_only" not in result["data_schema"].schema
     hass.config_entries.flow.async_abort(result["flow_id"])
+
+
+async def test_replace_price_entity_with_fixed_tariff(hass, learning_plant):
+    entry, result, _ = learning_plant
+    await save(
+        hass,
+        await open_learning(hass, result),
+        {"price_entity": INPUTS["price_entity"]},
+    )
+    result = await open_learning(hass, await reopen(hass, entry))
+    assert suggested(result)["price_entity"] == INPUTS["price_entity"]
+    await save(hass, result, {"fixed_eur_kwh": 0.284})
+    assert "price_entity" not in entry.data
+    assert entry.data["fixed_eur_kwh"] == 0.284
+
+
+@pytest.mark.parametrize("learning_plant", ["monitor", "shadow"], indirect=True)
+async def test_non_native_sensor_hides_stale_start(hass, learning_plant):
+    entry, _, _ = learning_plant
+    sensor = next(
+        item for item in hass.data["climatiq"] if item.coordinator.config_entry is entry
+    )
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "automatic_heat": ["climate.one"]}
+    )
+    sensor.async_write_ha_state()
+    assert "automatic_heat" not in hass.states.get(sensor.entity_id).attributes
+
+
+@pytest.mark.parametrize(
+    "learning_plant", ["monitor", "shadow", "native"], indirect=True
+)
+async def test_setup_start_permissions_are_idempotent(hass, learning_plant):
+    entry, _, writes = learning_plant
+    expected = ["climate.one"] if entry.data["native_control"] else []
+    assert entry.data["automatic_heat"] == entry.data["automatic_selection"] == expected
+    assert entry.data["control_enable"] == "input_boolean.enable"
+    with patch.object(
+        hass.config_entries,
+        "async_update_entry",
+        wraps=hass.config_entries.async_update_entry,
+    ) as update:
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert not any(call.args[0] is entry for call in update.call_args_list)
+    assert writes == []
