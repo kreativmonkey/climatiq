@@ -1340,3 +1340,22 @@ async def test_off_fan_settles_before_manual_handover(hass, heat_plant, freezer)
     await hass.async_block_till_done()
     assert CLIMATE not in controller.data["auto_stopped"]
     assert controller.data["held"][CLIMATE]
+
+
+@pytest.mark.parametrize("heat_plant", [{"initial_mode": "heat"}], indirect=True)
+@pytest.mark.parametrize("flag", ["restored", "assumed_state"])
+async def test_manual_off_resume_while_unverified(hass, heat_plant, flag):
+    entry, writes, *_ = heat_plant
+    controller = entry.runtime_data.native
+    hass.states.async_set(CLIMATE, "off", ATTRS)
+    await hass.async_block_till_done()
+    token = controller.data["paused"][CLIMATE]
+    assert controller.data["held"][CLIMATE]
+    hass.states.async_set(CLIMATE, "off", {**ATTRS, flag: True})
+    await refresh(hass, entry)
+    assert controller.status(CLIMATE) == ("paused", token)
+    await controller.resume(CLIMATE, token)
+    await refresh(hass, entry)
+    assert controller.status(CLIMATE) == ("blocked", None)
+    assert entry.runtime_data.data[0]["automation_reason"] == "unverified_device"
+    assert not writes

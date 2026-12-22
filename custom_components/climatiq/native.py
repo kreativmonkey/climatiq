@@ -276,7 +276,12 @@ def _verified_device(device):
 
 
 def _settings(device):
-    if not _verified_device(device):
+    return _reported_settings(device) if _verified_device(device) else None
+
+
+def _reported_settings(device):
+    """Read displayed settings. Only verified devices may authorize control."""
+    if device is None or device.state in ("unknown", "unavailable"):
         return None
     attrs = device.attributes
     target = attrs.get("temperature")
@@ -1099,14 +1104,25 @@ class NativeControl:
             else None
         )
 
+    def unverified_device(self, entity):
+        state = self.hass.states.get(entity)
+        return bool(
+            state
+            and (
+                state.attributes.get("assumed_state")
+                or state.attributes.get("restored")
+            )
+        )
+
     def status(self, entity):
         if not self.running or not self.online or not self._compatible():
             return "disconnected", None
+        until = self._paused(entity)
+        if until:
+            return "paused", until
+        if self.unverified_device(entity):
+            return "blocked", None
         state = self.hass.states.get(entity)
-        if state and (
-            state.attributes.get("assumed_state") or state.attributes.get("restored")
-        ):
-            return "unverified_device", None
         if (
             entity in self.holding
             and entity not in self.restoring
@@ -1126,12 +1142,10 @@ class NativeControl:
                     for e in self.devices
                 )
             ):
-                until = self._paused(entity)
-                return ("paused", until) if until else ("holding", None)
+                return "holding", None
         if entity not in self.allowed or self.data["pending"]:
             return "blocked", None
-        until = self._paused(entity)
-        return ("paused", until) if until else ("active", None)
+        return "active", None
 
     def cancel_heat(self, entity, record_id=None):
         request = self.heat_requests.get(entity)
@@ -1207,8 +1221,9 @@ class NativeControl:
             if (
                 not self._compatible()
                 or self.status(entity) != ("paused", until)
+                or entity not in self.data["observed"]
                 or self.data["observed"].get(entity)
-                != _settings(self.hass.states.get(entity))
+                != _reported_settings(self.hass.states.get(entity))
             ):
                 raise ServiceValidationError(
                     "Manual pause changed or device unavailable"

@@ -229,7 +229,7 @@ ClimatIQ requires 15 minutes of stable device settings. With frequent reports, i
 
 ### What happens on restart?
 
-While Home Assistant marks an indoor unit as assumed or restored, the room sensor shows `unverified_device` in `automation_state`. ClimatIQ waits for a verified report before sending a command or confirming a change. A matching verified report within 90 seconds confirms the command without a manual pause.
+While Home Assistant marks an indoor unit as assumed or restored, the room sensor shows `unverified_device` in `automation_reason`. Control stays blocked and any manual pause remains visible. ClimatIQ waits for a verified report before sending a command or confirming a change. A matching verified report within 90 seconds confirms the command without a manual pause.
 
 If an indoor unit initially reports no target during setup, ClimatIQ blocks commands to that unit while Home Assistant restores its settings. The previous mode, target and fan setting must match exactly to resume immediately. After a minute of differing reports, the usual manual pause applies. Existing pauses, manual off holds and outstanding commands retain their protections.
 

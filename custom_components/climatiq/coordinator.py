@@ -945,6 +945,10 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 room["automation_state"], room["pause_until"] = self.native.status(
                     unit["climate"]
                 )
+                if isinstance(
+                    self.native, NativeControl
+                ) and self.native.unverified_device(unit["climate"]):
+                    room["automation_reason"] = "unverified_device"
         if self.planning.configured:
             self.planning.summary["room_decisions"] = [
                 {"unit": i + 1, **room["economic_decision"]}

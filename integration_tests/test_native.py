@@ -1186,7 +1186,8 @@ async def test_unverified_climate_state_cannot_authorize_increase(hass, plant, f
     await refresh(hass, entry)
     assert writes == []
     assert requests[-1]["units"][0]["blocked"]
-    assert entry.runtime_data.data[0]["automation_state"] == "unverified_device"
+    assert entry.runtime_data.data[0]["automation_state"] == "blocked"
+    assert entry.runtime_data.data[0]["automation_reason"] == "unverified_device"
 
 
 @pytest.mark.parametrize("flag", ["restored", "assumed_state"])
