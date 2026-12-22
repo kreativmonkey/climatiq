@@ -425,3 +425,20 @@ def test_persistent_cold_cost_and_early_recovery():
     assert plan({}, current, [], None, predictor=recover)["change"] == {
         "setpoint_c": 22.5
     }
+
+
+@pytest.mark.parametrize("price", [3, 5])
+def test_extreme_price_still_corrects_cold(price):
+    current = frame(room(room_c=20.7, options=[{"setpoint_c": 22.5}]))
+
+    def forecast(state, current, actions):
+        heating = actions[0]["setpoint_c"] > 22
+        return {
+            "rooms_c": [21 if heating else 20.7],
+            "power_w": 2400 if heating else 300,
+            "confidence": 1,
+        }
+
+    result = plan({}, current, slots(*([price] * 8)), None, predictor=forecast)
+    assert result["change"] == {"setpoint_c": 22.5}
+    assert result["cost_eur"] == pytest.approx(price * result["energy_kwh"])

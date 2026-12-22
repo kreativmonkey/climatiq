@@ -144,7 +144,9 @@ def _advance(path, move, predict, state, slot, export, terminal, secondary=0):
     solar = min(kw, slot["solar_kw"]) if export is not None else 0
     price = slot["price"]
     cost = STEP_HOURS * ((kw - solar) * price + solar * (export or 0))
-    score = path.score + max(0, cost) + secondary * kw * STEP_HOURS
+    energy = kw * STEP_HOURS
+    # Limit the combined price leverage to €1 per kWh for ranking only.
+    score = path.score + min(energy, max(0, cost) + secondary * energy)
     if change:
         # Keep a reversible quiet fan reduction cheaper than a temperature
         # change. Mode transitions also incur a compressor cycling penalty.
