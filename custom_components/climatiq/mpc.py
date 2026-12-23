@@ -3,6 +3,7 @@
 import asyncio
 from copy import deepcopy
 from datetime import UTC, datetime
+from functools import partial
 import logging
 from math import isfinite
 from pathlib import Path
@@ -233,6 +234,8 @@ class PredictiveControl:
         _LOGGER.warning("Saved invalid MPC state to %s and reset the model", backup.key)
         self.model = {}
         self.imported = 0
+        self.responses = {}
+        self.response_metrics = response_score.summary({})
         self.model_reset = True
         self.diagnostics["model_reset"] = "model_reset_invalid_state"
         self.checkpoint = 0
@@ -261,7 +264,7 @@ class PredictiveControl:
                         saved.get("model"), self.native.devices
                     ):
                         await self._reset_invalid(saved)
-                        saved = {**saved, "model": {}, "imported": 0}
+                        saved = {**saved, "model": {}, "imported": 0, "responses": {}}
                     self.model = saved["model"]
                     self.imported = (
                         self.model.get("samples", 0)
@@ -507,18 +510,13 @@ class PredictiveControl:
             self.response_metrics = {}
             _LOGGER.exception("Discarding invalid response diagnostics")
 
-    def _compute(self, frame, window, eligible):
+    def _observe(self, frame):
         # Stop-time saves can read the last committed snapshot throughout.
         model = deepcopy(self.model)
         if not mpc_learning.valid_state(model, self.native.devices):
             raise mpc_learning.InvalidModel("Invalid MPC model")
         result = mpc_learning.observe(model, frame)
-        plan = (
-            mpc_policy.plan(model, frame, window, self.config.get("export_eur_kwh"))
-            if eligible
-            else {}
-        )
-        return model, result, plan
+        return model, result
 
     def _track_deviations(self, units, now):
         """Only observed recovery clears the original prediction deadline."""
@@ -585,11 +583,8 @@ class PredictiveControl:
                     for i, (p, u) in enumerate(zip(units, frame["units"], strict=True)):
                         labels[i] = _options(self.native, i, p, u, now, command)
                 try:
-                    self.model, result, plan = await self.hass.async_add_executor_job(
-                        self._compute,
-                        frame,
-                        window,
-                        not priority and frame["power_w"] is not None,
+                    self.model, result = await self.hass.async_add_executor_job(
+                        self._observe, frame
                     )
                 except mpc_learning.InvalidModel:
                     await self._reset_invalid(
@@ -599,6 +594,15 @@ class PredictiveControl:
                     await self.publish()
                     return None
                 self._score(self.responses, result, frame["ts"])
+                plan = {}
+                if not priority and frame["power_w"] is not None:
+                    plan = await self.hass.async_add_executor_job(
+                        partial(mpc_policy.plan, responses=self.responses),
+                        self.model,
+                        frame,
+                        window,
+                        self.config.get("export_eur_kwh"),
+                    )
                 if priority:
                     self.diagnostics["reason"] = "native_priority"
                 elif frame["power_w"] is None:
@@ -673,6 +677,8 @@ class PredictiveControl:
                         "confidence",
                         "evaluations",
                         "horizon_hours",
+                        "day_horizon",
+                        "day_horizon_reason",
                         "horizon_fallback",
                         "weather_fallback",
                         "energy_kwh",

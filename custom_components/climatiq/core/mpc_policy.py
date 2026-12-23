@@ -11,6 +11,8 @@ from math import isfinite
 from statistics import mean, median
 from time import monotonic
 
+from . import response_score
+
 HORIZON = 8
 DAY = 96
 COARSE_WIDTH = 2
@@ -374,7 +376,9 @@ def _fine_beam(state, frame, window, predictor, export, penalty):
     return paths, evaluations
 
 
-def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
+def plan(
+    state, frame, slots, export_eur_kwh, *, predictor=None, hours=24, responses=None
+):
     """Return one admissible move and its joint forecast. Replan on new evidence.
 
     Prices are EUR/kWh. With incomplete prices use the median known price for
@@ -457,7 +461,12 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
         state, frame, window, predictor, export, fine_secondary
     )
     best = paths[0]
-    if secondary != fine_secondary:
+    day_reason = response_score.day_reason(responses or {}, frame["ts"])
+    if day_reason != "validated":
+        # Extend the actual short plan so the published settings and the
+        # 30-minute emergency check agree with the command we can execute.
+        paths = [best]
+    elif secondary != fine_secondary:
         paths, calls = _fine_beam(state, frame, window, predictor, export, secondary)
         evaluations += calls
     fine_evaluations = evaluations
@@ -537,6 +546,8 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
     else:
         best = paths[0]
     count = len(best.power)
+    if count == HORIZON:
+        day_reason = fallback_reason or "short_plan"
     # Price the winning prefix, which can differ from the standalone fine winner.
     priced = next((i for i in range(count) if window[i].get("ranking_only")), count)
     cost_slots = count if priced == count else HORIZON if priced >= HORIZON else 0
@@ -571,6 +582,8 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
         "evaluations": evaluations,
         "weather_fallback": any(missing_weather[:count]),
         "horizon_hours": count // 4,
+        "day_horizon": "control" if day_reason == "validated" else "forecast_only",
+        "day_horizon_reason": day_reason,
         **({"horizon_fallback": fallback_reason} if fallback_reason else {}),
         "energy_kwh": sum(best.power) * STEP_HOURS / 1000,
         "cost_eur": cost if cost_slots else None,

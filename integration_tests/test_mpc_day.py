@@ -9,11 +9,35 @@ import pytest
 from homeassistant.util import dt as dt_util
 
 from custom_components.climatiq import mpc, mpc_forecast as meter
-from custom_components.climatiq.core import mpc_policy as policy, mpc_learning
+from custom_components.climatiq.core import (
+    mpc_policy as policy,
+    mpc_learning,
+    response_score,
+)
 from integration_tests.test_economic_slots import NOW, CONFIG, at, plan as context
 from integration_tests.test_mpc_policy import frame, room, steady
 from integration_tests.test_fan_native import fan_plant as fan_plant, refresh
 from integration_tests.test_mpc_live import PLANT, meters
+
+
+def _responses(now=1000, count=12):
+    """Stable measured quarters following a single heating adjustment."""
+    state = {}
+    unit = room()
+    for i in range(count):
+        end = now - (count - 1 - i) * 900
+        response_score.record(
+            state,
+            dict(
+                origin={**frame(unit), "ts": end - 900},
+                actions=[{**unit, "setpoint_c": 22.5}],
+                deltas=[0.1],
+                prediction=dict(rooms_c=[22.11], power_w=540),
+                power_w=500,
+            ),
+            end,
+        )
+    return state
 
 
 @pytest.mark.parametrize("dynamic", [False, True])
@@ -42,7 +66,9 @@ def test_day_benchmark(dynamic):
         else []
     )
     start = perf_counter()
-    result = policy.plan(model, current, window, None)
+    result = policy.plan(
+        model, current, window, None, responses=_responses(current["ts"])
+    )
     elapsed = perf_counter() - start
     print("Five rooms", dynamic, elapsed, result["evaluations"])
     assert len(result["steps"]) == len(result["rooms_c"]) == 30
@@ -101,7 +127,12 @@ def test_budget(limit, value, monkeypatch):
     assert calls == result["evaluations"]
     assert result["horizon_fallback"] == "budget"
     assert result["evaluations"] == short["evaluations"] + value
-    assert result == {**short, "evaluations": calls, "horizon_fallback": "budget"}
+    assert result == {
+        **short,
+        "evaluations": calls,
+        "horizon_fallback": "budget",
+        "day_horizon_reason": "budget",
+    }
 
 
 def test_partial_coarse_plan_is_discarded(monkeypatch):
@@ -184,7 +215,15 @@ def test_night_and_closed_loop():
                 }
                 for i in range(96)
             ]
-            result = policy.plan({}, f, window, None, predictor=thermal, hours=hours)
+            result = policy.plan(
+                {},
+                f,
+                window,
+                None,
+                predictor=thermal,
+                hours=hours,
+                responses=_responses(),
+            )
             if not q and hours == 24:
                 mild = policy.plan({}, f, [window[0]] * 96, None, predictor=thermal)
                 assert all(not s["change"] for s in mild["steps"])
@@ -342,7 +381,15 @@ def test_slow_fine_tier_and_repeatable_extension(monkeypatch):
             clock += delay if f["ts"] < current["ts"] + 7200 else delay / 10
             return steady(state, f, actions)
 
-        return policy.plan({}, current, [], None, predictor=predict, hours=hours)
+        return policy.plan(
+            {},
+            current,
+            [],
+            None,
+            predictor=predict,
+            hours=hours,
+            responses=_responses(),
+        )
 
     reference = solve(2, 0)
     assert reference["evaluations"] == 576
@@ -396,7 +443,9 @@ def test_extend_whole_fine_beam_and_hold(monkeypatch):
 
     monkeypatch.setattr(policy, "_moves", trace)
     current = frame(room(options=[{"fan": 20}, {"setpoint_c": 22.5}]))
-    result = policy.plan({}, current, [], None, predictor=steady)
+    result = policy.plan(
+        {}, current, [], None, predictor=steady, responses=_responses()
+    )
     assert result["horizon_hours"] == 24
     assert len(extended) == policy.BEAM_WIDTH + 1
     assert ((None, {}),) * 8 in extended
@@ -422,8 +471,16 @@ def _slow_room(temp, gain, loss, extra_w):
             "confidence": 0.9,
         }
 
-    def solve(window, hours=24):
-        return policy.plan({}, current, window, None, hours=hours, predictor=predict)
+    def solve(window, hours=24, responses=None):
+        return policy.plan(
+            {},
+            current,
+            window,
+            None,
+            hours=hours,
+            predictor=predict,
+            responses=responses,
+        )
 
     return solve
 
@@ -440,7 +497,8 @@ def test_cold_night_changes_first_move():
         for q in range(96)
     ]
     assert solve(cold, 2)["change"] == solve([cold[0]] * 96)["change"] == {}
-    day = solve(cold)
+    day = solve(cold, responses=_responses())
+    assert day["day_horizon"] == "control"
     assert day["change"] == {"setpoint_c": 22.5}
     assert min(t[0] for t in day["rooms_c"]) >= 21
 
@@ -464,28 +522,36 @@ def test_cheap_block_changes_first_move_across_speeds(monkeypatch):
 
     cheap = window(True)
     short = solve(cheap, 2)
-    assert short["change"] == solve(window(False))["change"] == {}
-    day = solve(cheap)
+    assert (
+        short["change"]
+        == solve(cheap)["change"]
+        == solve(window(False))["change"]
+        == {}
+    )
+    evidence = _responses()
+    day = solve(cheap, responses=evidence)
+    assert day["day_horizon"] == "control"
     assert day["change"] == {"setpoint_c": 22.5}
     assert day["rooms_c"][0][0] > 22
     assert min(t[0] for t in day["rooms_c"]) >= 21
     for tick in (0.00001, 0.0005):
         clock = iter(i * tick for i in range(10000))
         monkeypatch.setattr(policy, "monotonic", lambda: next(clock))
-        assert solve(cheap) == day
+        assert solve(cheap, responses=evidence) == day
     with monkeypatch.context() as cap:
         cap.setattr(policy, "MAX_EVALUATIONS", 50)
         for tick in (0.00001, 0.0005):
             clock = iter(i * tick for i in range(10000))
-            capped = solve(cheap)
+            capped = solve(cheap, responses=evidence)
             assert capped["horizon_fallback"] == "budget"
             assert capped["steps"] == short["steps"]
     monkeypatch.setattr(policy, "BUDGET_SECONDS", 0)
-    fallback = solve(cheap)
+    fallback = solve(cheap, responses=evidence)
     assert fallback == {
         **short,
         "evaluations": fallback["evaluations"],
         "horizon_fallback": "budget",
+        "day_horizon_reason": "budget",
     }
 
 
@@ -496,3 +562,79 @@ def test_flat_ranking_ignores_tariff_order():
         for q in range(96)
     ]
     assert solve(slots)["steps"] == solve(slots[::-1])["steps"]
+
+
+@pytest.mark.parametrize(
+    "error,reason", [("room", "temperature_error"), ("meter", "energy_error")]
+)
+def test_day_gate_tracks_recent_measured_accuracy(error, reason):
+    solve = _slow_room(21.95, 0.04, 0.02, 100)
+    cold = [
+        {
+            "price": 0.3,
+            "flat": True,
+            "solar_kw": 0,
+            "outdoor_c": -8 if 8 <= q < 24 else 8,
+        }
+        for q in range(96)
+    ]
+    short = solve(cold, 2)
+    unpaired = _responses()
+    unpaired["setpoint"][-1]["energy"] = None
+    for history in (
+        None,
+        unpaired,
+        _responses(count=11),
+        _responses(now=1000 - 8 * 86400),
+    ):
+        day = solve(cold, responses=history)
+        assert day["day_horizon"] == "forecast_only"
+        assert day["day_horizon_reason"] == "insufficient_history"
+        assert day["change"] == short["change"] == {}
+        assert day["steps"][:8] == short["steps"]
+        assert day["rooms_c"][:8] == short["rooms_c"]
+        assert len(day["steps"]) == 30 and len(day["power_w"]) == 96
+    history = _responses(count=13)
+    assert solve(cold, responses=history)["change"] == {"setpoint_c": 22.5}
+    latest = history["setpoint"][-1]
+    if error == "room":
+        latest["values"]["climate.living"][1] += 0.5
+    else:
+        latest["energy"][1] += 0.4
+    day = solve(cold, responses=history)
+    assert day["day_horizon"] == "forecast_only"
+    assert day["day_horizon_reason"] == reason
+    assert day["change"] == short["change"]
+    assert solve(cold, responses=history) == day
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_live_day_gate_uses_latest_interval(hass, fan_plant, freezer):
+    entry, *_ = fan_plant
+    meters(hass)
+    await refresh(hass, entry)
+    controller = entry.runtime_data.native.mpc
+    now = dt_util.utcnow().timestamp()
+    controller.responses = _responses(now - 900, count=11)
+    unit = room()
+    measured = dict(
+        origin={**frame(unit), "ts": now - 900},
+        actions=[{**unit, "fan": 20}],
+        deltas=[0.1],
+        prediction=dict(rooms_c=[22.11], power_w=540),
+        power_w=500,
+    )
+    with patch.object(mpc_learning, "observe", return_value=measured):
+        await refresh(hass, entry)
+        decision = entry.runtime_data.data[0]["mpc_decision"]
+        assert decision["day_horizon"] == "control"
+        assert decision["day_horizon_reason"] == "validated"
+        freezer.tick(900)
+        meters(hass)
+        measured["origin"]["ts"] += 900
+        measured["prediction"]["power_w"] = 2200
+        await refresh(hass, entry)
+        decision = entry.runtime_data.data[0]["mpc_decision"]
+        assert decision["day_horizon"] == "forecast_only"
+        assert decision["day_horizon_reason"] == "energy_error"
+        assert entry.runtime_data.mpc_forecast["sources"][:96] == ["mpc"] * 96

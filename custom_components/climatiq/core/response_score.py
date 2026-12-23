@@ -146,3 +146,31 @@ def summary(state):
                 for d in ("up", "down")
             }
     return output
+
+
+def day_reason(state, now):
+    """Check paired, pre-update room and meter errors for heating changes."""
+    # The joint model scores quarters. A persistent 0.03 K error per step
+    # consumes almost 0.25 K in two hours. 0.025 kWh is 100 W average.
+    try:
+        rows = sorted(
+            (
+                row
+                for kind in ("setpoint", "fan")
+                for row in state.get(kind, ())
+                if now - 7 * 86400 <= row["end"] <= now and row["energy"] is not None
+            ),
+            key=lambda row: row["end"],
+        )[-12:]
+        if len({r["end"] for r in rows}) < 12:
+            return "insufficient_history"
+        # Each isolated change scores exactly one thermometer.
+        room = _metrics([next(iter(r["values"].values())) for r in rows])
+        energy = _metrics([r["energy"] for r in rows])
+        if not room["mae"] < 0.03:
+            return "temperature_error"
+        if not energy["mae"] < 0.025:
+            return "energy_error"
+        return "validated"
+    except (AttributeError, IndexError, KeyError, StopIteration, TypeError, ValueError):
+        return "invalid_history"

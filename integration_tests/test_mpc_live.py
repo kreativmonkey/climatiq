@@ -123,6 +123,10 @@ async def test_mpc_down_readback_and_handback(hass, fan_plant, freezer):
     assert all(isinstance(temp, float) for temp in plan["room_c"])
     assert plan["setpoint_c"][0] == 24
     assert plan["mode"] == ["heat"] * 30
+    assert state.attributes["mpc_decision"]["day_horizon"] == "forecast_only"
+    assert (
+        state.attributes["mpc_decision"]["day_horizon_reason"] == "insufficient_history"
+    )
     forecast = next(
         s
         for s in hass.states.async_all("sensor")
