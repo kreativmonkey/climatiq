@@ -68,7 +68,10 @@
           "setpoint_reduction_c": "Additional device setpoint reduction (K, optional)",
           "local_ventilation_flow": "Local ventilation · airflow",
           "local_supply_temperature": "Local ventilation · supply temperature",
-          "local_extract_temperature": "Local ventilation · extract temperature"
+          "local_extract_temperature": "Local ventilation · extract temperature",
+          "quiet_kind": "Quiet control",
+          "quiet_entity": "Quiet switch",
+          "quiet_label": "Exact preset or fan mode label"
         },
         "data_description": {
           "setpoint_margin_c": "0 disables this option. With an external room sensor, allow an already-heating unit's device setpoint up to this amount above the upper or below the lower comfort limit. The room comfort limits do not change; the device grid and 16–30 °C hard limits still apply. Requires ClimatIQ App ≥0.4.0.",
@@ -181,7 +184,7 @@
           "base_load_kw": "House base load without heating (kW, optional)",
           "export_eur_kwh": "Feed-in compensation (€/kWh, optional)",
           "fixed_eur_kwh": "Fixed electricity tariff (€/kWh, optional)",
-          "fan_control": "Allow fan assistance when a room stops warming",
+          "fan_control": "Allow fan assistance and configured quiet controls",
           "fan_exploration": "Allow fan-control exploration (separate opt-in)",
           "fan_max_percent": "Maximum fan speed (%)",
           "fan_min_percent": "Minimum fan speed (%)",
@@ -196,7 +199,7 @@
           "base_load_kw": "House load excluding the AC heating system, from 0 to 100 kW. Leave empty to disable PV surplus projections.",
           "export_eur_kwh": "Compensation for exported PV energy, from 0 to 5 €/kWh. Leave empty to disable export projections.",
           "fixed_eur_kwh": "Constant tariff from 0 to 5 €/kWh. Use only when no dynamic electricity price is configured.",
-          "fan_control": "Temporarily increases the fan by one supported step when heating fails to warm the room. Before disabling it, wait until any pending fan setting has been returned.",
+          "fan_control": "Temporarily increases the fan by one supported step when heating fails to warm the room. Before disabling it, wait until any pending fan setting has been returned. Quiet mode stays on until more heat is needed.",
           "fan_exploration": "Separately opts in to learning trials, limited to at most 5% of suitable runtime. Requires fan control.",
           "fan_max_percent": "Integer from 20 to 100 percent; default 40.",
           "fan_min_percent": "Integer from 1 to 99 percent; default 20. It must remain below the maximum.",
@@ -250,7 +253,8 @@
       "invalid_fan_exploration": "Explicitly enable or disable fan exploration.",
       "fan_exploration_requires_control": "Fan exploration requires fan control.",
       "invalid_fan_schedule": "Use integer fan settings within the allowed range; start must be before end.",
-      "invalid_heated_area": "Enter a heated area from 1 to 100,000 m²."
+      "invalid_heated_area": "Enter a heated area from 1 to 100,000 m².",
+      "invalid_quiet": "Choose a dedicated switch or an advertised mode."
     },
     "abort": {
       "duplicate_climate": "An indoor unit was assigned to another ClimatIQ entry during setup. Start setup again.",
@@ -261,7 +265,8 @@
       "legacy_entry": "This entry belongs to the earlier device integration. Disable it and add a new ClimatIQ system. Your previous settings are preserved.",
       "control_release_required": "Reconfigure and explicitly confirm safe release of the previous controller.",
       "learning_reconfigure_required": "Open learning options by reconfiguring an existing system.",
-      "no_units": "Select at least one indoor unit."
+      "no_units": "Select at least one indoor unit.",
+      "invalid_quiet": "Check the quiet switch or mode in the room settings."
     }
   },
   "entity": {
@@ -512,6 +517,14 @@
       "options": {
         "shadow": "Shadow – proposals only",
         "native": "Native – control devices"
+      }
+    },
+    "quiet_kind": {
+      "options": {
+        "none": "None",
+        "switch": "Switch",
+        "preset": "Preset",
+        "fan_mode": "Fan mode"
       }
     }
   },

@@ -17,6 +17,19 @@ def _percent(label):
     return value if 1 <= value <= 100 else None
 
 
+def lowest_level(modes, floor, ceiling):
+    """First unambiguous in-range percentage above a named quiet level."""
+    levels = [
+        (v, label)
+        for label in modes
+        if (v := _percent(label)) is not None and floor <= v <= ceiling
+    ]
+    if not levels:
+        return None
+    value, label = min(levels)
+    return label if sum(v == value for v, _ in levels) == 1 else None
+
+
 def next_level(modes, current, ceiling, floor=1):
     """Return the adjacent explicit percent label, preserving its spelling.
 

@@ -151,3 +151,12 @@ def test_ha_config_entry_and_stable_climate_identity():
     ]
     assert quiet_feedback(entry, "climate.room", NOW, records=records)
     assert not quiet_feedback(entry, "climate.other", NOW, records=records)
+
+
+def test_device_quiet_floor_and_aliases():
+    from custom_components.climatiq.fan_levels import lowest_level
+
+    modes = ["silent", "60%", "20%", " 40 %"]
+    assert lowest_level(modes, 40, 60) == " 40 %"
+    assert lowest_level([*modes, "40%"], 40, 60) is None
+    assert lowest_level(modes, 21, 39) is None

@@ -17,7 +17,7 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er, 
 from homeassistant.util.unit_conversion import TemperatureConverter
 from homeassistant.util import dt as dt_util
 
-from . import DOMAIN, _revoke_starts, legacy_entry, native_enabled
+from . import DOMAIN, _revoke_starts, legacy_entry, native_enabled, quiet
 from .api import BackendError, check_backend, normalize_url, suggest_url
 
 
@@ -1037,6 +1037,21 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "min_c": min_c,
                 "max_c": max_c,
             }
+            previous_control = unit.pop("quiet_control", {})
+            kind = user_input.get("quiet_kind", previous_control.get("kind", "none"))
+            if kind != "none":
+                field = "entity" if kind == "switch" else "label"
+                value = user_input.get("quiet_" + field, previous_control.get(field))
+                control = {"kind": kind, field: value}
+                if not quiet.valid(self.hass, climate, control) or (
+                    kind == "switch"
+                    and any(
+                        other.get("quiet_control") == control for other in self._units
+                    )
+                ):
+                    errors["quiet_" + field] = "invalid_quiet"
+                else:
+                    unit["quiet_control"] = control
             # A local ventilator belongs to one probe, even with multiple heads.
             taken = {self._data.get(key) for key in _OBSERVATION_INPUTS}
             taken.update((temperature, self._data.get("outdoor_temperature")))
@@ -1097,6 +1112,16 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         schema = vol.Schema(
             {
+                vol.Optional("quiet_kind"): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=["none", "switch", "preset", "fan_mode"],
+                        translation_key="quiet_kind",
+                    )
+                ),
+                vol.Optional("quiet_entity"): selector.EntitySelector(
+                    selector.EntitySelectorConfig(domain=list(quiet.DOMAINS))
+                ),
+                vol.Optional("quiet_label"): selector.TextSelector(),
                 vol.Optional("temperature"): _sensor_selector("temperature"),
                 vol.Optional("humidity"): _sensor_selector("humidity"),
                 **{
@@ -1164,6 +1189,15 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             elif (temperature := self._suggest_temperature(climate)) is not None:
                 suggestions["temperature"] = temperature
+            control = (
+                suggestions.pop("quiet_control", {})
+                if retained
+                else quiet.suggest(self.hass, climate)
+            )
+            suggestions["quiet_kind"] = control.get("kind", "none")
+            for key in ("entity", "label"):
+                if key in control:
+                    suggestions["quiet_" + key] = control[key]
             suggestions["step_override_c"] = (
                 "1.0" if template.get("step_override_c") == 1.0 else "auto"
             )
@@ -1397,6 +1431,12 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if self._data.get("native_control") or self._data.get("shadow_control"):
             if any(not self._valid_control_grid(unit) for unit in self._units):
                 return self.async_abort(reason="invalid_control_grid")
+        if self._data.get("native_control") and any(
+            u.get("quiet_control")
+            and not quiet.valid(self.hass, u["climate"], u["quiet_control"])
+            for u in self._units
+        ):
+            return self.async_abort(reason="invalid_quiet")
         data = {**self._data, "units": self._units}
         if "automatic_heat" in data:
             climates = {unit["climate"] for unit in self._units}
