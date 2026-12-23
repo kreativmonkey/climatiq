@@ -630,6 +630,7 @@ async def test_live_target_from_comfort_learning(
         "baseline_target_c": 22.1,
     }
     with patch.object(sensor, "comfort_preference", return_value=preference):
+        sensor.comfort_records = [{"climate": CLIMATE, "feedback": "too_cold"}]
         await observe(hass, entry, freezer, 139, "22.04")
     unit = entry.runtime_data.native.mpc.reference_frame["units"][0]
     assert unit["target_c"] == expected
@@ -920,3 +921,44 @@ async def test_home_preference_survives_away_clamping(hass, fan_plant):
         unit = mpc._frame([p])["units"][0]
     assert unit["target_c"] == 21
     assert unit["return_band"]["home_target_c"] == 22.3
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_mpc_preference_cache_tracks_feedback_bands_and_time(
+    hass, fan_plant, freezer
+):
+    entry, _, _, _ = fan_plant
+    meters(hass)
+    await refresh(hass, entry)
+    mpc = entry.runtime_data.native.mpc
+    (sensor,) = hass.data["climatiq"]
+    p = {
+        "samples": [[0, 21.8]],
+        "mode": "heat",
+        "min_c": 21.4,
+        "max_c": 22.6,
+        "setpoint_c": 22,
+    }
+    with patch.object(
+        sensor,
+        "comfort_preference",
+        side_effect=[{"suggested_target_c": v} for v in (22, 22.3, 22.1, 21.9, 22.2)],
+    ) as read:
+
+        def target():
+            return mpc._frame([p])["units"][0]["target_c"]
+
+        assert target() == 22
+        freezer.tick(32)
+        assert target() == 22
+        assert read.call_count == 1
+        sensor.comfort_records = [{"climate": CLIMATE, "feedback": "too_cold"}]
+        assert target() == 22.3
+        assert target() == 22.3
+        p["max_c"] = 22.4
+        assert target() == 22.1
+        sensor.comfort_storage_valid = False
+        assert target() == 21.9
+        freezer.tick(3 * 3600 + 5)
+        assert target() == 22.2
+        assert read.call_count == 5

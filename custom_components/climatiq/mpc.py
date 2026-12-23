@@ -11,6 +11,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from . import DOMAIN, fan_trials, mpc_forecast
+from .comfort import BUCKET_HOURS
 from .core import mpc_learning, mpc_policy, response_score
 from .economic_slots import slots
 from .fan_control import _modes
@@ -218,6 +219,7 @@ class PredictiveControl:
         self.model_reset = False
         self.deviations = {}
         self.preheats = {}
+        self.preferences = {}
         self.checkpoint = 0
         self.inputs = None
         self.reference_frame = None
@@ -356,6 +358,28 @@ class PredictiveControl:
         if self.meter["ts"] - self.checkpoint >= 300:
             await self.save()
 
+    def _preference(self, sensor, profile, local):
+        if sensor is None:
+            return {}
+        # Feedback publication replaces the list, including on removal. Keeping
+        # its reference makes the common unchanged comparison constant time.
+        key = (
+            sensor.comfort_records,
+            len(sensor.comfort_records),
+            sensor.comfort_storage_valid,
+            sensor.unit["min_c"],
+            sensor.unit["max_c"],
+            profile["min_c"],
+            profile["max_c"],
+            local.date(),
+            local.hour // BUCKET_HOURS,
+        )
+        cached = self.preferences.get(sensor.climate)
+        if cached is None or cached[0] != key:
+            cached = key, sensor.comfort_preference()
+            self.preferences[sensor.climate] = cached
+        return cached[1]
+
     def _frame(self, units):
         _, outdoor, _, defrost = self.inputs
         if defrost:
@@ -368,13 +392,15 @@ class PredictiveControl:
             )
             return None
         frame = {**self.meter, "outdoor_c": outdoor, "units": []}
-        preferences = {
-            sensor.climate: sensor.comfort_preference()
+        local = dt_util.now()
+        sensors = {
+            sensor.climate: sensor
             for sensor in self.hass.data.get(DOMAIN, ())
             if sensor.coordinator.config_entry is self.native.entry
         }
         for i, p in enumerate(units):
             entity = self.native.devices[i]
+            preference = self._preference(sensors.get(entity), p, local)
             device = self.hass.states.get(entity)
             sensor = self.hass.states.get(self.native.units[i]["temperature"])
             samples = p["samples"]
@@ -404,9 +430,7 @@ class PredictiveControl:
                     "room_c": samples[-1][1],
                     "min_c": p["min_c"],
                     "max_c": p["max_c"],
-                    "target_c": mpc_policy.comfort_target(
-                        p, preferences.get(entity, {})
-                    ),
+                    "target_c": mpc_policy.comfort_target(p, preference),
                     "setpoint_c": p["setpoint_c"],
                     "fan": _level(device.attributes.get("fan_mode")),
                     "trend": _trend(samples),
@@ -421,9 +445,7 @@ class PredictiveControl:
                 home = {"min_c": band["home_min_c"], "max_c": band["home_max_c"]}
                 frame["units"][-1]["return_band"] = {
                     **band,
-                    "home_target_c": mpc_policy.comfort_target(
-                        home, preferences.get(entity, {})
-                    ),
+                    "home_target_c": mpc_policy.comfort_target(home, preference),
                 }
         return frame
 
