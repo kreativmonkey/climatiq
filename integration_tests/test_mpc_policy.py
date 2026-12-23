@@ -82,7 +82,7 @@ def test_forecast_advances_measurements_without_mutating_the_initial_frame():
     assert calls[:3] == [
         (1000, 500, 0, 0),
         (1900, 600, -5, -0.125),
-        (2800, 700, -5, -0.125),
+        (2800, 700, 0, -0.125),
     ]
     assert result["rooms_c"][-1] == [21]
     assert result["power_w"][-1] == 1300

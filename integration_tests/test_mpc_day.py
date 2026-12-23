@@ -33,7 +33,7 @@ def test_day_benchmark():
     elapsed = perf_counter() - start
     print("Five rooms", elapsed, result.get("evaluations"))
     assert len(result["steps"]) == len(result["rooms_c"]) == 30
-    assert result["evaluations"] <= policy.MAX_EVALUATIONS and elapsed < 1
+    assert result["evaluations"] <= 1800 and elapsed < 1
     trace = mpc._room_plans(current, result)["climate.r0"]
     assert trace["durations_minutes"] == [15] * 8 + [60] * 22
     curve = meter.forecast({}, current, result, [])
@@ -50,7 +50,7 @@ def test_weather_independent_of_tariff():
     ]
     window = mpc._price_window(data, CONFIG, NOW, {})
     assert len(window) == 96
-    assert [s["outdoor_c"] for s in window[:5]] == [8, 7, 6, 5, 4]
+    assert [s["outdoor_c"] for s in window[:12]] == [7.5 - i for i in range(12)]
     assert window[12]["outdoor_c"] == -4
     seen = []
 
@@ -60,19 +60,21 @@ def test_weather_independent_of_tariff():
 
     result = policy.plan({}, frame(room()), window, None, predictor=record)
     assert seen[-1] == 0 and result["weather_fallback"]
-    assert result["confidence"] < 1 and result["cost_eur"] is None
+    assert result["confidence"] == 1 and result["cost_eur"] is None
     seen.clear()
     missing = policy.plan({}, frame(room()), [], None, predictor=record)
     assert seen == [0] * 96 and missing["weather_fallback"]
     full = policy.plan({}, frame(room()), [window[0]] * 96, None, predictor=record)
     assert not full["weather_fallback"]
-    assert missing["confidence"] < full["confidence"] < 1
+    assert missing["confidence"] < full["confidence"] == 1
 
 
 @pytest.mark.parametrize(
     "limit,value", [("MAX_EVALUATIONS", 10), ("BUDGET_SECONDS", 0)]
 )
 def test_budget(limit, value, monkeypatch):
+    current = frame(room(options=[{"fan": 20}]))
+    short = policy.plan({}, current, [], None, predictor=steady, hours=2)
     monkeypatch.setattr(policy, limit, value)
     calls = 0
 
@@ -81,21 +83,20 @@ def test_budget(limit, value, monkeypatch):
         calls += 1
         return steady(*args)
 
-    result = policy.plan(
-        {}, frame(room(options=[{"fan": 20}])), [], None, predictor=counted
-    )
+    result = policy.plan({}, current, [], None, predictor=counted)
     assert calls == result["evaluations"]
     assert result["horizon_fallback"] == "budget"
-    assert len(result["steps"]) == 8 and result["evaluations"] <= 10
+    assert result["evaluations"] == short["evaluations"] + value
+    assert result == {**short, "evaluations": calls, "horizon_fallback": "budget"}
 
 
 def test_partial_coarse_plan_is_discarded(monkeypatch):
     current = frame(room(options=[{"fan": 20}]))
     short = policy.plan({}, current, [], None, predictor=steady, hours=2)
-    monkeypatch.setattr(policy, "MAX_EVALUATIONS", short["evaluations"] + 30)
+    monkeypatch.setattr(policy, "MAX_EVALUATIONS", 30)
     result = policy.plan({}, current, [], None, predictor=steady)
     assert result["horizon_fallback"] == "budget"
-    assert result["evaluations"] == policy.MAX_EVALUATIONS
+    assert result["evaluations"] == short["evaluations"] + policy.MAX_EVALUATIONS
     assert result["steps"] == short["steps"] and result["change"] == {"fan": 20}
     assert result["power_w"] == short["power_w"]
 
@@ -300,8 +301,71 @@ def test_recorder_gaps(hass):
         patch(
             "homeassistant.components.recorder.history.get_significant_states",
             return_value={entity: readings},
-        ),
+        ) as raw,
     ):
         assert meter.recorder_quarters(hass, entity, now) == {
             str(now - 900): [150000, 300]
         }
+
+    assert raw.call_args.args[1].timestamp() == now - 3 * 86400
+
+
+def test_slow_fine_tier_and_repeatable_extension(monkeypatch):
+    units = [
+        room(
+            entity=f"climate.r{i}",
+            options=[{"setpoint_c": 22.5}, {"setpoint_c": 21.5}, {"fan": 20}],
+        )
+        for i in range(5)
+    ]
+    current = frame(*units)
+    clock = 0
+    monkeypatch.setattr(policy, "monotonic", lambda: clock)
+
+    def solve(hours, delay):
+        def predict(state, f, actions):
+            nonlocal clock
+            clock += delay if f["ts"] < current["ts"] + 7200 else delay / 10
+            return steady(state, f, actions)
+
+        return policy.plan({}, current, [], None, predictor=predict, hours=hours)
+
+    reference = solve(2, 0)
+    assert reference["evaluations"] == 576
+    assert solve(2, 0.0016) == reference
+    fast = solve(24, 0)
+    assert fast["horizon_hours"] == 24
+    for delay in (0.0016, 0.0001, 0.003):
+        assert solve(24, delay) == fast
+
+
+def test_confidence_uses_winning_fine_prefix(monkeypatch):
+    def predict(state, f, actions):
+        return {
+            **steady(state, f, actions),
+            "confidence": 0.9 if f["ts"] < 8200 else 0.1,
+        }
+
+    window = [{"price": 0.25, "solar_kw": 0, "outdoor_c": 5}] * 96
+
+    def solve():
+        return policy.plan({}, frame(room()), window, None, predictor=predict)
+
+    assert solve()["confidence"] == 0.9
+    monkeypatch.setattr(policy, "BUDGET_SECONDS", 0)
+    assert solve()["confidence"] == 0.9
+
+
+@pytest.mark.parametrize("covered,hours", [(7, None), (8, 2), (95, 2), (96, 24)])
+def test_cost_horizon(covered, hours):
+    window = [
+        {"price": 0.25, "solar_kw": 0.2, "ranking_only": q >= covered}
+        for q in range(96)
+    ]
+    result = policy.plan({}, frame(room()), window, 0.05, predictor=steady)
+    assert result["horizon_hours"] == 24
+    assert result["cost_horizon_h"] == hours
+    if hours:
+        assert result["cost_eur"] == pytest.approx((0.4 * 0.25 + 0.2 * 0.05) * hours)
+    else:
+        assert result["cost_eur"] is None

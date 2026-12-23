@@ -398,7 +398,7 @@
         const d = a.mpc_decision;
         notes.push(`${tr("MPC at","MPC von")} ${time(plan.at)} · ${rows.length > 8 ? tr("15-minute then hourly steps","Erst 15-Minuten-, dann Stundenschritte") : tr("15-minute intervals","15-Minuten-Schritte")}.`);
         if (number(d.energy_kwh) != null) notes.push(`${d.horizon_hours === 24 ? tr("Whole system over 24 h","Gesamtanlage in 24 h") : tr("Whole system over 2 h","Gesamtanlage in 2 h")} · ${format(d.energy_kwh,2)} kWh`
-          + (number(d.cost_eur) == null ? "." : ` · ${format(d.cost_eur,2)} €.`));
+          + (number(d.cost_eur) == null ? "." : ` · ${format(d.cost_eur,2)} € (${d.cost_horizon_h ?? d.horizon_hours ?? 2} h).`));
       }
       else if (a.mpc_decision?.input_entity) {
         const id = a.mpc_decision.input_entity;

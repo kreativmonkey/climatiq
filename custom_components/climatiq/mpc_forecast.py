@@ -94,10 +94,12 @@ def recorder_quarters(hass, entity, now):
         bucket = buckets.setdefault(key, [0, 0])
         bucket[0] += watts * 300
         bucket[1] += 300
-    if first > start:
+    # Raw meter events can be much more frequent than five-minute statistics.
+    raw_start = end - 3 * 86400
+    if first > raw_start:
         states = get_significant_states(
             hass,
-            since,
+            datetime.fromtimestamp(raw_start, UTC),
             datetime.fromtimestamp(first, UTC),
             [entity],
             include_start_time_state=False,

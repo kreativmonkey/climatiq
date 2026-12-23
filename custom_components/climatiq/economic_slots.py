@@ -180,15 +180,16 @@ def slots(
                 break
             price = None
         temperature, weather_seconds = _integral(weather, start, end)
-        if interpolate_weather and index < 8:
+        if interpolate_weather:
+            midpoint = start + (end - start) / 2
             for j, (left, right, value) in enumerate(weather):
                 if (
-                    left <= start < right
+                    left <= midpoint < right
                     and j + 1 < len(weather)
                     and weather[j + 1][0] == right
                 ):
                     temperature = value + (weather[j + 1][2] - value) * (
-                        (start - left) / (right - left)
+                        (midpoint - left) / (right - left)
                     )
                     weather_seconds = end - start
                     break

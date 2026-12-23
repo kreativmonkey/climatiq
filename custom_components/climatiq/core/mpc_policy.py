@@ -14,6 +14,7 @@ from time import monotonic
 HORIZON = 8
 DAY = 96
 COARSE_WIDTH = 2
+# Both budgets apply only to the optional hourly extension.
 MAX_EVALUATIONS = 1800
 BUDGET_SECONDS = 0.85
 STEP_HOURS = 0.25
@@ -32,7 +33,6 @@ class _Path:
     rooms: tuple = ()
     confidence: float = 1.0
     score: float = 0.0
-    cost: float = 0.0
 
 
 def _number(value, low, high):
@@ -281,9 +281,10 @@ def _advance(path, move, predict, state, slot, export, terminal, secondary=0):
         steps=(*path.steps, move),
         power=(*path.power, watts),
         rooms=(*path.rooms, list(rooms)),
-        confidence=min(confidence, path.confidence),
+        confidence=min(confidence, path.confidence)
+        if len(path.steps) < HORIZON
+        else path.confidence,
         score=score,
-        cost=path.cost + cost,
     )
 
 
@@ -334,7 +335,7 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
 
     Prices are EUR/kWh. With incomplete prices use the median known price for
     ranking uncovered slots, or the nominal price when none are known. In both cases
-    suppress the total EUR estimate. Unsupported model branches are discarded.
+    report only the longest fully priced tier. Unsupported model branches are discarded.
     """
     if predictor is None:
         from .mpc_learning import predict as predictor
@@ -357,7 +358,6 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
         )
     ):
         raise ValueError("invalid multi-split state")
-    deadline = monotonic() + BUDGET_SECONDS
     if hours not in (2, 24):
         raise ValueError("expected a 2 or 24 hour horizon")
     horizon = hours * 4
@@ -368,13 +368,17 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
     ):
         raise ValueError("invalid economic forecast")
     fallback = median(s["price"] for s in window) if window else NOMINAL_EUR_KWH
-    # Keep consumption secondary to shifting cost. A cent per kWh still
-    # discourages waste when all available prices are near zero.
-    secondary = 0
-    if window and not window[0].get("flat"):
-        secondary = max(0.01, 0.1 * mean(abs(s["price"]) for s in window))
-    elif fallback <= 0:
-        secondary = NOMINAL_EUR_KWH
+
+    # The fine search must give the same answer with or without a day extension.
+    def energy_penalty(priced):
+        if not priced:
+            return 0
+        if not priced[0].get("flat"):
+            return max(0.01, 0.1 * mean(abs(s["price"]) for s in priced))
+        return NOMINAL_EUR_KWH if median(s["price"] for s in priced) <= 0 else 0
+
+    fine_secondary = energy_penalty(window[:HORIZON])
+    secondary = energy_penalty(window)
     window.extend(
         [{"price": fallback, "solar_kw": 0, "flat": True, "ranking_only": True}]
         * (horizon - len(window))
@@ -385,28 +389,18 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
     anticipate = any(
         s.get("outdoor_c") is not None or not s.get("flat") for s in window
     ) or any(u.get("return_band") for u in initial)
-    missing_weather = any(not _number(s.get("outdoor_c"), -60, 60) for s in window)
-    if hours == 24:
-        window = [
-            s
-            if _number(s.get("outdoor_c"), -60, 60)
-            else {**s, "outdoor_c": frame["outdoor_c"]}
-            for s in window
-        ]
+    missing_weather = [not _number(s.get("outdoor_c"), -60, 60) for s in window]
+    for i, missing in enumerate(missing_weather):
+        if missing:
+            window[i] = {**window[i], "outdoor_c": frame["outdoor_c"]}
     evaluations = 0
     baseline = _Path(frame)
     paths = [baseline]
     for step, slot in enumerate(window[:HORIZON]):
         candidates = []
         unchanged = None
-        # Reserve one prediction per remaining quarter so a tight budget
-        # can still finish the fine plan by holding its best settings.
         for path in paths:
             for move in _moves(path, initial):
-                if evaluations >= MAX_EVALUATIONS - (HORIZON - step - 1) or (
-                    candidates and monotonic() >= deadline
-                ):
-                    break
                 evaluations += 1
                 candidate = _advance(
                     path,
@@ -416,7 +410,7 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
                     slot,
                     export,
                     step == HORIZON - 1,
-                    secondary,
+                    fine_secondary,
                 )
                 if candidate is not None and isfinite(candidate.score):
                     if path is baseline and move[0] is None:
@@ -436,6 +430,8 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
         baseline = unchanged
 
     best = paths[0]
+    fine_evaluations = evaluations
+    deadline = monotonic() + BUDGET_SECONDS if horizon > HORIZON else None
     fallback_reason = None
     # Keep the entire fine winner intact until every hour succeeds.
     paths = paths[:COARSE_WIDTH] if anticipate else [best]
@@ -448,7 +444,10 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
                     _moves(path, initial, coarse=True) if not offset else [(None, {})]
                 )
                 for move in moves:
-                    if evaluations >= MAX_EVALUATIONS or monotonic() >= deadline:
+                    if (
+                        evaluations - fine_evaluations >= MAX_EVALUATIONS
+                        or monotonic() >= deadline
+                    ):
                         fallback_reason = "budget"
                         break
                     evaluations += 1
@@ -503,7 +502,16 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
     else:
         best = paths[0]
     count = len(best.power)
-    complete = not any(s.get("ranking_only") for s in window[:count])
+    # Price the winning prefix, which can differ from the standalone fine winner.
+    priced = next((i for i in range(count) if window[i].get("ranking_only")), count)
+    cost_slots = count if priced == count else HORIZON if priced >= HORIZON else 0
+    cost = sum(
+        effective_price(window[i], export, best.power[i])
+        * best.power[i]
+        * STEP_HOURS
+        / 1000
+        for i in range(cost_slots)
+    )
     moves = best.steps[:HORIZON] + best.steps[HORIZON::4]
     endpoints = best.rooms[:HORIZON] + best.rooms[HORIZON + 3 :: 4]
     index, change = best.steps[0]
@@ -526,10 +534,11 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
         "power_w": list(best.power),
         "rooms_c": list(endpoints),
         "evaluations": evaluations,
-        "weather_fallback": missing_weather,
+        "weather_fallback": any(missing_weather[:count]),
         "horizon_hours": count // 4,
         **({"horizon_fallback": fallback_reason} if fallback_reason else {}),
         "energy_kwh": sum(best.power) * STEP_HOURS / 1000,
-        "cost_eur": best.cost if complete else None,
-        "confidence": best.confidence * (0.8 if missing_weather and hours == 24 else 1),
+        "cost_eur": cost if cost_slots else None,
+        "cost_horizon_h": cost_slots // 4 if cost_slots else None,
+        "confidence": best.confidence * (0.8 if any(missing_weather[:HORIZON]) else 1),
     }

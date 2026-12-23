@@ -342,7 +342,7 @@ class PredictiveControl:
             return {}
 
     async def seed_profile(self, coordinator):
-        """One optional Recorder read, scheduled after the first control cycle."""
+        """Read history once in the Recorder executor during setup."""
         from homeassistant.components.recorder import get_instance
 
         try:
@@ -677,6 +677,7 @@ class PredictiveControl:
                         "weather_fallback",
                         "energy_kwh",
                         "cost_eur",
+                        "cost_horizon_h",
                     )
                     if k in plan
                 },

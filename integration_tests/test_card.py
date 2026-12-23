@@ -2236,3 +2236,19 @@ def test_consumption_headline(page):
     expect(overview.locator("#consumptionForecast")).to_have_text(
         "Consumption forecast 446.8 W", timeout=1000
     )
+
+
+def test_history_cost_horizon(page):
+    history_card(page)
+    for hours in (2, 24):
+        page.evaluate(
+            """hours => {
+            Object.assign(hass.states["sensor.first"].attributes.mpc_decision,
+                {horizon_hours:24, energy_kwh:12, cost_eur:1.23, cost_horizon_h:hours});
+            panel.hass={...hass,states:{...hass.states,"sensor.first":{...hass.states["sensor.first"]}}};
+        }""",
+            hours,
+        )
+        expect(page.locator("footer")).to_contain_text(
+            f"1,23 € ({hours} h)", timeout=1000
+        )
