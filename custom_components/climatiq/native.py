@@ -1003,6 +1003,9 @@ class NativeControl:
                 self.boosts.pop(entity, None)
                 self.prepared = None
                 return True
+            if stopping and settings[0] == "heat":
+                # A handover during readback still counts as a failed stop.
+                self.selection.record_stop_attempt(entity, now, pending.get("reason"))
         if not expected and settings:
             readback = self.data.get("readback", {}).get(entity, {})
             if readback.get("awaiting_mode"):
@@ -1017,10 +1020,11 @@ class NativeControl:
                     self.data["observed"][entity] = settings
                     return True
                 self.data.get("auto_stopped", {}).pop(entity, None)
-                if settings == old:
+                if settings[0] == "heat":
                     self.selection.record_stop_attempt(
                         entity, now, readback.get("reason")
                     )
+                if settings == old:
                     return True
             if (
                 entity in self.data.get("auto_stopped", {})

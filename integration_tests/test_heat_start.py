@@ -1513,7 +1513,10 @@ async def test_off_after_stop_deadline(
 @pytest.mark.parametrize(
     "heat_plant", [{"selection": True, "initial_mode": "heat"}], indirect=True
 )
-async def test_ignored_overheat_stops_back_off_and_retry(hass, heat_plant, freezer):
+@pytest.mark.parametrize("fan_after", [None, 30, 120])
+async def test_ignored_overheat_stops_back_off_and_retry(
+    hass, heat_plant, freezer, fan_after
+):
     from homeassistant.helpers import issue_registry as ir
 
     entry, writes, _, _, override = heat_plant
@@ -1530,16 +1533,28 @@ async def test_ignored_overheat_stops_back_off_and_retry(hass, heat_plant, freez
     stop = ("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})
     assert writes == [stop]
     for count, hours in enumerate((2, 4, 8, 8), start=1):
-        await hot_after(91)
-        await hot_after(809)
-        assert CLIMATE not in controller.data["auto_stopped"]
+        if fan_after is None:
+            await hot_after(91)
+            await hot_after(809)
+            assert controller.status(CLIMATE) == ("active", None)
+            assert controller.data["selection_attention"][CLIMATE] == "unconfirmed_stop"
+            assert ir.async_get(hass).async_get_issue(
+                "climatiq", f"device_selection_{entry.entry_id}"
+            )
+        else:
+            # Alternate fan settings while still heating, before or after timeout.
+            if fan_after > 90:
+                await hot_after(91)
+            freezer.tick(timedelta(seconds=fan_after - (91 if fan_after > 90 else 0)))
+            fan = "high" if count % 2 else "low"
+            hass.states.async_set(CLIMATE, "heat", {**ATTRS, "fan_mode": fan})
+            await hass.async_block_till_done()
+            assert controller.status(CLIMATE)[0] == "paused"
+        assert CLIMATE not in controller.data.get("auto_stopped", {})
+        await hot_after(2700)
+        assert writes == [stop] * count
         assert controller.status(CLIMATE) == ("active", None)
-        assert controller.data["selection_attention"][CLIMATE] == "unconfirmed_stop"
-        assert ir.async_get(hass).async_get_issue(
-            "climatiq", f"device_selection_{entry.entry_id}"
-        )
-        await hot_after(900)
-        await hot_after(hours * 3600 - 1800)
+        await hot_after(hours * 3600 - 3600)
         assert writes == [stop] * count
         await hot_after(900)
         assert writes == [stop] * (count + 1)
