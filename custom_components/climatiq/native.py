@@ -833,11 +833,15 @@ class NativeControl:
         async with self.lock:
             if not self.running:
                 return
-            if self._observe(entity, device, dt_util.utcnow()):
+            changed = self._observe(entity, device, dt_util.utcnow())
+            if changed:
                 await self._save()
-                for sensor in self.hass.data[DOMAIN]:
-                    if sensor.coordinator.config_entry is self.entry:
-                        sensor.async_write_ha_state()
+            # Verification can change without altering persisted settings.
+            for sensor in self.hass.data[DOMAIN]:
+                if sensor.coordinator.config_entry is self.entry and (
+                    changed or sensor.climate == entity
+                ):
+                    sensor.async_write_ha_state()
 
     def _observe(self, entity, device, now):
         settings = _settings(device)

@@ -462,6 +462,12 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
                 "readback", {}
             ).get(self.climate)
         state, until = self.automation
+        if self.coordinator.native and self.coordinator.native.unverified_device(
+            self.climate
+        ):
+            result["automation_reason"] = "unverified_device"
+        elif result.get("automation_reason") == "unverified_device":
+            result.pop("automation_reason")
         learning = self.comfort_preference()
         if self.coordinator.native and self.coordinator.native.heat_requested(
             self.climate
