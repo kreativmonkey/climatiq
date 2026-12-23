@@ -4,6 +4,10 @@
     "device_selection_attention": {
       "title": "Check automatic device selection",
       "description": "Check the heating mode for {devices}. A setting or permission changed after an automatic stop, or a mode change was not confirmed. Switch to Heat manually if needed."
+    },
+    "room_sensor_not_reporting": {
+      "title": "Room sensor not reporting",
+      "description": "No valid temperature report from {sensor} for 30 minutes. Check the sensor and its connection."
     }
   },
   "config": {
@@ -64,8 +68,6 @@
           "remove": "Remove this indoor unit from the installation",
           "step_override_c": "Device setpoint step",
           "humidity": "Indoor relative humidity (optional)",
-          "setpoint_margin_c": "Additional device setpoint range (K, optional)",
-          "setpoint_reduction_c": "Additional device setpoint reduction (K, optional)",
           "local_ventilation_flow": "Local ventilation · airflow",
           "local_supply_temperature": "Local ventilation · supply temperature",
           "local_extract_temperature": "Local ventilation · extract temperature",
@@ -74,8 +76,6 @@
           "quiet_label": "Exact preset or fan mode label"
         },
         "data_description": {
-          "setpoint_margin_c": "0 disables this option. With an external room sensor, allow an already-heating unit's device setpoint up to this amount above the upper or below the lower comfort limit. The room comfort limits do not change; the device grid and 16–30 °C hard limits still apply. Requires ClimatIQ App ≥0.4.0.",
-          "setpoint_reduction_c": "With an external room sensor, allow ClimatIQ to lower the device setpoint up to this amount below the lower comfort limit. The larger of the two allowances applies when lowering. The room comfort limits stay the same. Set to 0 to disable this additional allowance. Requires ClimatIQ App ≥0.4.0.",
           "local_ventilation_flow": "Optional, once per room probe. For a local unit with a supply sensor. Room temperature approximates extract temperature when no extract sensor is configured.",
           "quiet_label": "While the unit is offline, ClimatIQ keeps the saved mode and checks it again when the unit reconnects."
         }
@@ -178,7 +178,6 @@
           "pv_entity": "PV generation (optional)",
           "surplus_entity": "PV surplus (optional)",
           "optional_max_age_s": "Maximum age of optional readings (seconds)",
-          "adaptive_range": "Allow adaptive comfort recommendations (off by default)",
           "pv_tomorrow_entity": "PV forecast tomorrow (optional)",
           "mpc_control": "Enable model predictive control (MPC)",
           "economic_control": "Allow economic heating decisions (explicit opt-in)",
@@ -193,7 +192,6 @@
           "fan_end_hour": "Fan schedule end hour (exclusive)"
         },
         "data_description": {
-          "adaptive_range": "Recommendations from verified stable data within current room limits only. No increase of existing maxima and no changes to start permissions or manual pauses.",
           "optional_max_age_s": "Default 600 seconds; allowed range 60–3600 seconds.",
           "mpc_control": "Plan two hours ahead using shared power and room temperatures. Allows in-band setpoint adjustments and quieter speeds with fan control enabled. Economic control authorizes prices and solar forecasts.",
           "economic_control": "Off means compare economics only. On is separate explicit consent for an earlier heating step while the unit is already heating and room temperature remains within comfort limits.",
@@ -225,8 +223,6 @@
       "native_confirmation_required": "Explicitly confirm that all other controllers for these devices are disabled.",
       "shadow_controller_conflict": "Shadow control and native control cannot be enabled together.",
       "invalid_step_override": "Select Auto or 1 °C.",
-      "invalid_setpoint_margin": "Enter a finite number from 0 to 3 K in steps of 0.5 K.",
-      "setpoint_margin_requires_sensor": "A positive device setpoint allowance requires an external room temperature sensor. Select one or set the value to 0.",
       "invalid_control_grid": "The device needs valid temperature limits and a reported step of 0.5 or 1 °C. The effective grid must be aligned at the device minimum and allow at least one full step. With a 1 °C override, the minimum must be a whole Celsius degree.",
       "invalid_energy_sensor": "Select an energy device-class counter. When available, it must use Wh, kWh or MWh and the total or total_increasing state class.",
       "invalid_power_sensor": "Select a power device-class sensor. When available, its unit must be W, kW or MW.",
@@ -245,7 +241,6 @@
       "control_enable_off": "The saved enable signal is Off, unknown or unavailable. Turn it On and confirm again. Existing settings remain unchanged.",
       "invalid_learning_entity": "Select an existing entity of the matching domain, or clear the field.",
       "invalid_optional_max_age": "Enter a whole number between 60 and 3600 seconds.",
-      "invalid_adaptive_range": "Explicitly enable or disable adaptive recommendations.",
       "invalid_mpc_control": "Explicitly enable or disable model predictive control.",
       "invalid_economic_control": "Explicitly enable or disable economic control.",
       "invalid_economic_value": "Enter a finite value within the allowed economic range.",

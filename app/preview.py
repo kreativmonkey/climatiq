@@ -99,13 +99,19 @@ def _preview_unit(unit, outdoor):
     low, high, step = (unit[key] for key in ("device_min_c", "device_max_c", "step_c"))
     if low is None or high is None or step is None:
         return _result("missing_device_data")
+    if max(16, low) > min(30, high):
+        return _result("invalid_grid")
+    if high - low < step:
+        return _result("no_setpoint_in_range")
     ticks = (high - low) / step
     if not math.isfinite(ticks) or ticks > 1e9:
         return _result("invalid_grid")
     target = (unit["min_c"] + unit["max_c"]) / 2
     # Translate temperatures so the regulator's zero-based grid starts at the
     # device minimum. Temperature differences and all control thresholds stay °C.
-    cfg = RegulatorConfig(step_c=step, grid_c=step)
+    cfg = RegulatorConfig(
+        step_c=step, grid_c=step, hold_low_k=target - low, hold_high_k=high - target
+    )
     inp = RoomInput(
         now=NOW,
         temps=tuple((at, temp - low) for at, temp in unit["samples"]),
@@ -113,7 +119,7 @@ def _preview_unit(unit, outdoor):
         setpoint_c=None if unit["setpoint_c"] is None else unit["setpoint_c"] - low,
         heating=unit["mode"] == "heat",
         fan_level=None,
-        clamp=(0.0, high - low),
+        clamp=(max(16, low) - low, min(30, high) - low),
         fan_levels=1,
         max_fan_level=1,
         learning_allowed=False,
@@ -144,7 +150,7 @@ def _preview_unit(unit, outdoor):
     snapped = float(Decimal(str(low)) + index * Decimal(str(step)))
     if (
         not math.isfinite(value)
-        or not low <= snapped <= high
+        or not max(16, low) <= snapped <= min(30, high)
         or abs(value - snapped) > min(1e-7, step * 1e-7)
     ):
         return _result("invalid_grid")

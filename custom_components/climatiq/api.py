@@ -84,7 +84,6 @@ async def check_backend(hass, url, *, require_heat_start=False):
         raise BackendError
     if require_heat_start and data.get("heat_start") is not True:
         raise BackendError
-    return data.get("setpoint_margin") is True
 
 
 async def control(hass, url, payload, *, mode, readback=None):
@@ -183,7 +182,11 @@ async def preview(hass, url, payload):
             or unit["mode"] != "heat"
             or unit["device_min_c"] is None
             or unit["device_max_c"] is None
-            or not unit["device_min_c"] <= value <= unit["device_max_c"]
+            or not max(16, unit["device_min_c"])
+            <= value
+            <= min(30, unit["device_max_c"])
+            or not unit["step_c"]
+            or abs(math.remainder(value - unit["device_min_c"], unit["step_c"])) > 1e-7
         ):
             raise BackendError
     return units

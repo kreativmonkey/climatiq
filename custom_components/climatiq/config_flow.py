@@ -27,17 +27,6 @@ def _sensor_selector(device_class: str) -> selector.EntitySelector:
     )
 
 
-class _SetpointMarginSelector(selector.NumberSelector):
-    """Keep raw input for strict validation and translated errors in the flow.
-
-    NumberSelector normally coerces strings and booleans to floats. Preserve
-    those types so they cannot silently become an enabled device margin.
-    """
-
-    def __call__(self, data: Any) -> Any:
-        return data
-
-
 class _EconomicNumberSelector(selector.NumberSelector):
     """Preserve raw optional tariff/load values for strict validation."""
 
@@ -51,8 +40,6 @@ class _EconomicBooleanSelector(selector.BooleanSelector):
     def __call__(self, data: Any) -> Any:
         return data
 
-
-_SETPOINT_MARGIN_FIELDS = ("setpoint_margin_c", "setpoint_reduction_c")
 
 _OBSERVATION_INPUTS = {
     "ventilation_flow": "volume_flow_rate",
@@ -497,9 +484,6 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 or int(age) != age
             ):
                 errors["optional_max_age_s"] = "invalid_optional_max_age"
-            adaptive = user_input.get("adaptive_range", False)
-            if type(adaptive) is not bool:
-                errors["adaptive_range"] = "invalid_adaptive_range"
             predictive = user_input.get("mpc_control", False)
             if type(predictive) is not bool:
                 errors["mpc_control"] = "invalid_mpc_control"
@@ -570,7 +554,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     data.pop(field, None)
                     if user_input.get(field) is not None:
                         data[field] = user_input[field]
-                data.update(optional_max_age_s=int(age), adaptive_range=adaptive)
+                data.update(optional_max_age_s=int(age))
                 for field in _ECONOMIC_INPUTS:
                     data.pop(field, None)
                 if predictive:
@@ -604,9 +588,6 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     mode=selector.NumberSelectorMode.BOX,
                 )
             )
-        )
-        fields[vol.Optional("adaptive_range", default=False)] = (
-            selector.BooleanSelector()
         )
         fields[vol.Optional("mpc_control", default=False)] = _EconomicBooleanSelector()
         fields[vol.Optional("economic_control", default=False)] = (
@@ -674,7 +655,6 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         if previous.get(field) is not None
                     },
                     "optional_max_age_s": previous.get("optional_max_age_s", 600),
-                    "adaptive_range": previous.get("adaptive_range", False),
                     **(
                         {"mpc_control": True}
                         if previous.get("mpc_control") is True
@@ -1115,22 +1095,6 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 unit["step_override_c"] = 1.0
             elif override != "auto":
                 errors["step_override_c"] = "invalid_step_override"
-            # A suggestion is visual only: omitted input must retain the saved
-            # margin, whereas an explicit zero removes this optional setting.
-            for field in _SETPOINT_MARGIN_FIELDS:
-                margin = user_input.get(field, template.get(field, 0))
-                unit.pop(field, None)
-                if (
-                    type(margin) not in (int, float)
-                    or not 0 <= margin <= 3
-                    or margin % 0.5 != 0
-                ):
-                    errors[field] = "invalid_setpoint_margin"
-                elif margin > 0:
-                    if not temperature or "temperature" in errors:
-                        errors[field] = "setpoint_margin_requires_sensor"
-                    else:
-                        unit[field] = float(margin)
             if self._data.get("native_control", False):
                 errors.update(self._native_unit_errors(unit))
             if self._data.get("native_control") or self._data.get("shadow_control"):
@@ -1160,18 +1124,6 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 **{
                     vol.Optional(key): _sensor_selector(kind)
                     for key, kind in _LOCAL_AIR.items()
-                },
-                **{
-                    vol.Optional(field): _SetpointMarginSelector(
-                        selector.NumberSelectorConfig(
-                            min=0,
-                            max=3,
-                            step=0.5,
-                            unit_of_measurement="K",
-                            mode=selector.NumberSelectorMode.BOX,
-                        )
-                    )
-                    for field in _SETPOINT_MARGIN_FIELDS
                 },
                 vol.Optional("step_override_c"): selector.SelectSelector(
                     selector.SelectSelectorConfig(
@@ -1235,10 +1187,6 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "1.0" if template.get("step_override_c") == 1.0 else "auto"
             )
         state = self.hass.states.get(climate)
-        suggestions = {
-            **{field: template.get(field, 0) for field in _SETPOINT_MARGIN_FIELDS},
-            **suggestions,
-        }
         return self.async_show_form(
             step_id="room",
             data_schema=self.add_suggested_values_to_schema(schema, suggestions),

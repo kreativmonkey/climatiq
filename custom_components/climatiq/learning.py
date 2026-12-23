@@ -9,7 +9,6 @@ from pathlib import Path
 
 from homeassistant.util import dt as dt_util
 
-from .learned_range import learned_range
 from .thermal import MAX_TRAIN
 from .thermal_store import dump_model, fingerprint, restore_model, store
 
@@ -22,7 +21,6 @@ def _finite(value, low, high):
 
 
 def compact_row(stamp, temperature, inputs):
-    # Preserve a gap for the range estimator without discarding thermal data.
     mode = inputs.get("mode")
     report = inputs.get("room_reported_at", stamp)
     # An idle device may be ineligible for a start, yet its measured off
@@ -114,8 +112,6 @@ class Learning:
         self.units = {unit["climate"]: unit for unit in entry.data["units"]}
         self.rows = {key: deque(maxlen=MAX_TRAIN) for key in models}
         self.reference = {}
-        self.suggestions = {}
-        self.steps = {}
         self.failed = False
         self.reports = {}
         self.sources = {}
@@ -170,7 +166,6 @@ class Learning:
             self.reference[key] = curve
             self.imported[key] = count
             self.sources[key] = "imported" if first else "restored"
-            self._suggest(key)
         return True
 
     async def load(self):
@@ -198,26 +193,7 @@ class Learning:
         except Exception:
             _LOGGER.exception("Thermal history unavailable. Original file preserved")
 
-    def _suggest(self, key):
-        unit = self.units[key]
-        series = [
-            [at, value, {"mode": mode, "setpoint_c": target}]
-            for at, value, mode, target in self.rows[key]
-        ]
-        self.suggestions[key] = learned_range(
-            series,
-            unit["min_c"],
-            unit["max_c"],
-            self.steps.get(key, unit.get("step_override_c", 0.5)),
-        )
-
-        self.suggestions[key]["evidence"].pop("limits", None)
-
     def record(self, key, at, value, inputs):
-        step = inputs.get("step_c")
-        if step in (0.5, 1) and self.steps.get(key) != step:
-            self.steps[key] = step
-            self._suggest(key)
         rows = self.rows[key]
         if not _finite(value, -50, 70) or (rows and rows[-1][0] // 300 >= at // 300):
             return
@@ -229,7 +205,6 @@ class Learning:
         else:
             inputs = {**inputs, "excluded": True}
         rows.append(compact_row(at, value, inputs))
-        self._suggest(key)
 
     def diagnostics(self, key, outdoor):
         curve = self.reference.get(key)
@@ -245,7 +220,6 @@ class Learning:
             if self.writable and not self.failed
             else "unavailable",
             "historical_reference": closest,
-            "learned_range": self.suggestions.get(key),
         }
 
     def _snapshot(self):

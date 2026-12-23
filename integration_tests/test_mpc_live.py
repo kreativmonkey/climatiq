@@ -784,7 +784,7 @@ async def test_conventional_assist_returns_at_lower_limit(
 
 
 @pytest.mark.parametrize("mode", ["native", "shadow", "preview"])
-async def test_private_mpc_margin_stays_local(
+async def test_stored_margins_are_ignored(
     hass, enable_custom_integrations, freezer, mode
 ):
     from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -857,26 +857,12 @@ async def test_private_mpc_margin_stays_local(
         assert await hass.config_entries.async_setup(entry.entry_id)
         coordinator = entry.runtime_data
         for seconds in (230, 223, 236, 227, 235, 242):
-            coordinator.learning.suggestions[CLIMATE] = {
-                "directional_margin_c": {"raise": 1.0}
-            }
             meters(hass)
             await observe(hass, entry, freezer, seconds, "21.7")
         if mode == "native":
             mpc = coordinator.native.mpc
-            assert coordinator.data[0]["setpoint_margin_status"] == "within_band"
+            assert "setpoint_margin_status" not in coordinator.data[0]
             assert {"setpoint_c": 23.5} in mpc.reference_frame["units"][0]["options"]
-            coordinator.learning.suggestions[CLIMATE] = {
-                "directional_margin_c": {"raise": 0.5}
-            }
-            meters(hass)
-            await observe(hass, entry, freezer, 65, "21.7")
-            assert {"setpoint_c": 23.5} not in mpc.reference_frame["units"][0][
-                "options"
-            ]
-            coordinator.learning.suggestions[CLIMATE] = {
-                "directional_margin_c": {"raise": 1.0}
-            }
             with (
                 patch(
                     "custom_components.climatiq.core.mpc_policy.plan", return_value={}
@@ -894,7 +880,7 @@ async def test_private_mpc_margin_stays_local(
         assert {"control", "economy"} <= paths
     if mode != "shadow":
         assert "preview" in paths
-    assert all("mpc_raise_margin_c" not in repr(payload) for _, payload in calls)
+    assert all("margin" not in repr(payload) for _, payload in calls)
 
 
 @pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
@@ -970,7 +956,11 @@ async def test_mpc_preference_cache_tracks_feedback_bands_and_time(
     [
         {
             **quiet_plant("fan_mode"),
-            "attrs": {**quiet_plant("fan_mode")["attrs"], "temperature": 21.5},
+            "attrs": {
+                **quiet_plant("fan_mode")["attrs"],
+                "temperature": 21.5,
+                "min_temp": 21.5,
+            },
             "config": {**quiet_plant("fan_mode")["config"], **CONFIG},
         }
     ],

@@ -44,6 +44,22 @@ def _direction(unit):
         return 1
     if min(values) > unit["max_c"] and last >= before and slope >= 0:
         return -1
+    midpoint = (unit["min_c"] + unit["max_c"]) / 2
+    if unit["mode"] == "heat" and unit["setpoint_c"] is not None:
+        if (
+            unit["setpoint_c"] < unit["min_c"]
+            and max(values) < midpoint
+            and last < before
+            and slope < 0
+        ):
+            return 1
+        if (
+            unit["setpoint_c"] > unit["max_c"]
+            and min(values) > midpoint
+            and last > before
+            and slope > 0
+        ):
+            return -1
     return 0
 
 
@@ -88,18 +104,11 @@ def _command(index, unit, direction):
     proposed = current + direction * step
     if not max(Decimal(16), low) <= proposed <= min(Decimal(30), Decimal(str(high))):
         return None
-    cap = Decimal(str(unit["max_c"] if direction > 0 else unit["min_c"]))
-    if direction * (proposed - cap) > 0:
-        margin = Decimal(str(unit.get("setpoint_margin_c", 0)))
-        if direction * (proposed - cap) > margin or (
-            not unit.get("last_known") and not _persistent_deviation(unit, direction)
-        ):
-            return None
     return {"index": index, "from_c": float(current), "to_c": float(proposed)}
 
 
 def _heat_start_command(index, unit):
-    """Allow one explicitly approved, cold-start heat step without extra margin."""
+    """Allow one explicitly approved, cold-start heat step."""
     if (
         unit["blocked"]
         or unit["mode"] != "off"
@@ -138,47 +147,6 @@ def _heat_start_command(index, unit):
     }
 
 
-def _rollback_command(index, unit):
-    """Validate an attested return from a boosted, sensor-less target."""
-    if (
-        unit["blocked"]
-        or unit["mode"] != "heat"
-        or unit["samples"]
-        or "setpoint_margin_c" in unit
-        or unit.get("allow_heat_start", False)
-        or not 16 <= unit["min_c"] < unit["max_c"] <= 28
-    ):
-        return None
-    low, high, current, step, rollback = (
-        unit[key]
-        for key in (
-            "device_min_c",
-            "device_max_c",
-            "setpoint_c",
-            "step_c",
-            "rollback_c",
-        )
-    )
-    if None in (low, high, current, step, rollback) or step not in (0.5, 1.0):
-        return None
-    low, high, current, step, rollback = (
-        Decimal(str(value)) for value in (low, high, current, step, rollback)
-    )
-    if (
-        not max(Decimal(16), low) <= current <= min(Decimal(30), high)
-        or (current - low) % step
-        or current <= Decimal(str(unit["max_c"]))
-        or current > Decimal(str(unit["max_c"])) + 3
-    ):
-        return None
-    target = current - step
-    if rollback != target or not max(
-        Decimal(16), low, Decimal(str(unit["min_c"]))
-    ) <= target <= min(Decimal(30), high):
-        return None
-    return {"index": index, "from_c": float(current), "to_c": float(target)}
-
-
 def _economic_command(index, unit):
     """Relay one attested half-degree move; never infer ownership or prices.
 
@@ -191,8 +159,6 @@ def _economic_command(index, unit):
         or unit["blocked"]
         or unit["mode"] != "heat"
         or unit["step_c"] != 0.5
-        or "setpoint_margin_c" in unit
-        or "rollback_c" in unit
         or unit.get("allow_heat_start", False)
         or not 16 <= unit["min_c"] < unit["max_c"] <= 28
     ):
@@ -209,8 +175,6 @@ def _economic_command(index, unit):
         (current - low) % step
         or not max(Decimal(16), low) <= min(current, target)
         or not max(current, target) <= min(Decimal(30), high)
-        or not Decimal(str(unit["min_c"])) <= min(current, target)
-        or not max(current, target) <= Decimal(str(unit["max_c"]))
     ):
         return None
     samples = [
@@ -245,17 +209,13 @@ def control(data):
     Ages are relative seconds, not timestamps. request_id is only echoed; no
     identifiers, clock, command execution or mutable controller state are used.
     The caller owns confirmation, pause/lock status, elapsed time and execution.
-    The adapter may supply a positive margin only after 15 min of confirmed,
-    unchanged heat/setpoint feedback with fresh external room evidence, never
-    during startup or unknown/failed readback. Room thresholds and the response
-    schema stay unchanged; the container does not track actuator history.
     Optional economic_step='advance'|'return' attests prior economy approval
-    and HA ownership. It never precedes rollback/regular comfort control and
+    and HA ownership. It never precedes regular comfort control and
     cannot switch a device on. Return ownership/baseline is checked by HA.
     Optional last_known=true attests a plausible Celsius report aged >300
     through 1800 seconds, still representative according to HA. It permits
     a single heat setpoint step without inferring trend or persistence. HA
-    owns report consumption and margin stability; fresh commands win first.
+    owns report consumption; fresh commands win first.
     """
     if type(data) is not dict or set(data) != {"request_id", "outdoor_c", "units"}:
         raise ValueError
@@ -299,6 +259,7 @@ def control(data):
         ):
             raise ValueError
         try:
+            # Validate legacy v1 fields without granting them control authority.
             margin = (
                 _number(raw["setpoint_margin_c"]) if "setpoint_margin_c" in raw else 0
             )
@@ -319,8 +280,6 @@ def control(data):
                     )
                 }
             )
-            if margin:
-                unit["setpoint_margin_c"] = margin
         except OverflowError as exc:
             raise ValueError from exc
         units.append(
@@ -333,13 +292,6 @@ def control(data):
                 ),
             }
         )
-        if "rollback_c" in raw:
-            rollback = _number(raw["rollback_c"])
-            if not rollback:
-                raise ValueError
-            units[-1]["rollback_c"] = raw["rollback_c"]
-        if "setpoint_margin_c" in raw:
-            units[-1]["setpoint_margin_c"] = margin
         if "economic_step" in raw:
             units[-1]["economic_step"] = raw["economic_step"]
         if "last_known" in raw:
@@ -354,20 +306,10 @@ def control(data):
     result = {"request_id": request_id, "command": None}
     if any(unit["mode"] not in ("heat", "off") for unit in units):
         return result
-    rollback_candidates = []
-    for index, unit in enumerate(units):
-        if "rollback_c" not in unit:
-            continue
-        command = _rollback_command(index, unit)
-        if command is not None:
-            rollback_candidates.append((index, command))
-    if rollback_candidates:
-        result["command"] = rollback_candidates[0][1]
-        return result
     # Pick the largest confirmed deviation. Use configuration order only for ties.
     candidates = []
     for index, unit in enumerate(units):
-        if "rollback_c" in unit or unit["blocked"] or not unit["samples"]:
+        if unit["blocked"] or not unit["samples"]:
             continue
         latest = unit["samples"][-1][1]
         if latest < unit["min_c"]:
@@ -377,6 +319,13 @@ def control(data):
                 candidates.append((unit["min_c"] - latest, index, 2))
         elif latest > unit["max_c"]:
             candidates.append((latest - unit["max_c"], index, -1))
+        elif (
+            unit["mode"] == "heat"
+            and unit["setpoint_c"] is not None
+            and not unit["min_c"] <= unit["setpoint_c"] <= unit["max_c"]
+            and (direction := _direction(unit))
+        ):
+            candidates.append((0, index, direction))
     for _, index, direction in sorted(
         candidates,
         key=lambda item: (units[item[1]].get("last_known", False), -item[0]),

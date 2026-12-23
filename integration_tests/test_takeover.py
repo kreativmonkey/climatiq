@@ -245,7 +245,7 @@ async def test_five_unit_shadow_native_readback_restart_and_return(
     assert all(unit["step_c"] == 0.5 for unit in payload["units"])
     assert all(unit["blocked"] for unit in payload["units"][3:])
     if extended:
-        assert payload["units"][0]["setpoint_margin_c"] == 1
+        assert "setpoint_margin_c" not in payload["units"][0]
         assert "setpoint_margin_c" not in payload["units"][1]
 
     old_shadow = entry.runtime_data

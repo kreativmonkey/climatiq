@@ -116,6 +116,7 @@ async def async_unload_entry(hass, entry):
     if native and not unloaded:
         native.running = True
     if unloaded:
+        entry.runtime_data.clear_sensor_issues()
         await entry.runtime_data.learning.save(force=True)
         if entry.runtime_data.habitat:
             await entry.runtime_data.habitat.save()

@@ -56,34 +56,9 @@ class DeviceSelection:
         self.inhibited = False
         self.key = None
         self.diagnostics = {}
-        self.reduction_limits = {}
-        self._limited = {}
         self.passive_samples = {}
         self.home = False
         self.outdoor = None
-
-    def reserve_reduction(self, entity, profile, configured, allowed):
-        """Wait for a permitted step before considering a stronger action."""
-        self.reduction_limits[entity] = configured
-        if allowed >= configured or not profile["samples"]:
-            self._limited.pop(entity, None)
-            return
-        c = self.control
-        sensor = c.hass.states.get(c.units[c.devices.index(entity)]["temperature"])
-        if not _live(sensor) or profile.get("last_known") or profile["mode"] != "heat":
-            self._limited.pop(entity, None)
-            return
-        # The learned limit may be zero until we have several days of evidence.
-        # After half an hour of continuous excess, honor that tighter limit as
-        # the floor for an independently authorized stop. Never relax it.
-        report = sensor.last_reported
-        key = (profile["setpoint_c"], profile["min_c"], profile["max_c"], allowed)
-        prior, start, last = self._limited.get(entity, (key, report, report))
-        if key != prior or not timedelta(0) <= report - last <= timedelta(minutes=5):
-            start = report
-        self._limited[entity] = (key, start, report)
-        if report - start >= MIN_HEAT:
-            self.reduction_limits[entity] = allowed
 
     def _fresh_room(self, i, profile):
         c = self.control
@@ -266,8 +241,7 @@ class DeviceSelection:
                             minimum > upper
                             and self._overheat_allowed(entity, now, current - upper)
                             and current + rate * selection.HORIZON_HOURS > upper
-                            and target - step
-                            < max(lower - self.reduction_limits.get(entity, 0), low, 16)
+                            and target - step < max(low, 16)
                         )
                     )
                 )

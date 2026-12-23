@@ -67,6 +67,8 @@ Open a room and expand **Comfort learning and forecast**. Choose a starting rang
 
 See [Heating control](../heating.md) for mode selection, start permissions and troubleshooting.
 
+ClimatIQ trusts the external room sensor. It can raise or lower the setpoint across the full device range within 16–30 °C. It follows the device’s step size. After 30 minutes without a valid report, native control opens a Home Assistant Repairs issue. The next valid report clears it.
+
 Setup starts without automatic commands. **Shadow control** observes the live heating planner while keeping card controls locked. The optional heating preview calculates one room-controller step per request toward the middle of the comfort range. It uses current readings, device limits and the reported setpoint step. Cooling, or an unclear mode on any indoor unit, blocks preview for the whole system. Preview sends no commands and has no persistent learning state. It can differ from the live controller, which checks confirmed steps and individual limits.
 
 ## Compressor and defrost estimates

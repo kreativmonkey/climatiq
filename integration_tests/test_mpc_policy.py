@@ -518,9 +518,10 @@ def test_dip_requires_cheaper_preheat(enabled):
         assert min(temps) >= 21.75
 
 
-def offset_loop(offset, margin, temperature=21.2, setpoint=22):
+def offset_loop(offset, temperature=21.2, setpoint=22):
     """Eight hours with a warm head sensor and a first-order room response."""
     from types import SimpleNamespace
+    from app.control import control
     from custom_components.climatiq.mpc import _options
 
     native = SimpleNamespace(
@@ -556,13 +557,14 @@ def offset_loop(offset, margin, temperature=21.2, setpoint=22):
             device_min_c=16,
             device_max_c=30,
             samples=[[182, temperature - trend / 5], [3, temperature]],
-            mpc_raise_margin_c=margin,
         )
-        command = (
-            {"index": 0, "to_c": setpoint + 0.5}
-            if temperature < 21 and setpoint + 0.5 <= 23 + margin
-            else None
-        )
+        command = control(
+            {
+                "request_id": "a" * 32,
+                "outdoor_c": 0,
+                "units": [dict(p, min_c=21, max_c=23, setpoint_c=setpoint)],
+            }
+        )["command"]
         _options(native, 0, p, u, None, command)
         result = plan(
             {}, {**frame(u), "ts": 1000 + 900 * k}, [], None, predictor=predict
@@ -576,20 +578,14 @@ def offset_loop(offset, margin, temperature=21.2, setpoint=22):
 
 @pytest.mark.parametrize("offset", [0, 1, 2, 3])
 def test_mpc_compensates_warm_head(offset):
-    trace = offset_loop(offset, 3, setpoint=21 + offset)
+    trace = offset_loop(offset, setpoint=21 + offset)
     assert all(abs(t - 22) <= 0.25 for t, _ in trace[-12:])
-
-
-@pytest.mark.parametrize("margin", [0, None, True, -1, 3.5, 0.75, float("nan")])
-def test_offset_without_margin_stops_at_band_limit(margin):
-    trace = offset_loop(2, margin, setpoint=23)
-    assert max(sp for _, sp in trace) == trace[-1][1] == 23
 
 
 @pytest.mark.parametrize(("start", "setting"), [(21.2, 21), (22.8, 23), (22.5, 22.5)])
 @pytest.mark.parametrize("offset", [0, 2])
 def test_eight_hour_target_convergence_without_cycling(start, setting, offset):
-    trace = offset_loop(offset, 3, start, setting + offset)
+    trace = offset_loop(offset, start, setting + offset)
     assert all(abs(t - 22) <= 0.25 for t, _ in trace[16:])
     assert len({sp for _, sp in trace[16:]}) == 1
     moves = [b - a for (_, a), (_, b) in zip(trace, trace[1:]) if b != a]
@@ -638,3 +634,33 @@ def test_device_quiet_preferred():
     result = plan({}, current, [], None, predictor=steady)
     assert result["change"] == {"quiet": True}
     assert result["reason"] == "quieter"
+
+
+def test_full_range_hot_closed_loop():
+    trace = offset_loop(2, 23.6, 21)
+    assert all(abs(t - 22) <= 0.25 for t, _ in trace[16:])
+    assert len({sp for _, sp in trace[16:]}) == 1
+    moves = [b - a for (_, a), (_, b) in zip(trace, trace[1:]) if b != a]
+    assert sum(a * b < 0 for a, b in zip(moves, moves[1:])) <= 1
+
+
+def test_full_range_hot_option():
+    from types import SimpleNamespace
+    from custom_components.climatiq.mpc import _options
+
+    native = SimpleNamespace(
+        _fresh=lambda i: True,
+        _unused_report=lambda i: True,
+        fan=SimpleNamespace(config={}),
+    )
+    u = room(room_c=23.6, setpoint_c=21, fresh=True, target_c=22)
+    p = dict(
+        blocked=False,
+        mode="heat",
+        step_c=0.5,
+        device_min_c=16,
+        device_max_c=30,
+        samples=[[60, 23.6], [0, 23.6]],
+    )
+    _options(native, 0, p, u, None, None)
+    assert {"setpoint_c": 20.5} in u["options"]

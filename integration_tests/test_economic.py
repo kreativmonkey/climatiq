@@ -57,7 +57,7 @@ def test_no_arbitrary_in_band_commands():
         {"mode": "off"},
         {"blocked": True},
         {"step_c": 1},
-        {"setpoint_c": 23},
+        {"setpoint_c": 30},
         {"samples": [[500, 21.5], [301, 21.4]]},
         {"samples": [[50, 21.5], [0, 21.4]]},
         {"samples": [[100, 21.2], [0, 21.4]]},
@@ -107,7 +107,7 @@ def plan(now, future):
         "overshoot",
         "unvalidated",
         "stale_room",
-        "above_target",
+        "device_max",
         "comfort",
         "pause",
         "unconfirmed",
@@ -182,7 +182,7 @@ async def test_live_economy_path(hass, plant, freezer, case):
         "heat",
         {
             **ATTRS,
-            "temperature": 24 if case == "above_target" else 22,
+            "temperature": 30 if case == "device_max" else 22,
             "target_temp_step": 0.5,
         },
     )
@@ -223,7 +223,7 @@ async def test_live_economy_path(hass, plant, freezer, case):
             "overshoot",
             "unvalidated",
             "stale_room",
-            "above_target",
+            "device_max",
             "pause",
         ):
             assert not writes

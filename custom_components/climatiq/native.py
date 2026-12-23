@@ -370,9 +370,7 @@ def _last_known_demand(profile, direction):
         or profile["mode"] != "heat"
         or not profile["samples"]
         or direction not in (-1, 1)
-        or any(
-            k in profile for k in ("allow_heat_start", "economic_step", "rollback_c")
-        )
+        or any(k in profile for k in ("allow_heat_start", "economic_step"))
     ):
         return False
     age, room = profile["samples"][-1]
@@ -383,17 +381,15 @@ def _last_known_demand(profile, direction):
     )
 
 
-def _extended_evidence(profile, direction, *, owned=False):
+def _start_evidence(profile, *, owned=False):
     """Recheck a continuous, non-recovering deviation at the HA boundary."""
-    if profile.get("last_known") is True:
-        return _last_known_demand(profile, direction)
     samples = profile["samples"]
     if len(samples) < 2 or not 0 <= samples[-1][0] <= 300:
         return False
     latest, value = samples[-1]
-    if not owned and direction * (value - samples[-2][1]) > 0:
+    if not owned and value > samples[-2][1]:
         return False
-    bound = profile["min_c"] if direction > 0 else profile["max_c"]
+    bound = profile["min_c"]
     previous = None
     covered = False
     times, values = [], []
@@ -405,7 +401,7 @@ def _extended_evidence(profile, direction, *, owned=False):
         if not covered:
             if previous is not None and age - previous > 300:
                 return False
-            if direction * (temp - bound) >= 0:
+            if temp >= bound:
                 return False
             covered = age - latest >= 300
         if age <= 600:
@@ -417,7 +413,7 @@ def _extended_evidence(profile, direction, *, owned=False):
     slope = linear_regression(times, values).slope
     if owned:
         return needs_recovery(value, bound, slope * 3600)
-    return direction * slope <= 0
+    return slope <= 0
 
 
 def _safe_step(profile, command, *, predictive_start=False, owned=False):
@@ -449,7 +445,7 @@ def _safe_step(profile, command, *, predictive_start=False, owned=False):
             max(16, low, midpoint) <= after <= min(30, high, profile["max_c"])
             and (after - low) % step == 0
             and after - step < midpoint
-            and (predictive_start or _extended_evidence(profile, 1, owned=owned))
+            and (predictive_start or _start_evidence(profile, owned=owned))
         )
     if (
         profile["blocked"]
@@ -464,29 +460,22 @@ def _safe_step(profile, command, *, predictive_start=False, owned=False):
     ):
         return False
     direction = 1 if after > before else -1
-    cap = profile["max_c"] if direction > 0 else profile["min_c"]
-    excess = direction * (after - cap)
-    if excess > 0:
-        margin = profile.get("setpoint_margin_c", 0)
-        return (
-            type(margin) in (float, int)
-            and 0 < margin <= 3
-            and margin % 0.5 == 0
-            and excess <= margin
-            and _extended_evidence(profile, direction)
-        )
     if profile.get("last_known") is True:
         return _last_known_demand(profile, direction)
     if len(samples) < 2 or not 0 <= samples[-1][0] <= 300:
         return False
     latest_age, latest = samples[-1]
+    low, high = profile["min_c"], profile["max_c"]
+    midpoint = (low + high) / 2
+    if direction * (latest - samples[-2][1]) > 0:
+        return False
+    bound = low if direction > 0 else high
+    # A falling room below midpoint can recover from a low device setting,
+    # and a rising room above midpoint from a high setting.
+    if direction * (before - bound) < 0 and latest != samples[-2][1]:
+        bound = midpoint
     for age, value in reversed(samples):
-        if age > 600:
-            return False
-        if after > before:
-            if value >= profile["min_c"] or latest > samples[-2][1]:
-                return False
-        elif value <= profile["max_c"] or latest < samples[-2][1]:
+        if age > 600 or direction * (value - bound) >= 0:
             return False
         if age - latest_age >= 60:
             return True
@@ -543,89 +532,6 @@ def _current_report(hass, unit, profile):
         < (dt_util.utcnow() - source.last_reported).total_seconds()
         <= LAST_KNOWN_MAX_AGE_S
     )
-
-
-class SetpointGuard:
-    """Track stable observed settings locally. No history survives a reload."""
-
-    def __init__(self, hass, entry):
-        self.hass = hass
-        self.windows = {}
-        self.supported = None
-        self.sources = {}
-        for unit in entry.data["units"]:
-            if not (unit.get("setpoint_margin_c") or unit.get("setpoint_reduction_c")):
-                continue
-            for key in ("climate", "temperature"):
-                if unit.get(key):
-                    self.sources.setdefault(unit[key], set()).add(unit["climate"])
-        if self.sources:
-            entry.async_on_unload(
-                async_track_state_change_event(hass, list(self.sources), self._changed)
-            )
-
-    @callback
-    def _changed(self, event):
-        entity = event.data["entity_id"]
-        old, new = event.data["old_state"], event.data["new_state"]
-        # Also catch a change and reversal between coordinator polls.
-        if entity.startswith("climate."):
-            if _settings(old) == _settings(new):
-                return
-        elif new and new.attributes.get("unit_of_measurement") == "°C":
-            try:
-                if math.isfinite(float(new.state)):
-                    return
-            except (TypeError, ValueError):
-                pass
-        for climate in self.sources[entity]:
-            self.windows.pop(climate, None)
-
-    def apply(self, unit, profile, now, allowed):
-        """Only extend the wire profile when this particular step is justified."""
-        entity = unit["climate"]
-        margin = unit.get("setpoint_margin_c", 0)
-        if type(margin) not in (int, float) or not 0 < margin <= 3 or margin % 0.5:
-            self.windows.pop(entity, None)
-            return "disabled"
-        if self.supported is not True:
-            return "unsupported_backend"
-        device = self.hass.states.get(entity)
-        if not (
-            allowed
-            and _current_report(self.hass, unit, profile)
-            and _eligible(profile, device)
-        ):
-            self.windows.pop(entity, None)
-            return "blocked"
-        settings = _settings(device)
-        window = self.windows.get(entity)
-        if (
-            window is None
-            or settings != window[0]
-            or not timedelta(0) <= now - window[2] <= timedelta(seconds=300)
-        ):
-            self.windows[entity] = (settings, now, now)
-            return "stabilizing"
-        self.windows[entity] = (settings, window[1], now)
-        if now - window[1] < INTERVAL:
-            return "stabilizing"
-        room = profile["samples"][-1][1]
-        if profile["min_c"] <= room <= profile["max_c"]:
-            return "within_band"
-        direction = 1 if room < profile["min_c"] else -1
-        cap = profile["max_c"] if direction > 0 else profile["min_c"]
-        candidate = profile["setpoint_c"] + direction * profile["step_c"]
-        if direction * (candidate - cap) <= 0:
-            return "normal_step"
-        if direction * (candidate - cap) > margin or not max(
-            16, profile["device_min_c"]
-        ) <= candidate <= min(30, profile["device_max_c"]):
-            return "limit_reached"
-        if not _extended_evidence(profile, direction):
-            return "waiting_for_evidence"
-        profile["setpoint_margin_c"] = margin
-        return "ready"
 
 
 async def shadow_assessment(hass, config, profiles, outdoor, snapshot):
@@ -726,9 +632,6 @@ class NativeControl:
         self.economic_status = {}
         self.advance = None
         self.advance_pending = None
-        self.boosts = {}
-        self._issued_temperature = None
-        self.failed_since = {}
         self.heat_requests = {}
         self.revision = 0
         self.prepared = None
@@ -859,8 +762,6 @@ class NativeControl:
             return
         device = new if entity == source else self.hass.states.get(entity)
         self.revision += 1
-        if _settings(device) is None:
-            self.boosts.pop(entity, None)
         self.entry.async_create_task(
             self.hass,
             self._observe_event(entity, device, new if source != entity else None),
@@ -934,7 +835,6 @@ class NativeControl:
                 and (not stopping or settings[2] in (None, pending["settings"][2]))
             )
         ):
-            self.boosts.pop(entity, None)
             return False
         unit = self.units[self.devices.index(entity)]
         active = quiet.read(self.hass, unit, device, switch)
@@ -971,8 +871,6 @@ class NativeControl:
                 and active is not None
             )
             if (quiet_command and not expired) or follows:
-                if entity in self.boosts and self.boosts[entity][1] == old:
-                    self.boosts[entity] = (self.boosts[entity][0], settings.copy())
                 self.data["observed"][entity] = settings
                 self.fan.stable[entity] = (settings, now)
                 if follows:
@@ -1103,7 +1001,6 @@ class NativeControl:
                     if stopping:
                         self.selection.stopped(entity, now, pending.get("reason"))
                 self.data["pending"] = None
-                self.boosts.pop(entity, None)
                 self.prepared = None
                 return True
             if stopping and settings[0] == "heat":
@@ -1153,28 +1050,6 @@ class NativeControl:
                 self.data["observed"][entity] = settings
                 return True
         if acknowledged:
-            # Only unwind acknowledged increases made in this session. A
-            # user's already elevated starting target is the immutable floor.
-            if fan_command:
-                # Carry a confirmed temperature floor across our own fan change.
-                if entity in self.boosts and self.boosts[entity][1] == old:
-                    self.boosts[entity] = (self.boosts[entity][0], settings.copy())
-            elif (
-                self.running
-                and pending is self._issued_temperature
-                and old
-                and settings[0] == old[0] == "heat"
-                and _finite(old[1])
-                and _finite(settings[1])
-                and old[2] == settings[2]
-            ):
-                floor = self.boosts.get(entity, (old[1], None))[0]
-                if settings[1] > floor:
-                    self.boosts[entity] = (floor, settings.copy())
-                else:
-                    self.boosts.pop(entity, None)
-            else:
-                self.boosts.pop(entity, None)
             # Some integrations ignore hvac_mode on set_temperature. Only
             # prepare a second call after the setpoint is echoed while off.
             if stopping:
@@ -1210,7 +1085,6 @@ class NativeControl:
             self.cancel_heat(entity)
             self.data.get("auto_stopped", {}).pop(entity, None)
             self.manual_since[entity] = now
-            self.boosts.pop(entity, None)
             self.prepared = None
             self.data["paused"][entity] = (now + HANDOVER).isoformat()
             if entity in self.entry.data.get("automatic_heat", []):
@@ -1335,7 +1209,7 @@ class NativeControl:
         """A person's direct request replaces the need to infer cold from a trend.
 
         Select only from the same authorized, unblocked profiles as the planner.
-        Never borrow the extended device margin or use a carried reading.
+        Never use a carried reading.
         """
         for entity in tuple(self.heat_requests):
             i = self.devices.index(entity)
@@ -1372,7 +1246,7 @@ class NativeControl:
                 target = current + step
             else:
                 continue
-            if max(16, low) <= target <= min(30, high, unit["max_c"]):
+            if max(16, low) <= target <= min(30, high):
                 return {**command, "to_c": target}
         return None
 
@@ -1469,57 +1343,6 @@ class NativeControl:
             and _current_report(self.hass, self.units[index], profile)
         )
 
-    def _rollback(self, index, profile, now):
-        entity = self.devices[index]
-        device = self.hass.states.get(entity)
-        owned = self.boosts.get(entity)
-        if self._fresh(index):
-            self.failed_since.pop(entity, None)
-            return None
-        failed = self.failed_since.setdefault(entity, now)
-        # Allow a missing report to recover. Never start, switch modes,
-        # override a handoff, or use an unconfirmed target as a baseline.
-        if (
-            not owned
-            or entity in self.holding
-            or entity in self.last_known
-            or now - failed < timedelta(minutes=5)
-            or self._paused(entity)
-            or not device
-            or _settings(device) != owned[1]
-            or device.state != "heat"
-            or profile["mode"] != "heat"
-            or profile["setpoint_c"] != owned[1][1]
-            or device.attributes.get("temperature_unit", "°C") != "°C"
-            or not isinstance(device.attributes.get("supported_features"), int)
-            or not device.attributes["supported_features"]
-            & ClimateEntityFeature.TARGET_TEMPERATURE
-        ):
-            return None
-        lo, hi, step = (
-            profile["device_min_c"],
-            profile["device_max_c"],
-            profile["step_c"],
-        )
-        current = profile["setpoint_c"]
-        unit = self.units[index]
-        if (
-            step not in (0.5, 1)
-            or not _finite(lo)
-            or not _finite(hi)
-            or not 16 <= unit["min_c"] < unit["max_c"] <= 28
-            or not unit["max_c"]
-            < current
-            <= unit["max_c"] + min(3, unit.get("setpoint_margin_c", 0))
-            or not max(16, lo, unit["min_c"], owned[0])
-            <= current - step
-            < current
-            <= min(30, hi)
-            or (current - lo) % step
-        ):
-            return None
-        return current - step
-
     def _economic_offer(self, units, now):
         """Bound one verified advance to one plant and one interval."""
         if self.entry.data.get("economic_control") is not True:
@@ -1560,13 +1383,8 @@ class NativeControl:
                 return
             action = "advance"
         unit = units[index]
-        if (
-            "last_known" in unit
-            or "rollback_c" in unit
-            or not economic_step_valid(unit, action)
-        ):
+        if "last_known" in unit or not economic_step_valid(unit, action):
             return
-        unit.pop("setpoint_margin_c", None)
         unit["economic_step"] = action
         self.economic_status[entity] = "offered_" + action
 
@@ -1651,31 +1469,9 @@ class NativeControl:
                     zip(self.devices, profiles, strict=True)
                 )
             ]
-            rollbacks = {}
-            for index, (entity, profile) in enumerate(
-                zip(self.devices, profiles, strict=True)
-            ):
-                target = self._rollback(index, profile, now)
-                if (
-                    target is not None
-                    and not waiting
-                    and not continuation
-                    and all(item["mode"] in ("off", "heat") for item in profiles)
-                ):
-                    rollbacks[index] = target
-                    units[index] = {
-                        **profile,
-                        "blocked": False,
-                        "samples": [],
-                        "rollback_c": target,
-                    }
-                    for field in ("setpoint_margin_c", "allow_heat_start"):
-                        units[index].pop(field, None)
-            requested = None if rollbacks else self._requested_step(units)
-            if not requested and not rollbacks and not waiting and not continuation:
+            requested = self._requested_step(units)
+            if not requested and not waiting and not continuation:
                 self._economic_offer(units, now)
-            for unit in units:
-                unit.pop("mpc_raise_margin_c", None)
             try:
                 command = await control(
                     self.hass,
@@ -1698,7 +1494,6 @@ class NativeControl:
             self.online = True
             if command is not None:
                 index = command["index"]
-                rollback = index in rollbacks
                 action = units[index].get("economic_step")
                 economic = bool(action and not _safe_step(units[index], command))
                 if economic and (
@@ -1715,35 +1510,22 @@ class NativeControl:
                     self.online = False
                     _LOGGER.warning("Rejected invalid economic heating step")
                     return
-                if (
-                    rollback
-                    and (
-                        "hvac_mode" in command
-                        or command["from_c"] != profiles[index]["setpoint_c"]
-                        or command["to_c"] != rollbacks[index]
-                        or self._rollback(index, profiles[index], dt_util.utcnow())
-                        != rollbacks[index]
-                    )
-                ) or (
-                    not rollback
-                    and not economic
-                    and not _safe_step(
-                        units[index],
-                        command,
-                        owned=self.devices[index] in self.data.get("auto_stopped", {}),
-                    )
+                if not economic and not _safe_step(
+                    units[index],
+                    command,
+                    owned=self.devices[index] in self.data.get("auto_stopped", {}),
                 ):
                     self.online = False
                     _LOGGER.warning(
                         "Rejected a heating command outside the configured profile"
                     )
                     return
-            # A normal comfort correction or rollback has priority. Only a
+            # A normal comfort correction has priority. Only a
             # successful idle plan permits the local, explicit one-shot action.
             if command is None and requested is not None:
                 command = requested
                 index = command["index"]
-                rollback = economic = False
+                economic = False
             device_offer = None
             cold_owned = {
                 i
@@ -1758,7 +1540,6 @@ class NativeControl:
             }
             if (
                 (command is None or (cold_owned and "hvac_mode" not in command))
-                and not rollbacks
                 and not self.heat_requests
                 and (not waiting or continuation)
                 and not self.data.get("fan_owned")
@@ -1804,12 +1585,11 @@ class NativeControl:
                             index = command["index"]
                     else:
                         command = device_offer
-                        rollback = economic = False
+                        economic = False
             selection = None
             if self.mpc:
                 priority = bool(
-                    rollbacks
-                    or requested
+                    requested
                     or continuation
                     or self.data["pending"]
                     or self.data.get("fan_owned")
@@ -1817,11 +1597,7 @@ class NativeControl:
                     or self.advance_pending
                     or (command and ("hvac_mode" in command or economic))
                 )
-                mpc_units = [
-                    {**unit, "mpc_raise_margin_c": profile.get("mpc_raise_margin_c")}
-                    for unit, profile in zip(units, profiles, strict=True)
-                ]
-                selection = await self.mpc.decide(mpc_units, command, priority)
+                selection = await self.mpc.decide(units, command, priority)
                 if (
                     snapshot != self.snapshot()
                     or not self.running
@@ -1890,7 +1666,7 @@ class NativeControl:
                     "from_c": profiles[index]["setpoint_c"],
                     "to_c": change["setpoint_c"],
                 }
-                rollback = economic = False
+                economic = False
             elif not device_offer and await self.fan.cycle(
                 profiles,
                 now,
@@ -1898,8 +1674,7 @@ class NativeControl:
                 command,
                 waiting,
                 bool(
-                    rollbacks
-                    or requested
+                    requested
                     or continuation
                     or any(u.get("economic_step") for u in units)
                     or (
@@ -1954,7 +1729,7 @@ class NativeControl:
             # The input snapshot is checked again after saving the intent.
             # A report arriving later while awaiting the device is still unused.
             source = self.hass.states.get(self.units[index]["temperature"])
-            if not rollback and source is not None:
+            if source is not None:
                 self.data["pending"]["room_report_at"] = (
                     source.last_reported.isoformat()
                 )
@@ -1964,14 +1739,9 @@ class NativeControl:
             await self._save()
             if (
                 not self.running
-                or (not rollback and not self._can_use(index, profiles[index]))
+                or not self._can_use(index, profiles[index])
                 or (
                     profiles[index].get("last_known") and not self._unused_report(index)
-                )
-                or (
-                    rollback
-                    and self._rollback(index, profiles[index], dt_util.utcnow())
-                    != rollbacks[index]
                 )
                 or snapshot != self.snapshot()
                 or not self._compatible()
@@ -2004,8 +1774,6 @@ class NativeControl:
                 )
             elif switch or command["to_c"] > command["from_c"]:
                 self.cancel_heat(entity)
-            # A restored command can match a manual setting after reload.
-            self._issued_temperature = self.data["pending"]
             if economic:
                 self.economic_status[entity] = "requested_" + action
                 if action == "advance":

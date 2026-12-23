@@ -12,7 +12,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
     UnitOfTemperature,
 )
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util.unit_conversion import (
     PowerConverter,
@@ -25,7 +25,7 @@ from . import DOMAIN
 from .core.mpc_policy import comfort_target
 from .fan_control import quiet_step
 from .fan_levels import quiet_feedback
-from .api import BackendError, assess, check_backend, preview
+from .api import BackendError, assess, preview
 from .inference import PlantEstimator
 from .economic import compare
 from .habitat import Habitat
@@ -33,7 +33,7 @@ from .learning import Learning
 from .quality import QualityTracker, SiblingEvidence, LAST_KNOWN_MAX_AGE_S
 from .planning import Planning
 from .reference import Reference
-from .native import NativeControl, SetpointGuard, input_snapshot, shadow_assessment
+from .native import NativeControl, input_snapshot, shadow_assessment
 from .thermal import ThermalModel, unavailable_forecast
 
 _LOGGER = logging.getLogger(__name__)
@@ -152,7 +152,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         self.samples = {
             unit["climate"]: deque(maxlen=32) for unit in entry.data["units"]
         }
-        self.guard = SetpointGuard(hass, entry) if self.shadow or self.native else None
+        self.last_valid_report = {}
         self.thermal_models = {
             unit["climate"]: ThermalModel() for unit in entry.data["units"]
         }
@@ -314,6 +314,43 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             ],
         }
 
+    def _sensor_issue(self, sensor, source, quality, now):
+        """Count a shared thermometer once, even while the state is unavailable."""
+        last = self.last_valid_report.setdefault(sensor, now)
+        if (
+            source
+            and source.attributes.get(ATTR_UNIT_OF_MEASUREMENT) == "°C"
+            and not source.attributes.get("restored")
+            and not source.attributes.get("assumed_state")
+            and quality["status"] not in ("missing", "suspect")
+            and 5 <= float(source.state) <= 35
+        ):
+            last = self.last_valid_report[sensor] = source.last_reported
+        issue_id = f"room_sensor_{self.config_entry.entry_id}_{sensor}"
+        silent = now - last >= timedelta(minutes=30)
+        if silent == (
+            ir.async_get(self.hass).async_get_issue(DOMAIN, issue_id) is not None
+        ):
+            return
+        if silent:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="room_sensor_not_reporting",
+                translation_placeholders={"sensor": sensor},
+            )
+        else:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
+    def clear_sensor_issues(self):
+        for sensor in self.last_valid_report:
+            ir.async_delete_issue(
+                self.hass, DOMAIN, f"room_sensor_{self.config_entry.entry_id}_{sensor}"
+            )
+
     def _quality(self, unit, now):
         key = unit["climate"]
         source = (
@@ -348,6 +385,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             setpoint_c=attrs.get("temperature"),
             internal_c=attrs.get("current_temperature"),
         )
+        if self.native:
+            self._sensor_issue(unit["temperature"], source, quality, now)
         self.room_quality[key] = quality
         if quality["reason"] == "frozen_with_response":
             self.suspect.add(key)
@@ -362,8 +401,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             self.frozen_at.setdefault(key, now)
             quality.update(status="suspect", weight=0.0, reason="frozen_with_response")
 
-        # Other channels can postpone a failure rollback. They never add a
-        # temperature sample, move its timestamp or authorize extra heating.
+        # Sibling activity never supplies a temperature or authorizes heating.
         humidity_id = unit.get("humidity")
         shared = _shared_device(self.hass, unit.get("temperature"), humidity_id)
         evidence = self.sibling_evidence.setdefault(key, SiblingEvidence())
@@ -556,14 +594,6 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 "mode": climate.state if climate else None,
                 "setpoint_c": setpoint,
                 "hold_last_forecast": hold,
-                "step_c": unit.get("step_override_c")
-                or (
-                    climate.attributes.get("target_temp_step")
-                    if climate
-                    and self.hass.config.units.temperature_unit
-                    == UnitOfTemperature.CELSIUS
-                    else None
-                ),
                 "hvac_action": climate.attributes.get(
                     "hvac_action", "off" if climate.state == "off" else "heating"
                 )
@@ -719,69 +749,6 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 self.native.holding = {
                     k for k, q in self.room_quality.items() if q["status"] == "holding"
                 }
-        if self.guard and self.guard.sources:
-            if self.guard.supported is None:
-                try:
-                    self.guard.supported = await check_backend(self.hass, config["url"])
-                except BackendError:
-                    self.guard.windows.clear()
-            compatible = (
-                all(p["mode"] != "other" for p in profiles)
-                and self.hass.config.units.temperature_unit == UnitOfTemperature.CELSIUS
-            )
-            for unit, profile, result in zip(
-                config["units"], profiles, results, strict=True
-            ):
-                margin = unit.get("setpoint_margin_c", 0)
-                reduction = unit.get("setpoint_reduction_c", 0)
-                if not (margin or reduction):
-                    continue
-                entity = unit["climate"]
-                active = self.shadow or self.native.status(entity)[0] == "active"
-                # A lowering-only allowance can never authorize a higher target.
-                reducing = bool(
-                    profile["samples"] and profile["samples"][-1][1] > profile["max_c"]
-                )
-                limit = max(margin, reduction) if reducing else margin
-                if config.get("adaptive_range") and profile["samples"]:
-                    direction = "reduce" if reducing else "raise"
-                    suggestion = self.learning.suggestions.get(entity, {})
-                    learned = suggestion.get("directional_margin_c", {}).get(direction)
-                    step = profile["step_c"]
-                    supported = (
-                        (learned // step) * step if learned and step in (0.5, 1) else 0
-                    )
-                    limit = min(supported, limit)
-                if reducing and result.get("occupancy_plan", {}).get("mode") in (
-                    "away",
-                    "vacation",
-                ):
-                    limit = 0
-                result["setpoint_margin_status"] = self.guard.apply(
-                    {**unit, "setpoint_margin_c": limit},
-                    profile,
-                    now,
-                    compatible and active,
-                )
-                result["configured_setpoint_margin_c"] = margin
-                if reduction:
-                    result["configured_setpoint_reduction_c"] = reduction
-                result["effective_setpoint_margin_c"] = profile.get(
-                    "setpoint_margin_c", 0
-                )
-                if isinstance(self.native, NativeControl):
-                    if (
-                        self.native.mpc
-                        and result["setpoint_margin_status"] == "within_band"
-                    ):
-                        profile["mpc_raise_margin_c"] = limit
-                    # Reserve the gentler step even while its evidence accumulates.
-                    self.native.selection.reserve_reduction(
-                        entity,
-                        profile,
-                        max(margin, reduction) if reducing else 0,
-                        limit,
-                    )
         self.ventilation = {}
         try:
             forecasts = await self._async_thermal(config, dt_util.utcnow())
@@ -948,16 +915,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     {
                         "outdoor_c": payload["outdoor_c"],
                         "units": [
-                            {
-                                k: v
-                                for k, v in profile.items()
-                                if k
-                                not in (
-                                    "setpoint_margin_c",
-                                    "last_known",
-                                    "mpc_raise_margin_c",
-                                )
-                            }
+                            {k: v for k, v in profile.items() if k != "last_known"}
                             for profile in profiles
                         ],
                     },

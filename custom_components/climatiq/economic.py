@@ -163,7 +163,7 @@ async def compare(hass, config, plan, rooms, profiles, learning, now, watts):
 
 
 def economic_step_valid(profile, step):
-    """Independent limits on in-band moves. A return also needs ownership."""
+    """Independent limits on economic moves. A return also needs ownership."""
     samples = [(age, value) for age, value in profile["samples"] if 0 <= age <= 600]
     if (
         profile.get("blocked")
@@ -182,15 +182,15 @@ def economic_step_valid(profile, step):
         16 <= low < high <= 28
         and number(floor, -50, 60)
         and number(ceiling, -50, 60)
-        and number(before, max(floor, low), min(ceiling, high))
+        and number(before, max(floor, 16), min(ceiling, 30))
         and (before - floor) % 0.5 == 0
     ):
         return False
     latest = samples[-1][1]
     if step == "return":
-        return before - 0.5 >= max(floor, low) and latest >= low
+        return before - 0.5 >= max(floor, 16) and latest >= low
     return (
-        before + 0.5 <= min(high, ceiling)
+        before + 0.5 <= min(30, ceiling)
         and all(low <= value <= high for _, value in samples)
         and latest <= (low + high) / 2
         and latest <= samples[-2][1]

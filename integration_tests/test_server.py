@@ -58,7 +58,6 @@ def test_health(endpoint):
         {
             "service": "climatiq",
             "api": 1,
-            "setpoint_margin": True,
             "heat_start": True,
             "economic_step": True,
         },
@@ -292,7 +291,7 @@ def test_preview_matches_original_regulator():
         ):
             for current in (None, 16, 21.5, 22, 30):
                 unit = preview_unit(mode=mode, samples=samples, setpoint_c=current)
-                cfg = RegulatorConfig()
+                cfg = RegulatorConfig(hold_low_k=6, hold_high_k=8)
                 target = RoomTarget(22, 20, "heat", "fixed:1")
                 inp = RoomInput(
                     NOW,
@@ -1211,5 +1210,26 @@ def test_hot_off_grid_unit_holds_device_minimum(endpoint):
     )
     assert preview_request(endpoint, [unit]) == (
         200,
-        {"units": [{"reason": "hold_far_above", "setpoint_c": 16.2}]},
+        {"units": [{"reason": "strong_down", "setpoint_c": 16.2}]},
     )
+
+
+@pytest.mark.parametrize(
+    "start,room,end", [(20, 24.6, 19.5), (24, 19, 24.5), (16, 21, 16.5)]
+)
+def test_full_range(endpoint, start, room, end):
+    unit = preview_unit(
+        blocked=False,
+        setpoint_c=start,
+        samples=[[60, room + 0.1 if start == 16 else room], [0, room]],
+    )
+    status, result = control_request(endpoint, [unit])
+    assert status == 200
+    assert result["command"] == {"index": 0, "from_c": start, "to_c": end}
+
+
+def test_preview_full_device_range(endpoint):
+    unit = preview_unit(setpoint_c=28, samples=[[120, 19], [0, 19]])
+    status, result = preview_request(endpoint, [unit])
+    assert status == 200
+    assert 28 < result["units"][0]["setpoint_c"] <= 30
