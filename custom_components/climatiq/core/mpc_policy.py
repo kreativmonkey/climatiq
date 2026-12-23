@@ -330,6 +330,50 @@ def _immediate_comfort(candidate, baseline, initial):
     return 0
 
 
+def _fine_beam(state, frame, window, predictor, export, penalty):
+    """Complete all eight quarters and retain hold alongside the final beam."""
+    initial = frame["units"]
+    evaluations = 0
+    baseline = _Path(frame)
+    paths = [baseline]
+    for step, slot in enumerate(window[:HORIZON]):
+        candidates = []
+        unchanged = None
+        for path in paths:
+            for move in _moves(path, initial):
+                evaluations += 1
+                candidate = _advance(
+                    path,
+                    move,
+                    predictor,
+                    state,
+                    slot,
+                    export,
+                    step == HORIZON - 1,
+                    penalty,
+                )
+                if candidate is not None and isfinite(candidate.score):
+                    if path is baseline and move[0] is None:
+                        unchanged = candidate
+                    elif not step and unchanged:
+                        candidate.score -= _immediate_comfort(
+                            candidate, unchanged, initial
+                        )
+                    candidates.append(candidate)
+        if not candidates:
+            raise ValueError("no physically plausible forecast")
+        paths = sorted(candidates, key=lambda p: p.score)[:BEAM_WIDTH]
+        # Never discard the no-intervention reference on the strength of a
+        # short-lived advantage. A change can have a delayed thermal cost.
+        if step < HORIZON - 1 and unchanged and all(p is not unchanged for p in paths):
+            paths[-1] = unchanged
+        baseline = unchanged
+
+    if baseline and all(path is not baseline for path in paths):
+        paths.append(baseline)
+    return paths, evaluations
+
+
 def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
     """Return one admissible move and its joint forecast. Replan on new evidence.
 
@@ -361,15 +405,28 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
     if hours not in (2, 24):
         raise ValueError("expected a 2 or 24 hour horizon")
     horizon = hours * 4
-    window = list(slots[:horizon])
+    # The HA adapter already flattens variable tariffs when shifting is off.
+    # Enforce the same contract for direct callers supplying raw flat slots.
+    day = slots[:DAY]
     if any(
         not _number(s["price"], -100, 100) or not _number(s["solar_kw"], 0, 100000)
-        for s in window
+        for s in day
     ):
         raise ValueError("invalid economic forecast")
+    if (
+        day
+        and all(s.get("flat") for s in day)
+        and any(s["price"] != day[0]["price"] or s["solar_kw"] for s in day)
+    ):
+        rate = mean(s["price"] for s in day)
+        window = [
+            {**s, "price": rate, "solar_kw": 0, "ranking_only": True}
+            for s in day[:horizon]
+        ]
+    else:
+        window = list(day[:horizon])
     fallback = median(s["price"] for s in window) if window else NOMINAL_EUR_KWH
 
-    # The fine search must give the same answer with or without a day extension.
     def energy_penalty(priced):
         if not priced:
             return 0
@@ -385,56 +442,34 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
     )
     export = export_eur_kwh if _number(export_eur_kwh, -100, 100) else None
 
-    # Without a future signal keep the original two-hour arbitration.
-    anticipate = any(
-        s.get("outdoor_c") is not None or not s.get("flat") for s in window
-    ) or any(u.get("return_band") for u in initial)
     missing_weather = [not _number(s.get("outdoor_c"), -60, 60) for s in window]
+    anticipate = (
+        not all(missing_weather)
+        or any(not s.get("flat") for s in window)
+        or any(u.get("return_band") for u in initial)
+    )
     for i, missing in enumerate(missing_weather):
         if missing:
             window[i] = {**window[i], "outdoor_c": frame["outdoor_c"]}
-    evaluations = 0
-    baseline = _Path(frame)
-    paths = [baseline]
-    for step, slot in enumerate(window[:HORIZON]):
-        candidates = []
-        unchanged = None
-        for path in paths:
-            for move in _moves(path, initial):
-                evaluations += 1
-                candidate = _advance(
-                    path,
-                    move,
-                    predictor,
-                    state,
-                    slot,
-                    export,
-                    step == HORIZON - 1,
-                    fine_secondary,
-                )
-                if candidate is not None and isfinite(candidate.score):
-                    if path is baseline and move[0] is None:
-                        unchanged = candidate
-                    elif not step and unchanged:
-                        candidate.score -= _immediate_comfort(
-                            candidate, unchanged, initial
-                        )
-                    candidates.append(candidate)
-        if not candidates:
-            raise ValueError("no physically plausible forecast")
-        paths = sorted(candidates, key=lambda p: p.score)[:BEAM_WIDTH]
-        # Never discard the no-intervention reference on the strength of a
-        # short-lived advantage. A change can have a delayed thermal cost.
-        if step < HORIZON - 1 and unchanged and all(p is not unchanged for p in paths):
-            paths[-1] = unchanged
-        baseline = unchanged
-
+    # Keep a complete two-hour winner for fallback. The day objective must
+    # value consumption consistently from the first quarter, before pruning.
+    paths, evaluations = _fine_beam(
+        state, frame, window, predictor, export, fine_secondary
+    )
     best = paths[0]
+    if secondary != fine_secondary:
+        paths, calls = _fine_beam(state, frame, window, predictor, export, secondary)
+        evaluations += calls
     fine_evaluations = evaluations
     deadline = monotonic() + BUDGET_SECONDS if horizon > HORIZON else None
     fallback_reason = None
+
+    def rank(path):
+        # Without forecast evidence, keep the immediate correction or fan
+        # preference from the short plan when a viable continuation exists.
+        return (not anticipate and path.steps[0] != best.steps[0], path.score)
+
     # Keep the entire fine winner intact until every hour succeeds.
-    paths = paths[:COARSE_WIDTH] if anticipate else [best]
     for start in range(HORIZON, horizon, 4):
         weight = 0.9 ** (1 + (start - HORIZON) // 4)
         for offset in range(4):
@@ -478,7 +513,7 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
             width = COARSE_WIDTH if offset == 3 else 4
             paths = []
             seen = set()
-            for candidate in sorted(candidates, key=lambda p: p.score):
+            for candidate in sorted(candidates, key=rank):
                 settings = tuple(
                     (
                         u["mode"],

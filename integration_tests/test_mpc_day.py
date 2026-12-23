@@ -16,7 +16,8 @@ from integration_tests.test_fan_native import fan_plant as fan_plant, refresh
 from integration_tests.test_mpc_live import PLANT, meters
 
 
-def test_day_benchmark():
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_day_benchmark(dynamic):
     units = [
         room(
             entity=f"climate.r{i}",
@@ -28,12 +29,25 @@ def test_day_benchmark():
     current = frame(*units)
     current["ts"] = 1800000000
     model = mpc_learning._new([u["entity"] for u in units])
+    window = (
+        [
+            {
+                "price": 0.05 if q < 24 else 0.6,
+                "solar_kw": 0,
+                "outdoor_c": 8 if q < 24 else -8,
+            }
+            for q in range(96)
+        ]
+        if dynamic
+        else []
+    )
     start = perf_counter()
-    result = policy.plan(model, current, [], None)
+    result = policy.plan(model, current, window, None)
     elapsed = perf_counter() - start
-    print("Five rooms", elapsed, result.get("evaluations"))
+    print("Five rooms", dynamic, elapsed, result["evaluations"])
     assert len(result["steps"]) == len(result["rooms_c"]) == 30
-    assert result["evaluations"] <= 1800 and elapsed < 1
+    # Per fine pass: 17 + 7 * 5 * 17. The extension starts from at most six paths.
+    assert result["evaluations"] <= (2 if dynamic else 1) * 612 + 1080 and elapsed < 1
     trace = mpc._room_plans(current, result)["climate.r0"]
     assert trace["durations_minutes"] == [15] * 8 + [60] * 22
     curve = meter.forecast({}, current, result, [])
@@ -369,3 +383,116 @@ def test_cost_horizon(covered, hours):
         assert result["cost_eur"] == pytest.approx((0.4 * 0.25 + 0.2 * 0.05) * hours)
     else:
         assert result["cost_eur"] is None
+
+
+def test_extend_whole_fine_beam_and_hold(monkeypatch):
+    extended = []
+    moves = policy._moves
+
+    def trace(path, initial, coarse=False):
+        if coarse and len(path.steps) == policy.HORIZON:
+            extended.append(path.steps)
+        yield from moves(path, initial, coarse)
+
+    monkeypatch.setattr(policy, "_moves", trace)
+    current = frame(room(options=[{"fan": 20}, {"setpoint_c": 22.5}]))
+    result = policy.plan({}, current, [], None, predictor=steady)
+    assert result["horizon_hours"] == 24
+    assert len(extended) == policy.BEAM_WIDTH + 1
+    assert ((None, {}),) * 8 in extended
+
+
+def _slow_room(temp, gain, loss, extra_w):
+    current = frame(
+        room(
+            room_c=temp,
+            step_c=0.5,
+            device_min_c=22,
+            device_max_c=22.5,
+            options=[{"setpoint_c": 22.5}],
+        )
+    )
+
+    def predict(state, f, actions):
+        boost = actions[0]["setpoint_c"] > 22
+        cooling = loss + (0.08 if f["outdoor_c"] < 0 else 0)
+        return {
+            "rooms_c": [actions[0]["room_c"] + gain * boost - cooling],
+            "power_w": 300 + extra_w * boost,
+            "confidence": 0.9,
+        }
+
+    def solve(window, hours=24):
+        return policy.plan({}, current, window, None, hours=hours, predictor=predict)
+
+    return solve
+
+
+def test_cold_night_changes_first_move():
+    solve = _slow_room(21.95, 0.04, 0.02, 100)
+    cold = [
+        {
+            "price": 0.3,
+            "flat": True,
+            "solar_kw": 0,
+            "outdoor_c": -8 if 8 <= q < 24 else 8,
+        }
+        for q in range(96)
+    ]
+    assert solve(cold, 2)["change"] == solve([cold[0]] * 96)["change"] == {}
+    day = solve(cold)
+    assert day["change"] == {"setpoint_c": 22.5}
+    assert min(t[0] for t in day["rooms_c"]) >= 21
+
+
+def test_cheap_block_changes_first_move_across_speeds(monkeypatch):
+    solve = _slow_room(22, 0.015, 0.005, 700)
+    data = context()
+    data["prices"] = [
+        {
+            "start": at(i * 60),
+            "end": at((i + 1) * 60),
+            "eur_per_kwh": 0.05 if i < 2 else 0.8,
+        }
+        for i in range(24)
+    ]
+
+    def window(enabled):
+        return mpc._price_window(
+            data, {"price_entity": "sensor.p", "economic_control": enabled}, NOW, {}
+        )
+
+    cheap = window(True)
+    short = solve(cheap, 2)
+    assert short["change"] == solve(window(False))["change"] == {}
+    day = solve(cheap)
+    assert day["change"] == {"setpoint_c": 22.5}
+    assert day["rooms_c"][0][0] > 22
+    assert min(t[0] for t in day["rooms_c"]) >= 21
+    for tick in (0.00001, 0.0005):
+        clock = iter(i * tick for i in range(10000))
+        monkeypatch.setattr(policy, "monotonic", lambda: next(clock))
+        assert solve(cheap) == day
+    with monkeypatch.context() as cap:
+        cap.setattr(policy, "MAX_EVALUATIONS", 50)
+        for tick in (0.00001, 0.0005):
+            clock = iter(i * tick for i in range(10000))
+            capped = solve(cheap)
+            assert capped["horizon_fallback"] == "budget"
+            assert capped["steps"] == short["steps"]
+    monkeypatch.setattr(policy, "BUDGET_SECONDS", 0)
+    fallback = solve(cheap)
+    assert fallback == {
+        **short,
+        "evaluations": fallback["evaluations"],
+        "horizon_fallback": "budget",
+    }
+
+
+def test_flat_ranking_ignores_tariff_order():
+    solve = _slow_room(22, 0.015, 0.005, 700)
+    slots = [
+        {"price": 0.05 if q < 8 else 0.8, "flat": True, "outdoor_c": 8, "solar_kw": 0}
+        for q in range(96)
+    ]
+    assert solve(slots)["steps"] == solve(slots[::-1])["steps"]
