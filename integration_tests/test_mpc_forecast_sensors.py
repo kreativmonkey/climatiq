@@ -101,3 +101,29 @@ async def test_real_trip_scores_return_and_survives_reload(hass, fan_plant, free
         await hass.config_entries.async_reload(entry.entry_id)
         assert diagnostics(hass)["forecast_recovery"].state == metric.state
         assert not writes
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+@pytest.mark.parametrize("flag", ["possible", "active"])
+async def test_defrost_discards_interrupted_heating_quarter(
+    hass, fan_plant, freezer, flag
+):
+    entry, *_ = fan_plant
+    controller = entry.runtime_data.native.mpc
+    with patch("custom_components.climatiq.core.mpc_policy.plan", return_value={}):
+        for minute in range(24):
+            freezer.tick(60)
+            meters(hass)
+            if minute == 7:
+                assert controller.model.get("pending")
+                with patch.object(
+                    entry.runtime_data,
+                    "_observe_plant",
+                    return_value={"defrost_state": flag},
+                ):
+                    await observe(hass, entry, freezer, 0, "22.0")
+                assert not controller.model.get("pending")
+            else:
+                await observe(hass, entry, freezer, 0, "22.0")
+            for kind in ("heating", "energy"):
+                assert len(controller.responses.get(kind, [])) == int(minute == 23)

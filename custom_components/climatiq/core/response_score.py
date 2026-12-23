@@ -7,6 +7,7 @@ WINDOW = 30 * 86400
 MAX_INTERVALS = 96
 HEATING_WINDOW = 7 * 86400
 MIN_HEATING_QUARTERS = 96
+MIN_ROOM_QUARTERS = 24
 
 
 def _metrics(rows):
@@ -159,7 +160,11 @@ def summary(state):
 def day_accuracy(state, now):
     """Count paired quarters once per plant and score each distinct thermometer."""
     report = dict(
-        day_horizon_samples=0, day_temperature_bias_k=None, day_energy_bias_kwh=None
+        day_horizon_samples=0,
+        day_temperature_bias_k=None,
+        day_energy_bias_kwh=None,
+        day_worst_room=None,
+        day_worst_room_bias_k=None,
     )
     try:
         rows = [
@@ -169,27 +174,35 @@ def day_accuracy(state, now):
             and row["energy"] is not None
             and row["values"]
         ]
-        room = _metrics([v for row in rows for v in row["values"].values()])
-        energy = _metrics([row["energy"] for row in rows])
+        errors = {}
+        for row in rows:
+            for probe, (actual, predicted, _) in row["values"].items():
+                errors.setdefault(probe, []).append(predicted - actual)
+        # Round away floating point noise at the inclusive bias limits.
+        biases = {
+            probe: round(sum(values) / len(values), 12)
+            for probe, values in errors.items()
+            if len(values) >= MIN_ROOM_QUARTERS
+        }
+        worst = min(biases, key=lambda p: (-abs(biases[p]), p), default=None)
         if rows:
-            # Remove floating point noise at the inclusive bias limits.
             report.update(
                 day_horizon_samples=len(rows),
-                day_temperature_bias_k=round(room["bias"], 12),
-                day_energy_bias_kwh=round(energy["bias"], 12),
+                day_temperature_bias_k=round(
+                    sum(map(sum, errors.values())) / sum(map(len, errors.values())), 12
+                ),
+                day_worst_room=worst,
+                day_worst_room_bias_k=biases.get(worst),
+                day_energy_bias_kwh=round(
+                    _metrics([row["energy"] for row in rows])["bias"], 12
+                ),
             )
         if len(rows) < MIN_HEATING_QUARTERS:
             reason = "insufficient_history"
-        elif not abs(report["day_temperature_bias_k"]) <= 0.015:
+        elif worst is not None and not abs(biases[worst]) <= 0.015:
             reason = "temperature_bias"
         elif not abs(report["day_energy_bias_kwh"]) <= 0.01:
             reason = "energy_bias"
-        # Comparing MAEs also handles a perfect persistence baseline: only
-        # an equally perfect forecast can tie it.
-        elif room["mae"] > room["persistence_mae"]:
-            reason = "temperature_skill"
-        elif energy["mae"] > energy["persistence_mae"]:
-            reason = "energy_skill"
         else:
             reason = "validated"
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):

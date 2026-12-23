@@ -1,6 +1,7 @@
 """Day-ahead MPC and startup history, with synthetic weather and metering."""
 
 from datetime import UTC, datetime
+from random import Random
 from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -27,15 +28,15 @@ def _responses(now=1000, count=96):
     for i in range(count):
         end = now - (count - 1 - i) * 900
         sign = 1 if i % 2 else -1
-        measured = round(22 + sign * 0.06, 1)
+        measured = round(22 + sign * 0.004, 1)
         response_score.record(
             state,
             dict(
                 origin={**frame(unit), "ts": end - 900},
                 actions=[unit],
                 deltas=[measured - 22],
-                prediction=dict(rooms_c=[22 + sign * 0.06], power_w=500 + sign * 100),
-                power_w=500 + sign * 160,
+                prediction=dict(rooms_c=[22 + sign * 0.04], power_w=500 + sign * 100),
+                power_w=500 + sign * 10,
             ),
             end,
         )
@@ -570,8 +571,6 @@ def test_flat_ranking_ignores_tariff_order():
     [
         ("room", "temperature_bias"),
         ("meter", "energy_bias"),
-        ("room_skill", "temperature_skill"),
-        ("meter_skill", "energy_skill"),
     ],
 )
 def test_day_gate_tracks_recent_measured_accuracy(error, reason):
@@ -615,12 +614,8 @@ def test_day_gate_tracks_recent_measured_accuracy(error, reason):
         temp = row["values"]["climate.living"]
         if error == "room":
             temp[1] -= 0.04
-        elif error == "meter":
-            row["energy"][1] += 0.011
-        elif error == "room_skill":
-            temp[1] *= -1
         else:
-            row["energy"][1] = 2 * row["energy"][2] - row["energy"][1]
+            row["energy"][1] += 0.02
     day = solve(cold, responses=history)
     assert day["day_horizon"] == "forecast_only"
     assert day["day_horizon_reason"] == reason
@@ -659,6 +654,8 @@ async def test_live_day_gate_uses_latest_interval(hass, fan_plant, freezer):
         decision = entry.runtime_data.data[0]["mpc_decision"]
         assert decision["day_horizon"] == "forecast_only"
         assert decision["day_horizon_reason"] == "energy_bias"
+        assert decision["day_worst_room"] == "climate.living"
+        assert decision["day_worst_room_bias_k"] == decision["day_temperature_bias_k"]
         assert decision["day_horizon_samples"] == 97
         assert decision["day_energy_bias_kwh"] > 0.01
         assert abs(decision["day_temperature_bias_k"]) < 0.015
@@ -674,10 +671,6 @@ def test_heating_gate_inclusive_thresholds_and_expiry():
     report = response_score.day_accuracy(history, 1000)
     assert report["day_horizon_samples"] == 97
     assert report["day_horizon_reason"] == "validated"
-    for row in history["heating"]:
-        temp = row["values"]["climate.living"]
-        temp[1] = temp[2]
-        row["energy"][1] = row["energy"][2]
     history["heating"].pop(0)
     assert (
         response_score.day_accuracy(history, 1000)["day_horizon_reason"] == "validated"
@@ -685,4 +678,57 @@ def test_heating_gate_inclusive_thresholds_and_expiry():
     assert (
         response_score.day_accuracy(history, 1000 + 7 * 86400)["day_horizon_reason"]
         == "insufficient_history"
+    )
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_quantised_steady_heating_opens_at_96_quarters(seed):
+    """Replay the review simulation with a 0.1 K thermometer and noisy power."""
+    rng = Random(seed)
+    rows = []
+    state = {"heating": rows}
+    temp, power = 21.93, 500.0
+    for quarter in range(96):
+        change = rng.gauss(0, 0.02)
+        predicted = change + rng.gauss(0, 0.01)
+        new_temp = temp + change
+        new_power = max(0, power + rng.gauss(0, 60))
+        predicted_power = new_power + rng.gauss(0, 60)
+        now = 1800000000 + quarter * 900
+        measured = round(new_temp, 1) - round(temp, 1)
+        rows.append(
+            dict(
+                end=now,
+                values={"t": [measured, predicted, 0.0]},
+                direction=None,
+                energy=[new_power / 4000, predicted_power / 4000, power / 4000],
+            )
+        )
+        temp, power = new_temp, new_power
+        if quarter == 94:
+            assert (
+                response_score.day_accuracy(state, now)["day_horizon_reason"]
+                == "insufficient_history"
+            )
+    assert response_score.summary(state)["heating"]["skill_pct"] < 0
+    assert response_score.day_accuracy(state, now)["day_horizon_reason"] == "validated"
+
+
+@pytest.mark.parametrize("bias", [-0.04, 0.04])
+@pytest.mark.parametrize("opposite", [False, True])
+def test_room_bias_cannot_be_diluted_or_cancelled(bias, opposite):
+    history = _responses()
+    for i, row in enumerate(history["heating"]):
+        if i >= 72:
+            row["values"]["a"] = [0, bias, 0]
+            if opposite:
+                row["values"]["b"] = [0, -bias, 0]
+    report = response_score.day_accuracy(history, 1000)
+    assert abs(report["day_temperature_bias_k"]) < 0.015
+    assert report["day_horizon_reason"] == "temperature_bias"
+    assert report["day_worst_room"] == "a"
+    assert report["day_worst_room_bias_k"] == bias
+    history["heating"][72]["values"] = {"climate.living": [0, 0, 0]}
+    assert (
+        response_score.day_accuracy(history, 1000)["day_horizon_reason"] == "validated"
     )

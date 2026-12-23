@@ -681,6 +681,8 @@ class PredictiveControl:
                         "day_horizon_reason",
                         "day_horizon_samples",
                         "day_temperature_bias_k",
+                        "day_worst_room",
+                        "day_worst_room_bias_k",
                         "day_energy_bias_kwh",
                         "horizon_fallback",
                         "weather_fallback",
