@@ -55,13 +55,17 @@
     return {mode, target:number(a.temperature), fan:number(fan.replace(/%$/, "")),
             auto:/^auto(matik)?$/i.test(fan)};
   }
-  function getPlan(a, now, roomUnit, targetUnit) {
+  function getPlan(a, now, roomUnit, targetUnit, hours) {
     const p = a.mpc_plan, at = Date.parse(p?.generated_at);
+    const durations = p?.durations_minutes ?? Array(8).fill(15);
+    if (!Array.isArray(durations) || ![8,30].includes(durations.length)
+      || durations.some((d,i) => d !== (i < 8 ? 15 : 60))) return null;
     if (a.mpc_decision?.status !== "active" || !(now - at < 3 * minute && now - at >= -minute)
       || p.interval_minutes !== 15 || !["room_c","setpoint_c","fan_percent","mode"].every(
-        k => Array.isArray(p[k]) && p[k].length === 8)) return null;
-    return {at, rows:p.mode.map((mode, i) => ({
-      start:at + i * 15 * minute, end:at + (i + 1) * 15 * minute,
+        k => Array.isArray(p[k]) && p[k].length === durations.length)) return null;
+    const offset = i => (Math.min(i,8)*15 + Math.max(0,i-8)*60)*minute;
+    return {at, rows:p.mode.slice(0,8+hours-2).map((mode, i) => ({
+      start:at + offset(i), end:at + offset(i+1),
       mode, temp:fromC(p.room_c[i],roomUnit), target:mode === "heat" ? fromC(p.setpoint_c[i],targetUnit) : null,
       fan:mode === "heat" ? number(p.fan_percent[i]) : null,
       auto:mode === "heat" && p.fan_percent[i] === null
@@ -244,7 +248,7 @@
       const {targetUnit,roomUnit,band} = roomScale(this._hass,a);
       $("#range").textContent = `${away ? tr("Active range","Aktiver Bereich") : tr("Comfort","Komfort")} ${format(band[0])}–${format(band[1])} ${roomUnit}`;
       for (const b of this.root.querySelectorAll("[data-hours]")) b.setAttribute("aria-pressed", +b.dataset.hours === this.hours);
-      const plan = getPlan(a, now, roomUnit, targetUnit);
+      const plan = getPlan(a, now, roomUnit, targetUnit, this.hours);
       $(".plan").hidden = !plan;
       const idsToLoad = [a.temperature_entity, a.climate_entity].filter(Boolean);
       const key = idsToLoad.join(",") + ":" + this.hours;
@@ -392,8 +396,8 @@
       else if (!entry?.data || !Object.values(entry.data).every(group => group.length)) notes.push(tr("Incomplete history.","Verlauf unvollständig."));
       if (plan) {
         const d = a.mpc_decision;
-        notes.push(`${tr("MPC at","MPC von")} ${time(plan.at)} · ${tr("15-minute intervals","15-Minuten-Schritte")}.`);
-        if (number(d.energy_kwh) != null) notes.push(`${tr("Whole system over 2 h","Gesamtanlage in 2 h")} · ${format(d.energy_kwh,2)} kWh`
+        notes.push(`${tr("MPC at","MPC von")} ${time(plan.at)} · ${rows.length > 8 ? tr("15-minute then hourly steps","Erst 15-Minuten-, dann Stundenschritte") : tr("15-minute intervals","15-Minuten-Schritte")}.`);
+        if (number(d.energy_kwh) != null) notes.push(`${d.horizon_hours === 24 ? tr("Whole system over 24 h","Gesamtanlage in 24 h") : tr("Whole system over 2 h","Gesamtanlage in 2 h")} · ${format(d.energy_kwh,2)} kWh`
           + (number(d.cost_eur) == null ? "." : ` · ${format(d.cost_eur,2)} €.`));
       }
       else if (a.mpc_decision?.input_entity) {

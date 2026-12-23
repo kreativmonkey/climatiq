@@ -60,6 +60,77 @@ def observe_power(state, frame):
         }
 
 
+def recorder_quarters(hass, entity, now):
+    """Read completed quarters in Recorder's executor. Request statistics in W."""
+    from homeassistant.components.recorder.history import get_significant_states
+    from homeassistant.components.recorder.statistics import statistics_during_period
+
+    end = int(now // QUARTER) * QUARTER
+    start = end - HISTORY_SECONDS
+    since = datetime.fromtimestamp(start, UTC)
+    rows = statistics_during_period(
+        hass,
+        since,
+        datetime.fromtimestamp(end, UTC),
+        {entity},
+        "5minute",
+        {"power": "W"},
+        {"mean"},
+    ).get(entity, [])
+    buckets = {}
+    first = end
+    for row in rows:
+        t = row["start"]
+        watts = row.get("mean")
+        if not (
+            start <= t < end
+            and t % 300 == 0
+            and row["end"] == t + 300
+            and _watts(watts)
+        ):
+            continue
+        first = min(first, t)
+        key = str(int(t // QUARTER) * QUARTER)
+        bucket = buckets.setdefault(key, [0, 0])
+        bucket[0] += watts * 300
+        bucket[1] += 300
+    if first > start:
+        states = get_significant_states(
+            hass,
+            since,
+            datetime.fromtimestamp(first, UTC),
+            [entity],
+            include_start_time_state=False,
+            significant_changes_only=False,
+        )
+        history = {}
+        for state in states.get(entity, []):
+            unit = state.attributes.get("unit_of_measurement")
+            try:
+                watts = float(state.state) * {"W": 1, "kW": 1000}[unit]
+            except (KeyError, ValueError, TypeError):
+                watts = None
+            observe_power(
+                history, {"ts": state.last_updated.timestamp(), "power_w": watts}
+            )
+        for key, (energy, seconds) in history.get("quarters", {}).items():
+            bucket = buckets.setdefault(key, [0, 0])
+            bucket[0] += energy
+            bucket[1] += seconds
+    return buckets
+
+
+def merge_quarters(history, buckets):
+    """Keep live and restored samples, including partially covered quarters."""
+    if not buckets:
+        return 0
+    quarters = history.setdefault("quarters", {})
+    before = len(quarters)
+    for key, bucket in buckets.items():
+        quarters.setdefault(key, bucket)
+    return len(quarters) - before
+
+
 def _local_quarter(stamp):
     local = datetime.fromtimestamp(stamp, dt_util.DEFAULT_TIME_ZONE)
     return local.date(), local.hour * 4 + local.minute // 15

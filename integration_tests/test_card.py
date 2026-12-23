@@ -2208,3 +2208,31 @@ def test_history_card_power_precision(page, unit, value, expected):
         [unit, value],
     )
     assert page.locator(".metrics strong").first.inner_text() == expected
+
+
+def test_day_history(page):
+    history_card(page)
+    page.evaluate("""() => {
+      const p=hass.states["sensor.first"].attributes.mpc_plan;
+      p.durations_minutes=[...Array(8).fill(15),...Array(22).fill(60)];
+      for(let h=3; h<=24; h++) {
+        p.room_c.push(20+h/10); p.setpoint_c.push(22); p.mode.push("heat"); p.fan_percent.push(20);
+      }
+      panel.hass={...hass};
+    }""")
+    for hours in (6, 12, 24):
+        page.get_by_text(f"{hours} h", exact=True).click()
+        expect(page.locator("path[stroke-dasharray]")).to_have_count(3)
+        assert page.evaluate("panel.view.plan.rows.length") == 8 + hours - 2
+        assert page.evaluate("panel.view.plan.rows.at(-1).temp") == 20 + hours / 10
+
+
+def test_consumption_headline(page):
+    overview = system_metrics(page, language="en-US")
+    page.evaluate("""() => {
+      hass.states["sensor.renamed"]={entity_id:"sensor.renamed",state:"446.8",attributes:{climatiq_plant:"abc",climatiq_metric:"consumption_forecast",unit_of_measurement:"W"}};
+      overview.hass={...hass,states:{...hass.states}};
+    }""")
+    expect(overview.locator("#consumptionForecast")).to_have_text(
+        "Consumption forecast 446.8 W", timeout=1000
+    )

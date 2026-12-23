@@ -42,19 +42,19 @@ def steady(state, current, actions):
 def test_joint_power_solar_and_tariff_counted_once_without_actions():
     current = frame(room(), room(entity="climate.bed"))
     initial = deepcopy(current)
-    window = slots(*([0.3] * 8), solar=0.4)
+    window = slots(*([0.3] * 96), solar=0.4)
     result = plan({}, current, window, 0.08, predictor=steady)
     assert current == initial
-    assert result["power_w"] == [600] * 8
-    assert result["energy_kwh"] == pytest.approx(1.2)
-    assert result["cost_eur"] == pytest.approx((0.2 * 0.3 + 0.4 * 0.08) * 2)
+    assert result["power_w"] == [600] * 96
+    assert result["energy_kwh"] == pytest.approx(14.4)
+    assert result["cost_eur"] == pytest.approx((0.2 * 0.3 + 0.4 * 0.08) * 24)
     assert result["index"] is None and result["change"] == {}
-    assert result["steps"] == [{"index": None, "change": {}}] * 8
-    assert result["rooms_c"] == [[22, 22]] * 8
+    assert result["steps"] == [{"index": None, "change": {}}] * 30
+    assert result["rooms_c"] == [[22, 22]] * 30
     assert result["confidence"] == 0
     assert plan({}, current, window, None, predictor=steady)[
         "cost_eur"
-    ] == pytest.approx(0.36)
+    ] == pytest.approx(4.32)
     assert plan({}, current, window[:2], 0.08, predictor=steady)["cost_eur"] is None
 
 
@@ -78,7 +78,7 @@ def test_forecast_advances_measurements_without_mutating_the_initial_frame():
 
     window = slots(0.2, 0.2)
     window[1]["outdoor_c"] = -5
-    result = plan({}, frame(room()), window, None, predictor=forecast)
+    result = plan({}, frame(room()), window, None, predictor=forecast, hours=2)
     assert calls[:3] == [
         (1000, 500, 0, 0),
         (1900, 600, -5, -0.125),
@@ -257,7 +257,9 @@ def test_repeated_mode_switches_are_not_a_valid_way_to_exploit_prices():
             "confidence": 1.0,
         }
 
-    result = plan({}, current, slots(0, *([0.85] * 7)), None, predictor=predict)
+    result = plan(
+        {}, current, slots(0, *([0.85] * 7)), None, predictor=predict, hours=2
+    )
     assert result["steps"][0]["change"] == {"mode": "heat"}
     assert result["steps"][1]["change"] == {}
     assert result["steps"][2]["change"] == {"mode": "off"}
@@ -272,7 +274,7 @@ def test_stale_power_is_replaced_by_the_model_in_later_steps():
 
     current = {**frame(room()), "power_fresh": False}
     plan({}, current, [], None, predictor=forecast)
-    assert freshness == [False] + [True] * 7
+    assert freshness == [False] + [True] * 95
     assert not current["power_fresh"]
 
 
@@ -312,9 +314,9 @@ def test_flat_consumption_and_real_total(enabled, fixed):
     )
     result = plan({}, current, window, None, predictor=forecast)
     assert result["change"] == {"setpoint_c": 21.5}
-    assert result["energy_kwh"] == pytest.approx(1.1)
+    assert result["energy_kwh"] == pytest.approx(13.2)
     if fixed == 0.42:
-        assert result["cost_eur"] == pytest.approx(1.1 * fixed)
+        assert result["cost_eur"] == pytest.approx(13.2 * fixed)
     else:
         assert result["cost_eur"] is None
 
@@ -366,8 +368,8 @@ def test_dynamic_shift_requires_permission():
     def solve(enabled):
         window = _price_window(data, {**CONFIG, "economic_control": enabled}, NOW, {})
         if not enabled:
-            assert [s["price"] for s in window] == pytest.approx([0.45] * 8)
-        return plan({}, current, window, 0.08, predictor=forecast)
+            assert [s["price"] for s in window] == pytest.approx([0.45] * 96)
+        return plan({}, current, window, 0.08, predictor=forecast, hours=2)
 
     flat, shift = solve(False), solve(True)
     assert flat["change"] == {} and flat["cost_eur"] is None
@@ -392,11 +394,11 @@ def test_no_waste_at_nonpositive_prices(price):
     result = plan(
         {},
         frame(room(options=[{"setpoint_c": 22.5}])),
-        slots(*([price] * 8)),
+        slots(*([price] * 96)),
         None,
         predictor=forecast,
     )
-    assert result["energy_kwh"] == pytest.approx(0.6)
+    assert result["energy_kwh"] == pytest.approx(7.2)
 
 
 def test_persistent_cold_cost_and_early_recovery():
@@ -443,7 +445,7 @@ def test_extreme_price_still_corrects_cold(price):
             "confidence": 1,
         }
 
-    result = plan({}, current, slots(*([price] * 8)), None, predictor=forecast)
+    result = plan({}, current, slots(*([price] * 96)), None, predictor=forecast)
     assert result["change"] == {"setpoint_c": 22.5}
     assert result["cost_eur"] == pytest.approx(price * result["energy_kwh"])
 
@@ -462,7 +464,7 @@ def test_zero_fixed_tariff_still_prefers_lower_consumption():
     current = frame(room(options=[{"setpoint_c": 21.5}]))
     window = _price_window({}, {"fixed_eur_kwh": 0.0}, NOW, {})
     result = plan({}, current, window, None, predictor=forecast)
-    assert result["energy_kwh"] == pytest.approx(1.12)
+    assert result["energy_kwh"] == pytest.approx(13.44)
     assert result["cost_eur"] == 0
 
 
@@ -509,7 +511,8 @@ def test_dip_requires_cheaper_preheat(enabled):
 
     current = frame(room(options=[{"setpoint_c": 22.5}]))
     result = plan({}, current, window, None, predictor=forecast)
-    temps = [t[0] for t in result["rooms_c"]]
+    temps = [t[0] for t in result["rooms_c"][:8]]
+    assert min(t[0] for t in result["rooms_c"]) >= 21
     if enabled:
         assert result["change"] == {"setpoint_c": 22.5}
         assert min(temps[:2]) > 22

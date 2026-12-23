@@ -1,6 +1,6 @@
 """Receding-horizon heat control for one multi-split, with no HA or device I/O.
 
-Search eight 15-minute moves. Only the first move is proposed to the caller.
+Search eight 15-minute moves and 22 hourly moves. Only the first move is proposed to the caller.
 Future moves use the same device options plus returns to the measured settings.
 Each branch forecasts the whole outdoor unit, so neither its power nor the
 available PV is allocated independently to every indoor unit.
@@ -9,8 +9,13 @@ available PV is allocated independently to every indoor unit.
 from dataclasses import dataclass
 from math import isfinite
 from statistics import mean, median
+from time import monotonic
 
 HORIZON = 8
+DAY = 96
+COARSE_WIDTH = 2
+MAX_EVALUATIONS = 1800
+BUDGET_SECONDS = 0.85
 STEP_HOURS = 0.25
 NOMINAL_EUR_KWH = 0.30
 # Bound work in the HA executor even with many rooms and admissible actions.
@@ -60,7 +65,29 @@ def _direction(key, target, unit):
     return 1 if target > unit[key] else -1
 
 
-def _moves(path, initial):
+def _coarse_options(unit, original):
+    """Keep the device grid, even several moves away from the measured setting."""
+    step = original.get("step_c")
+    if step in (0.5, 1):
+        for target in (unit["setpoint_c"] - step, unit["setpoint_c"] + step):
+            if (
+                original.get("device_min_c", 16)
+                <= target
+                <= original.get("device_max_c", 30)
+            ):
+                yield {"setpoint_c": target}
+    elif unit["setpoint_c"] != original["setpoint_c"]:
+        yield {"setpoint_c": original["setpoint_c"]}
+    for change in original["options"]:
+        if ("fan" in change and not unit.get("quiet")) or (
+            not step and "setpoint_c" in change
+        ):
+            yield change
+    if not unit.get("quiet") and unit["fan"] != original["fan"]:
+        yield {"fan": original["fan"]}
+
+
+def _moves(path, initial, coarse=False):
     """Offer one change per slot, with a 30-minute mode dwell in the rollout."""
     yield None, {}
     units = path.frame["units"]
@@ -73,16 +100,26 @@ def _moves(path, initial):
     count = 0
     for i in sorted(range(len(units)), key=urgency, reverse=True):
         u, original = units[i], initial[i]
-        options = list(original["options"])
-        for key in ("fan", "setpoint_c", "mode"):
-            if u[key] != original[key]:
-                options.append({key: original[key]})
+        if coarse:
+            options = _coarse_options(u, original)
+        else:
+            options = list(original["options"])
+            for key in ("fan", "setpoint_c", "mode"):
+                if u[key] != original[key]:
+                    options.append({key: original[key]})
         for change in options:
             if not _valid_change(u, change):
                 continue
             key, target = next(iter(change.items()))
             # Never jump straight between opposite options via a double step.
-            if target == u[key] or original[key] not in (target, u[key]):
+            if target == u[key] or (
+                not (
+                    coarse
+                    and key == "setpoint_c"
+                    and original.get("step_c") in (0.5, 1)
+                )
+                and original[key] not in (target, u[key])
+            ):
                 continue
             if (
                 key == "mode"
@@ -166,6 +203,8 @@ def _advance(path, move, predict, state, slot, export, terminal, secondary=0):
     ):
         return None
 
+    if len(path.steps) >= HORIZON:
+        confidence *= 0.96 ** (1 + (len(path.steps) - HORIZON) // 4)
     # Charge all solar consumption at the forgone export tariff. In the
     # objective, never reward wasting electricity at negative prices.
     rate = effective_price(slot, export, watts)
@@ -188,7 +227,7 @@ def _advance(path, move, predict, state, slot, export, terminal, secondary=0):
     units = []
     cold_slots = []
     for i, (u, t) in enumerate(zip(actions, rooms, strict=True)):
-        # A long-range recovery can begin inside this two-hour rollout.
+        # A long-range recovery can begin inside the rollout.
         band = u.get("return_band")
         if band and frame["ts"] + 900 >= band["resume_ts"]:
             low, high = band["home_min_c"], band["home_max_c"]
@@ -290,7 +329,7 @@ def _immediate_comfort(candidate, baseline, initial):
     return 0
 
 
-def plan(state, frame, slots, export_eur_kwh, *, predictor=None):
+def plan(state, frame, slots, export_eur_kwh, *, predictor=None, hours=24):
     """Return one admissible move and its joint forecast. Replan on new evidence.
 
     Prices are EUR/kWh. With incomplete prices use the median known price for
@@ -318,13 +357,16 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None):
         )
     ):
         raise ValueError("invalid multi-split state")
-    window = list(slots[:HORIZON])
+    deadline = monotonic() + BUDGET_SECONDS
+    if hours not in (2, 24):
+        raise ValueError("expected a 2 or 24 hour horizon")
+    horizon = hours * 4
+    window = list(slots[:horizon])
     if any(
         not _number(s["price"], -100, 100) or not _number(s["solar_kw"], 0, 100000)
         for s in window
     ):
         raise ValueError("invalid economic forecast")
-    complete = len(window) == HORIZON and not any(s.get("ranking_only") for s in window)
     fallback = median(s["price"] for s in window) if window else NOMINAL_EUR_KWH
     # Keep consumption secondary to shifting cost. A cent per kWh still
     # discourages waste when all available prices are near zero.
@@ -334,17 +376,38 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None):
     elif fallback <= 0:
         secondary = NOMINAL_EUR_KWH
     window.extend(
-        [{"price": fallback, "solar_kw": 0, "flat": True}] * (HORIZON - len(window))
+        [{"price": fallback, "solar_kw": 0, "flat": True, "ranking_only": True}]
+        * (horizon - len(window))
     )
     export = export_eur_kwh if _number(export_eur_kwh, -100, 100) else None
 
+    # Without a future signal keep the original two-hour arbitration.
+    anticipate = any(
+        s.get("outdoor_c") is not None or not s.get("flat") for s in window
+    ) or any(u.get("return_band") for u in initial)
+    missing_weather = any(not _number(s.get("outdoor_c"), -60, 60) for s in window)
+    if hours == 24:
+        window = [
+            s
+            if _number(s.get("outdoor_c"), -60, 60)
+            else {**s, "outdoor_c": frame["outdoor_c"]}
+            for s in window
+        ]
+    evaluations = 0
     baseline = _Path(frame)
     paths = [baseline]
-    for step, slot in enumerate(window):
+    for step, slot in enumerate(window[:HORIZON]):
         candidates = []
         unchanged = None
+        # Reserve one prediction per remaining quarter so a tight budget
+        # can still finish the fine plan by holding its best settings.
         for path in paths:
             for move in _moves(path, initial):
+                if evaluations >= MAX_EVALUATIONS - (HORIZON - step - 1) or (
+                    candidates and monotonic() >= deadline
+                ):
+                    break
+                evaluations += 1
                 candidate = _advance(
                     path,
                     move,
@@ -373,6 +436,76 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None):
         baseline = unchanged
 
     best = paths[0]
+    fallback_reason = None
+    # Keep the entire fine winner intact until every hour succeeds.
+    paths = paths[:COARSE_WIDTH] if anticipate else [best]
+    for start in range(HORIZON, horizon, 4):
+        weight = 0.9 ** (1 + (start - HORIZON) // 4)
+        for offset in range(4):
+            candidates = []
+            for path in paths:
+                moves = (
+                    _moves(path, initial, coarse=True) if not offset else [(None, {})]
+                )
+                for move in moves:
+                    if evaluations >= MAX_EVALUATIONS or monotonic() >= deadline:
+                        fallback_reason = "budget"
+                        break
+                    evaluations += 1
+                    candidate = _advance(
+                        path,
+                        move,
+                        predictor,
+                        state,
+                        window[start + offset],
+                        export,
+                        start + offset == horizon - 1,
+                        secondary,
+                    )
+                    if candidate and isfinite(candidate.score):
+                        candidate.score = path.score + weight * (
+                            candidate.score - path.score
+                        )
+                        candidates.append(candidate)
+                if fallback_reason:
+                    break
+            if fallback_reason or not candidates or monotonic() >= deadline:
+                fallback_reason = fallback_reason or (
+                    "budget" if candidates else "unsupported"
+                )
+                break
+            # Screen all rooms after one quarter. Hold the best four
+            # alternatives for the remaining three quarters of this hour.
+            width = COARSE_WIDTH if offset == 3 else 4
+            paths = []
+            seen = set()
+            for candidate in sorted(candidates, key=lambda p: p.score):
+                settings = tuple(
+                    (
+                        u["mode"],
+                        u["setpoint_c"],
+                        u["fan"],
+                        u.get("quiet"),
+                        u["room_c"],
+                        u["trend"],
+                        u.get("preheat_price"),
+                    )
+                    for u in candidate.frame["units"]
+                )
+                if settings in seen:
+                    continue
+                seen.add(settings)
+                paths.append(candidate)
+                if len(paths) == width:
+                    break
+        if fallback_reason:
+            break
+    else:
+        best = paths[0]
+    count = len(best.power)
+    complete = not any(s.get("ranking_only") for s in window[:count])
+    moves = best.steps[:HORIZON] + best.steps[HORIZON::4]
+    endpoints = best.rooms[:HORIZON] + best.rooms[HORIZON + 3 :: 4]
     index, change = best.steps[0]
     reason = "hold"
     if change:
@@ -389,10 +522,14 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None):
         "index": index,
         "change": change,
         "reason": reason,
-        "steps": [{"index": i, "change": c} for i, c in best.steps],
+        "steps": [{"index": i, "change": c} for i, c in moves],
         "power_w": list(best.power),
-        "rooms_c": list(best.rooms),
+        "rooms_c": list(endpoints),
+        "evaluations": evaluations,
+        "weather_fallback": missing_weather,
+        "horizon_hours": count // 4,
+        **({"horizon_fallback": fallback_reason} if fallback_reason else {}),
         "energy_kwh": sum(best.power) * STEP_HOURS / 1000,
         "cost_eur": best.cost if complete else None,
-        "confidence": best.confidence,
+        "confidence": best.confidence * (0.8 if missing_weather and hours == 24 else 1),
     }

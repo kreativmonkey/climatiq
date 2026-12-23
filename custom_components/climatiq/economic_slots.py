@@ -79,7 +79,16 @@ def _integral(rows, start, end):
     return total, covered
 
 
-def slots(plan, config, now, *, horizon=8, allow_unpriced=False, ac_power_w=None):
+def slots(
+    plan,
+    config,
+    now,
+    *,
+    horizon=8,
+    allow_unpriced=False,
+    ac_power_w=None,
+    interpolate_weather=False,
+):
     """Return up to horizon consecutive complete-price slots; never write devices.
 
     Missing/invalid optional signals degrade independently. A configured price
@@ -125,7 +134,11 @@ def slots(plan, config, now, *, horizon=8, allow_unpriced=False, ac_power_w=None
     )
     # A current observation may fill the hour preceding the first forecast,
     # but must not be extrapolated through later forecast gaps.
-    if current is not None and generated is not None:
+    if (
+        current is not None
+        and generated is not None
+        and (weather or not interpolate_weather)
+    ):
         end = (
             min(generated + timedelta(hours=1), weather[0][0])
             if weather
@@ -167,6 +180,18 @@ def slots(plan, config, now, *, horizon=8, allow_unpriced=False, ac_power_w=None
                 break
             price = None
         temperature, weather_seconds = _integral(weather, start, end)
+        if interpolate_weather and index < 8:
+            for j, (left, right, value) in enumerate(weather):
+                if (
+                    left <= start < right
+                    and j + 1 < len(weather)
+                    and weather[j + 1][0] == right
+                ):
+                    temperature = value + (weather[j + 1][2] - value) * (
+                        (start - left) / (right - left)
+                    )
+                    weather_seconds = end - start
+                    break
         solar, pv_seconds = _integral(production, start, end)
         if index == 0 and surplus is not None:
             # Grid surplus already includes the current split load. Restore it

@@ -1,0 +1,307 @@
+"""Day-ahead MPC and startup history, with synthetic weather and metering."""
+
+from datetime import UTC, datetime
+from time import perf_counter
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from homeassistant.util import dt as dt_util
+
+from custom_components.climatiq import mpc, mpc_forecast as meter
+from custom_components.climatiq.core import mpc_policy as policy, mpc_learning
+from integration_tests.test_economic_slots import NOW, CONFIG, at, plan as context
+from integration_tests.test_mpc_policy import frame, room, steady
+from integration_tests.test_fan_native import fan_plant as fan_plant, refresh
+from integration_tests.test_mpc_live import PLANT, meters
+
+
+def test_day_benchmark():
+    units = [
+        room(
+            entity=f"climate.r{i}",
+            step_c=0.5,
+            options=[{"setpoint_c": 22.5}, {"setpoint_c": 21.5}, {"fan": 20}],
+        )
+        for i in range(5)
+    ]
+    current = frame(*units)
+    current["ts"] = 1800000000
+    model = mpc_learning._new([u["entity"] for u in units])
+    start = perf_counter()
+    result = policy.plan(model, current, [], None)
+    elapsed = perf_counter() - start
+    print("Five rooms", elapsed, result.get("evaluations"))
+    assert len(result["steps"]) == len(result["rooms_c"]) == 30
+    assert result["evaluations"] <= policy.MAX_EVALUATIONS and elapsed < 1
+    trace = mpc._room_plans(current, result)["climate.r0"]
+    assert trace["durations_minutes"] == [15] * 8 + [60] * 22
+    curve = meter.forecast({}, current, result, [])
+    assert curve["sources"] == ["mpc"] * 96 + [None] * 96
+    assert sum(curve["power_w"][:96]) / 4000 == pytest.approx(
+        result["energy_kwh"], abs=0.002
+    )
+
+
+def test_weather_independent_of_tariff():
+    data = context()
+    data["hourly_weather"] = [
+        {"at": at(i * 60), "temperature_c": 8 - 4 * i} for i in range(4)
+    ]
+    window = mpc._price_window(data, CONFIG, NOW, {})
+    assert len(window) == 96
+    assert [s["outdoor_c"] for s in window[:5]] == [8, 7, 6, 5, 4]
+    assert window[12]["outdoor_c"] == -4
+    seen = []
+
+    def record(state, current, actions):
+        seen.append(current["outdoor_c"])
+        return {**steady(state, current, actions), "confidence": 1}
+
+    result = policy.plan({}, frame(room()), window, None, predictor=record)
+    assert seen[-1] == 0 and result["weather_fallback"]
+    assert result["confidence"] < 1 and result["cost_eur"] is None
+    seen.clear()
+    missing = policy.plan({}, frame(room()), [], None, predictor=record)
+    assert seen == [0] * 96 and missing["weather_fallback"]
+    full = policy.plan({}, frame(room()), [window[0]] * 96, None, predictor=record)
+    assert not full["weather_fallback"]
+    assert missing["confidence"] < full["confidence"] < 1
+
+
+@pytest.mark.parametrize(
+    "limit,value", [("MAX_EVALUATIONS", 10), ("BUDGET_SECONDS", 0)]
+)
+def test_budget(limit, value, monkeypatch):
+    monkeypatch.setattr(policy, limit, value)
+    calls = 0
+
+    def counted(*args):
+        nonlocal calls
+        calls += 1
+        return steady(*args)
+
+    result = policy.plan(
+        {}, frame(room(options=[{"fan": 20}])), [], None, predictor=counted
+    )
+    assert calls == result["evaluations"]
+    assert result["horizon_fallback"] == "budget"
+    assert len(result["steps"]) == 8 and result["evaluations"] <= 10
+
+
+def test_partial_coarse_plan_is_discarded(monkeypatch):
+    current = frame(room(options=[{"fan": 20}]))
+    short = policy.plan({}, current, [], None, predictor=steady, hours=2)
+    monkeypatch.setattr(policy, "MAX_EVALUATIONS", short["evaluations"] + 30)
+    result = policy.plan({}, current, [], None, predictor=steady)
+    assert result["horizon_fallback"] == "budget"
+    assert result["evaluations"] == policy.MAX_EVALUATIONS
+    assert result["steps"] == short["steps"] and result["change"] == {"fan": 20}
+    assert result["power_w"] == short["power_w"]
+
+
+def test_day_economics():
+    data = context()
+    data["prices"] = [
+        {
+            "start": at(i * 60),
+            "end": at((i + 1) * 60),
+            "eur_per_kwh": 0.05 if i < 4 else 0.85,
+        }
+        for i in range(24)
+    ]
+    current = frame(room(options=[{"setpoint_c": 22.5}]))
+
+    def thermal(state, f, actions):
+        q = (f["ts"] - 1000) // 900
+        boost = actions[0]["setpoint_c"] > 22
+        warm = f["units"][0]["room_c"] > 22
+        return {
+            "rooms_c": [22.2 if q == 15 and boost or q < 20 and warm else 22],
+            "power_w": 300 + 800 * boost + 3000 * (q == 16 and not warm),
+            "confidence": 1,
+        }
+
+    def solve(enabled):
+        window = mpc._price_window(
+            data, {"price_entity": "sensor.p", "economic_control": enabled}, NOW, {}
+        )
+        return policy.plan({}, current, window, None, predictor=thermal)
+
+    flat, shift = solve(False), solve(True)
+    assert len(flat["steps"]) == 30 and all(not s["change"] for s in flat["steps"])
+    assert shift["steps"][9]["change"] == {"setpoint_c": 22.5}
+    assert min(t[0] for t in shift["rooms_c"]) >= 21 and shift["cost_eur"] is not None
+
+
+def test_night_and_closed_loop():
+    def weather(q):
+        return -10 if 32 <= q % 96 < 56 else 10
+
+    def thermal(state, f, actions):
+        u = actions[0]
+        heat = u["setpoint_c"] - 22
+        loss = 0.26 if f["outdoor_c"] < 0 else 0
+        delta = 0.1 * heat - loss + 0.08 * (22 - u["room_c"])
+        return {
+            "rooms_c": [u["room_c"] + delta],
+            "power_w": 500 + 140 * heat + 500 * max(0, 21.7 - u["room_c"]),
+            "confidence": 0.9,
+        }
+
+    def run(hours):
+        u = room(min_c=21.7, target_c=22, step_c=0.5, device_min_c=22, device_max_c=25)
+        energy = discomfort = 0
+        for q in range(192):
+            u["options"] = [
+                {"setpoint_c": s}
+                for s in (u["setpoint_c"] - 0.5, u["setpoint_c"] + 0.5)
+                if 22 <= s <= 25
+            ]
+            f = frame(u)
+            # With economic control off, the previous 2 h controller held measured weather.
+            window = [
+                {
+                    "price": 0.3,
+                    "solar_kw": 0,
+                    "flat": True,
+                    "outdoor_c": weather(q + i if hours == 24 else q),
+                }
+                for i in range(96)
+            ]
+            result = policy.plan({}, f, window, None, predictor=thermal, hours=hours)
+            if not q and hours == 24:
+                mild = policy.plan({}, f, [window[0]] * 96, None, predictor=thermal)
+                assert all(not s["change"] for s in mild["steps"])
+                assert any(
+                    s["change"].get("setpoint_c", 0) > 22 for s in result["steps"][8:14]
+                )
+            f["outdoor_c"] = weather(q)
+            u.update(result["change"])
+            actual = thermal({}, f, [u])
+            u["room_c"] = actual["rooms_c"][0]
+            discomfort += max(0, 21.7 - u["room_c"], u["room_c"] - 23) / 4
+            energy += actual["power_w"] / 4000
+        return discomfort, energy
+
+    short, long = run(2), run(24)
+    print("48h K.h, kWh", short, long)
+    assert long[0] == 0 < short[0] and long[1] <= short[1]
+
+
+def test_recorder_history(hass):
+    now = 1800000000
+    entity = "sensor.power"
+    states = [
+        SimpleNamespace(
+            last_updated=datetime.fromtimestamp(t, UTC),
+            state="0.45",
+            attributes={"unit_of_measurement": "kW"},
+        )
+        for t in range(now - 3 * 86400, now - 86400 + 1, 300)
+    ]
+    rows = [
+        {"start": t, "end": t + 300, "mean": 450} for t in range(now - 86400, now, 300)
+    ]
+    with (
+        patch(
+            "homeassistant.components.recorder.statistics.statistics_during_period",
+            return_value={entity: rows},
+        ),
+        patch(
+            "homeassistant.components.recorder.history.get_significant_states",
+            return_value={entity: states},
+        ),
+    ):
+        buckets = meter.recorder_quarters(hass, entity, now)
+    assert len(buckets) == 288
+    assert buckets[str(now - 3 * 86400)] == [450 * 900, 900]
+    state = {"quarters": {str(now - 900): [123, 1]}}
+    assert meter.merge_quarters(state, buckets) == 287
+    assert meter.merge_quarters(state, buckets) == 0
+    assert state["quarters"][str(now - 900)] == [123, 1]
+    result = meter.forecast(state, {"ts": now, "power_w": 400}, {}, [])
+    assert result["power_w"][96:] == [450] * 96
+
+
+async def test_seed_once(hass):
+    native = SimpleNamespace(
+        hass=hass,
+        entry=SimpleNamespace(
+            data={"power_sensor": "sensor.p", "units": []}, entry_id="test"
+        ),
+    )
+    control = mpc.PredictiveControl(native)
+    with patch.object(meter, "recorder_quarters", return_value={}) as read:
+        await control.load()
+        with patch(
+            "homeassistant.components.recorder.get_instance", side_effect=KeyError
+        ):
+            await control.seed_profile(None)
+        assert control.history == {}
+        read.assert_not_called()
+        with patch("homeassistant.components.recorder.get_instance", return_value=hass):
+            await control.seed_profile(None)
+        await hass.async_block_till_done()
+        assert control.history == {}
+        for _ in range(2):
+            control.prepare(NOW, None, None, {}, False)
+            await control.publish()
+        read.assert_called_once()
+        assert control.profile_seeded_quarters == 0
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_profile_after_setup(hass, fan_plant):
+    entry, *_ = fan_plant
+    meters(hass)
+    now = int(dt_util.utcnow().timestamp() // 900) * 900
+    rows = [
+        {"start": t, "end": t + 300, "mean": 450}
+        for t in range(now - 3 * 86400, now, 300)
+    ]
+    with (
+        patch.object(hass.config, "components", hass.config.components | {"recorder"}),
+        patch("homeassistant.components.recorder.get_instance", return_value=hass),
+        patch(
+            "homeassistant.components.recorder.statistics.statistics_during_period",
+            return_value={"sensor.mpc_meter": rows},
+        ) as read,
+        patch(
+            "homeassistant.components.recorder.history.get_significant_states",
+            return_value={},
+        ),
+    ):
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        forecast = entry.runtime_data.mpc_forecast
+        assert forecast["profile_seeded_quarters"] == 288
+        assert forecast["sources"][96:] == ["profile"] * 96
+        await refresh(hass, entry)
+        read.assert_called_once()
+
+
+def test_recorder_gaps(hass):
+    now = 1800000000
+    entity = "sensor.meter"
+    readings = [
+        SimpleNamespace(
+            last_updated=datetime.fromtimestamp(now - age, UTC),
+            state="500",
+            attributes={"unit_of_measurement": "W"},
+        )
+        for age in [1800, 900, 600]
+    ]
+    with (
+        patch(
+            "homeassistant.components.recorder.statistics.statistics_during_period",
+            return_value={},
+        ),
+        patch(
+            "homeassistant.components.recorder.history.get_significant_states",
+            return_value={entity: readings},
+        ),
+    ):
+        assert meter.recorder_quarters(hass, entity, now) == {
+            str(now - 900): [150000, 300]
+        }

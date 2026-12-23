@@ -10,6 +10,10 @@ Enable [model predictive control (MPC)](planning.md#predictive-heating-and-load-
 | `power_w` | Up to 48 hours indexed from `start`. Index `i` is the mean electrical power in W over the quarter beginning at `start + i × 900 seconds`. Index 0 averages the time from `generated_at` to the end of the quarter. Missing values are `null`. |
 | `sources` | Parallel list giving the method for each value. |
 
+MPC plans 24 hours using hourly weather, electricity prices, solar surplus and scheduled comfort changes. Only the first move is executed. The first eight steps each last 15 minutes. Each of the next 22 steps holds one setting for an hour. The sensor uses all four quarter-hour power predictions within that hour. If the planning budget runs out, MPC publishes the first two hours for that cycle.
+
+At startup ClimatIQ fills missing meter quarters from up to 14 days of Home Assistant Recorder history in the background. It uses five-minute power means and older state readings where available, converts kW to W and keeps stored and live quarters.
+
 `mpc` uses the active controller's expected whole-system consumption. ClimatIQ weights overlapping MPC intervals by duration. Beyond the MPC horizon, `profile` uses the median measured power for the same local quarter of the day in the preceding 14 days. The estimate prefers workday or weekend records when two matching quarters exist and otherwise pools both day types. A historical quarter needs at least 75% time coverage. Gaps over ten minutes break measurement integration. `mpc+profile` marks a quarter spanning both forecasts. During cold start, `persistence` can carry the fresh meter value to the end of the current quarter. Future quarters without coverage remain empty. The sensor is unavailable if no estimate covers the current quarter.
 
 ## Use the forecast in an EOS load calculation
