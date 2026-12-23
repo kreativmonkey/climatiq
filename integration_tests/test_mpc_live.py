@@ -893,3 +893,30 @@ async def test_private_mpc_margin_stays_local(
     if mode != "shadow":
         assert "preview" in paths
     assert all("mpc_raise_margin_c" not in repr(payload) for _, payload in calls)
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_home_preference_survives_away_clamping(hass, fan_plant):
+    entry, _, _, _ = fan_plant
+    meters(hass)
+    await refresh(hass, entry)
+    mpc = entry.runtime_data.native.mpc
+    (sensor,) = hass.data["climatiq"]
+    mpc.return_bands[CLIMATE] = {
+        "home_min_c": 21.5,
+        "home_max_c": 22.5,
+        "resume_ts": mpc.meter["ts"] + 1800,
+    }
+    p = {
+        "samples": [[0, 20.0]],
+        "mode": "heat",
+        "min_c": 19,
+        "max_c": 21,
+        "setpoint_c": 22,
+    }
+    with patch.object(
+        sensor, "comfort_preference", return_value={"suggested_target_c": 22.3}
+    ):
+        unit = mpc._frame([p])["units"][0]
+    assert unit["target_c"] == 21
+    assert unit["return_band"]["home_target_c"] == 22.3

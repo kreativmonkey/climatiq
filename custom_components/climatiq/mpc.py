@@ -415,13 +415,16 @@ class PredictiveControl:
                     "air_k_h": self.air.get(entity, {}).get("adjustment_k_h", 0),
                     "air_source": self.air.get(entity, {}).get("source_id", ""),
                     "options": [],
-                    **(
-                        {"return_band": self.return_bands[entity]}
-                        if entity in self.return_bands
-                        else {}
-                    ),
                 }
             )
+            if band := self.return_bands.get(entity):
+                home = {"min_c": band["home_min_c"], "max_c": band["home_max_c"]}
+                frame["units"][-1]["return_band"] = {
+                    **band,
+                    "home_target_c": mpc_policy.comfort_target(
+                        home, preferences.get(entity, {})
+                    ),
+                }
         return frame
 
     def _score(self, state, result, now):

@@ -617,3 +617,17 @@ def test_no_extra_step_while_cooling_or_near_target(temp, trend):
         }
 
     assert plan({}, current, [], None, predictor=predictor)["change"] == {}
+
+
+@pytest.mark.parametrize("learned", [None, 22.4])
+def test_home_target_replaces_away_target_at_resume(learned):
+    from custom_components.climatiq.core.mpc_policy import _advance, _Path
+
+    band = {"resume_ts": 2800, "home_min_c": 21, "home_max_c": 23}
+    if learned is not None:
+        band["home_target_c"] = learned
+    unit = room(room_c=21.1, min_c=19, max_c=21.5, target_c=20, return_band=band)
+    path = _Path(frame(unit))
+    for target in [20, learned or 22, learned or 22]:
+        path = _advance(path, (None, {}), steady, {}, slots(0.3)[0], None, False)
+        assert path.frame["units"][0]["target_c"] == target

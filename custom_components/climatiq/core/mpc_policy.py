@@ -181,7 +181,14 @@ def _advance(path, move, predict, state, slot, export, terminal, secondary=0):
         # A long-range recovery can begin inside this two-hour rollout.
         band = u.get("return_band")
         if band and frame["ts"] + 900 >= band["resume_ts"]:
-            u = {**u, "min_c": band["home_min_c"], "max_c": band["home_max_c"]}
+            low, high = band["home_min_c"], band["home_max_c"]
+            u = {
+                **u,
+                "min_c": low,
+                "max_c": high,
+                "target_c": band.get("home_target_c", (low + high) / 2),
+                "return_band": None,
+            }
         delta = t - u["room_c"]
         target = u.get("target_c", (u["min_c"] + u["max_c"]) / 2)
         target = max(u["min_c"], min(target, u["max_c"]))
