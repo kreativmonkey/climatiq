@@ -56,6 +56,7 @@ INTEGRATION = (
     "mpc.py",
     "mpc_forecast.py",
     "fan_levels.py",
+    "quiet.py",
     "fan_control.py",
     "fan_trials.py",
     "metrics.py",
