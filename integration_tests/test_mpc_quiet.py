@@ -7,6 +7,8 @@ from homeassistant.util import dt as dt_util
 
 from integration_tests.test_fan_native import (
     CLIMATE,
+    ROOM,
+    ROOM_ATTRS,
     SWITCH,
     fan_plant as fan_plant,
     observe,
@@ -174,9 +176,37 @@ async def test_review_quiet_cooldown(hass, fan_plant, freezer, warm, delay):
     assert (
         assist["retry_at"] - dt_util.parse_datetime(assist["at"]).timestamp() == delay
     )
+    # Re-entry is bounded during fan hours, even for an ineffective assist.
+    for _ in range(4):
+        await observe(hass, entry, freezer, temperature="22.3")
+    assert writes[1:] == [("turn_on", {"entity_id": SWITCH})]
+    hass.states.async_set(SWITCH, "on")
+    await hass.async_block_till_done()
     for _ in range(6):
         await observe(hass, entry, freezer)
-    assert len(writes) == 1
+    assert len(writes) == 2  # The next daytime assist still has to wait.
+
+
+@pytest.mark.parametrize(
+    "fan_plant", [plant(fan_start_hour=8, fan_end_hour=20)], indirect=True
+)
+@pytest.mark.parametrize("room", ["21.0", "22.3"])
+async def test_review_quiet_at_end_of_fan_hours(hass, fan_plant, freezer, room):
+    entry, writes, _, _ = fan_plant
+    actuator(hass, writes)
+    freezer.move_to(dt_util.now().replace(hour=19, minute=29))
+    hass.states.async_set(ROOM, "21.0", ROOM_ATTRS)
+    hass.states.async_set(SWITCH, "on")
+    await stalled(hass, fan_plant, freezer)
+    assert dt_util.now().strftime("%H:%M") == "19:45"
+    assert writes == [("turn_off", {"entity_id": SWITCH})]
+    hass.states.async_set(SWITCH, "off")
+    await hass.async_block_till_done()
+    for _ in range(4):
+        await observe(hass, entry, freezer, temperature=room)
+    await observe(hass, entry, freezer, temperature="22.3")
+    assert dt_util.now().strftime("%H:%M") == "20:05"
+    assert writes[1:] == [("turn_on", {"entity_id": SWITCH})]
 
 
 @pytest.mark.parametrize(

@@ -164,14 +164,24 @@ class FanControl:
         ):
             return None
         active = quiet.read(self.parent.hass, unit)
-        last = self.parent.data.get("fan_assists", {}).get(entity, {})
-        if last.get("retry_at", 0) > now.timestamp() and (
-            (not active and last.get("from") == "quiet")
-            or (active and _window(self.config, now, 900))
-        ):
-            return None
-        if active is False and not self._settled(entity, now):
-            return None
+        if active and _window(self.config, now, 900):
+            last = self.parent.data.get("fan_assists", {}).get(entity, {})
+            if last.get("retry_at", 0) > now.timestamp():
+                return None
+        if active is False:
+            if not self._settled(entity, now):
+                return None
+            # Limit daytime toggling from the confirmed exit, not the later
+            # assist evaluation. The fan window ends this hold immediately.
+            echo = self.parent.data.get("fan_readback", {}).get(entity, {})
+            if (
+                _window(self.config, now)
+                and echo.get("action") == "quiet_off"
+                and echo.get("result") == "confirmed"
+                and (at := timestamp(echo.get("at"))) is not None
+                and now - at < timedelta(minutes=30)
+            ):
+                return None
         return quiet_step(
             self.parent.hass,
             self.config,

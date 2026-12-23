@@ -986,10 +986,10 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     def _offline_quiet(self, unit):
-        """Defer only an existing device's unchanged label during an outage."""
-        if (
-            not self._existing
-            or unit.get("quiet_control", {}).get("kind") not in quiet.ATTR
+        """Defer validation only for an existing device's unchanged quiet control."""
+        if not self._existing or unit.get("quiet_control", {}).get("kind") not in (
+            *quiet.ATTR,
+            "switch",
         ):
             return False
         state = self.hass.states.get(unit["climate"])
@@ -1222,10 +1222,12 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             elif (temperature := self._suggest_temperature(climate)) is not None:
                 suggestions["temperature"] = temperature
-            control = suggestions.pop("quiet_control", {}) or quiet.suggest(
-                self.hass, climate
+            saved = suggestions.pop("quiet_control", {})
+            control = saved or quiet.suggest(self.hass, climate)
+            # Retained rooms must opt in even if HA submits every suggestion.
+            suggestions["quiet_kind"] = (saved if retained else control).get(
+                "kind", "none"
             )
-            suggestions["quiet_kind"] = control.get("kind", "none")
             for key in ("entity", "label"):
                 if key in control:
                     suggestions["quiet_" + key] = control[key]
