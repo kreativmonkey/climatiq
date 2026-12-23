@@ -1412,6 +1412,8 @@ class NativeControl:
             requested = None if rollbacks else self._requested_step(units)
             if not requested and not rollbacks and not waiting and not continuation:
                 self._economic_offer(units, now)
+            for unit in units:
+                unit.pop("mpc_raise_margin_c", None)
             try:
                 command = await control(
                     self.hass,
@@ -1526,7 +1528,11 @@ class NativeControl:
                     or self.advance_pending
                     or (command and ("hvac_mode" in command or economic))
                 )
-                selection = await self.mpc.decide(units, command, priority)
+                mpc_units = [
+                    {**unit, "mpc_raise_margin_c": profile.get("mpc_raise_margin_c")}
+                    for unit, profile in zip(units, profiles, strict=True)
+                ]
+                selection = await self.mpc.decide(mpc_units, command, priority)
                 if (
                     snapshot != self.snapshot()
                     or not self.running
@@ -1550,6 +1556,8 @@ class NativeControl:
                     else {}
                 )
                 if index is None:
+                    if command:
+                        return
                     if self.entry.data.get(
                         "fan_exploration"
                     ) is True and await self.fan.cycle(
@@ -1572,6 +1580,10 @@ class NativeControl:
                         "before": before,
                         "room_c": profiles[index]["samples"][-1][1],
                     }
+                    if step["action"] == "assist":
+                        step["mpc_target_c"] = self.mpc.reference_frame["units"][index][
+                            "target_c"
+                        ]
                     await self.fan._issue(entity, label, step, now, snapshot)
                     return
                 command = {
@@ -1591,6 +1603,10 @@ class NativeControl:
                     or requested
                     or continuation
                     or any(u.get("economic_step") for u in units)
+                    or (
+                        self.mpc
+                        and self.mpc.diagnostics.get("reason") == "emergency_correction"
+                    )
                 ),
             ):
                 return

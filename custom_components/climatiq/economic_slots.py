@@ -79,7 +79,7 @@ def _integral(rows, start, end):
     return total, covered
 
 
-def slots(plan, config, now, *, horizon=8, allow_unpriced=False):
+def slots(plan, config, now, *, horizon=8, allow_unpriced=False, ac_power_w=None):
     """Return up to horizon consecutive complete-price slots; never write devices.
 
     Missing/invalid optional signals degrade independently. A configured price
@@ -169,7 +169,9 @@ def slots(plan, config, now, *, horizon=8, allow_unpriced=False):
         temperature, weather_seconds = _integral(weather, start, end)
         solar, pv_seconds = _integral(production, start, end)
         if index == 0 and surplus is not None:
-            measured = max(0.0, surplus)
+            # Grid surplus already includes the current split load. Restore it
+            # before comparing against PV minus the non-heating base load.
+            measured = max(0.0, surplus + max(0, _number(ac_power_w) or 0) / 1000)
             solar = min(solar, measured) if pv_seconds else measured
         result.append(
             {

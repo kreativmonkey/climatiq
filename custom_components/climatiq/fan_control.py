@@ -216,8 +216,13 @@ class FanControl:
                             entity, check, trial=step["action"] == "explore"
                         )
                     )
-                    or not _window(
-                        self.config, check, 1800 if step["action"] == "explore" else 900
+                    or (
+                        not quieter
+                        and not _window(
+                            self.config,
+                            check,
+                            1800 if step["action"] == "explore" else 900,
+                        )
                     )
                     or (
                         self._next(entity, target) != original
@@ -341,6 +346,12 @@ class FanControl:
         fresh = entity in parent.allowed and parent._fresh(i)
         room = p["samples"][-1][1] if fresh else None
         explore = owned["action"] == "explore"
+        recovery = owned.get("mpc_target_c")
+        if (
+            type(recovery) not in (int, float)
+            or not p["min_c"] <= recovery <= p["max_c"]
+        ):
+            recovery = p["min_c"]
         returning = (
             age < 0
             or age >= 900
@@ -358,7 +369,7 @@ class FanControl:
             or self._quiet(entity, now)
             or not _window(self.config, now)
             or (explore and summary["phase"] != "probe")
-            or (not explore and fresh and room >= p["min_c"])
+            or (not explore and fresh and room >= recovery)
             or bool(command)
         )
         if not returning:
