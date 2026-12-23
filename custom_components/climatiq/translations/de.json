@@ -55,7 +55,7 @@
       },
       "room": {
         "title": "Innengerät {current} von {total}",
-        "description": "{climate} ({entity_id}) · Wähle einen externen Raumfühler und einen angenehmen Startbereich. Die native Regelung kann beide Grenzen je Tageszeit gemeinsam um bis zu 1,5 K anheben oder 1 K senken. Ohne Raumfühler ist nur die Anzeige verfügbar. Für die Regelung gelten Grenzen zwischen 16 und 28 °C. Auto nutzt die gemeldete Schrittweite. Wähle 1 K, wenn das Gerät halbe Grad rundet.",
+        "description": "{quiet_warning}{climate} ({entity_id}) · Wähle einen externen Raumfühler und einen angenehmen Startbereich. Die native Regelung kann beide Grenzen je Tageszeit gemeinsam um bis zu 1,5 K anheben oder 1 K senken. Ohne Raumfühler ist nur die Anzeige verfügbar. Für die Regelung gelten Grenzen zwischen 16 und 28 °C. Auto nutzt die gemeldete Schrittweite. Wähle 1 K, wenn das Gerät halbe Grad rundet.",
         "data": {
           "temperature": "Raumtemperatursensor (optional)",
           "min_c": "Untere Komforttemperatur (°C)",
@@ -68,12 +68,16 @@
           "setpoint_reduction_c": "Zusätzliche Absenkung des Gerätesollwerts (K, optional)",
           "local_ventilation_flow": "Dezentrale Lüftung · Volumenstrom",
           "local_supply_temperature": "Dezentrale Lüftung · Zuluft",
-          "local_extract_temperature": "Dezentrale Lüftung · Abluft"
+          "local_extract_temperature": "Dezentrale Lüftung · Abluft",
+          "quiet_kind": "Leisebetrieb",
+          "quiet_entity": "Schalter für Leisebetrieb",
+          "quiet_label": "Exakter Name der Voreinstellung oder Lüfterstufe"
         },
         "data_description": {
           "setpoint_margin_c": "0 deaktiviert diese Option. Mit externem Raumfühler darf der Gerätesollwert eines bereits heizenden Geräts um diesen Betrag über der oberen oder unter der unteren Komfortgrenze liegen. Die Raum-Komfortgrenzen ändern sich nicht; Geräteraster und harte Grenzen von 16–30 °C gelten weiterhin. Benötigt ClimatIQ App ≥0.4.0.",
           "setpoint_reduction_c": "Mit externem Raumfühler darf ClimatIQ den Gerätesollwert bis zu diesem Betrag unter die untere Komfortgrenze senken. Für die Absenkung gilt der größere Wert aus den beiden Freigaben. Die Komfortgrenzen bleiben gleich. 0 deaktiviert diese zusätzliche Freigabe. Benötigt ClimatIQ App ≥0.4.0.",
-          "local_ventilation_flow": "Optional je Raumfühler einmal. Für ein dezentrales Gerät mit Zulufttemperatur. Ohne Abluftfühler dient die Raumtemperatur als Näherung."
+          "local_ventilation_flow": "Optional je Raumfühler einmal. Für ein dezentrales Gerät mit Zulufttemperatur. Ohne Abluftfühler dient die Raumtemperatur als Näherung.",
+          "quiet_label": "Bei einem Offline-Gerät bleibt die bisherige Einstellung erhalten. ClimatIQ prüft sie wieder, sobald das Gerät erreichbar ist."
         }
       },
       "reconfigure": {
@@ -149,13 +153,20 @@
         "description": "Alle vorhandenen Raumzuordnungen bleiben erhalten. Shadow berechnet nur Vorschläge. Native steuert die Geräte nach zusätzlicher Bestätigung. Bestehende Handpausen werden nicht aufgehoben. Beim Rückwechsel zu Shadow werden Startfreigaben entfernt. Beim Entzug der Freigabe bleiben automatisch ausgeschaltete Geräte aus. Schalte sie bei Bedarf manuell wieder ein.",
         "data": {
           "mode": "Steuerungsmodus",
-          "automatic_heat": "Automatischer Heizstart (optional)",
           "control_enable": "Freigabesignal für Native (optional)",
           "confirm_mode_change": "Ich bestätige diesen Moduswechsel"
         },
         "data_description": {
-          "automatic_heat": "Bei leerer Auswahl bleiben ausgeschaltete Geräte aus. Nur ausgewählte Geräte dürfen bei länger bestätigtem Heizbedarf von Aus nach Heizen wechseln. Manuelles Ausschalten sperrt den Wiederstart bis zur Rückgabe. Pausierte oder ausgeschlossene Geräte bleiben gesperrt. Benötigt eine unterstützende App-Version.",
-          "control_enable": "Ein ausgewählter Schalter oder Binärsensor muss zur Freigabe und vor jedem Befehl eingeschaltet sein. In Shadow darf er aus sein. Ein gespeichertes Signal bleibt bei Rekonfiguration erhalten. Andere Steuerungen müssen unabhängig davon sicher gesperrt sein."
+          "control_enable": "Ein ausgewählter Schalter oder Binärsensor muss zur Freigabe und vor jedem Befehl eingeschaltet sein. In Shadow darf er aus sein. Leere dieses Feld, um das Signal zu entfernen. Andere Steuerungen müssen unabhängig davon sicher gesperrt sein."
+        }
+      },
+      "native_start": {
+        "title": "Automatischer Heizstart",
+        "data": {
+          "automatic_heat": "Automatischer Heizstart (optional)"
+        },
+        "data_description": {
+          "automatic_heat": "Bei leerer Auswahl bleiben ausgeschaltete Geräte aus. Nur ausgewählte Geräte dürfen bei länger bestätigtem Heizbedarf von Aus nach Heizen wechseln. Manuelles Ausschalten sperrt den Wiederstart bis zur Rückgabe. Pausierte oder ausgeschlossene Geräte bleiben gesperrt. Benötigt eine unterstützende App-Version."
         }
       },
       "learning_options": {
@@ -174,7 +185,7 @@
           "base_load_kw": "Hausgrundlast ohne Heizung (kW, optional)",
           "export_eur_kwh": "Einspeisevergütung (€/kWh, optional)",
           "fixed_eur_kwh": "Fester Stromtarif (€/kWh, optional)",
-          "fan_control": "Lüfter bei ausbleibender Erwärmung höher stellen",
+          "fan_control": "Lüfter und eingerichteten Leisebetrieb regeln",
           "fan_exploration": "Lernversuche der Lüfterregelung erlauben (separate Zustimmung)",
           "fan_max_percent": "Maximale Lüfterleistung (%)",
           "fan_min_percent": "Minimale Lüfterleistung (%)",
@@ -189,7 +200,7 @@
           "base_load_kw": "Hauslast ohne die AC-Heizung von 0 bis 100 kW. Leer lassen, um PV-Überschussprognosen zu deaktivieren.",
           "export_eur_kwh": "Vergütung für eingespeiste PV-Energie von 0 bis 5 €/kWh. Leer lassen, um Einspeiseprognosen zu deaktivieren.",
           "fixed_eur_kwh": "Konstanter Tarif von 0 bis 5 €/kWh. Nur verwenden, wenn kein dynamischer Strompreis konfiguriert ist.",
-          "fan_control": "Erhöht den Lüfter vorübergehend um eine Stufe, wenn der Raum trotz Heizbetrieb zu kalt bleibt. Vor dem Deaktivieren auf die Rückstellung ausstehender Lüfterwerte warten.",
+          "fan_control": "Erhöht den Lüfter vorübergehend um eine Stufe, wenn der Raum trotz Heizbetrieb zu kalt bleibt. Vor dem Deaktivieren auf die Rückstellung ausstehender Lüfterwerte warten. Der Leisebetrieb bleibt aktiv, bis mehr Wärme benötigt wird.",
           "fan_exploration": "Erlaubt separat Lernversuche, begrenzt auf höchstens 5 % geeigneter Laufzeit. Erfordert die Lüfterregelung.",
           "fan_max_percent": "Ganzzahlig 20 bis 100 Prozent, Standard 40.",
           "fan_min_percent": "Ganzzahlig 1 bis 99 Prozent, Standard 20. Muss unter dem Maximum liegen.",
@@ -243,7 +254,8 @@
       "invalid_fan_exploration": "Lüfter-Lernversuche ausdrücklich ein- oder ausschalten.",
       "fan_exploration_requires_control": "Lüfter-Lernversuche erfordern die Lüfterregelung.",
       "invalid_fan_schedule": "Ganzzahlige Lüfterwerte im zulässigen Bereich eingeben; der Start muss vor dem Ende liegen.",
-      "invalid_heated_area": "Gib eine beheizte Fläche von 1 bis 100.000 m² ein."
+      "invalid_heated_area": "Gib eine beheizte Fläche von 1 bis 100.000 m² ein.",
+      "invalid_quiet": "Wähle einen eigenen Schalter oder eine gemeldete Stufe."
     },
     "abort": {
       "duplicate_climate": "Ein Innengerät wurde während der Einrichtung einem anderen ClimatIQ-Eintrag zugeordnet. Starte die Einrichtung erneut.",
@@ -253,7 +265,9 @@
       "invalid_control_grid": "Das Geräteraster ist nicht mehr gültig. Prüfe Grenzen und Schrittweite und starte die Einrichtung erneut. Änderungen wurden nicht gespeichert.",
       "legacy_entry": "Dieser Eintrag gehört zur früheren Geräteintegration. Deaktiviere ihn und füge eine neue ClimatIQ-Anlage hinzu. Die alten Einstellungen bleiben erhalten.",
       "control_release_required": "Bestätige die sichere Ablösung der bisherigen Steuerung beim Neukonfigurieren.",
-      "learning_reconfigure_required": "Öffne die Lernoptionen über die Neukonfiguration einer bestehenden Anlage."
+      "learning_reconfigure_required": "Öffne die Lernoptionen über die Neukonfiguration einer bestehenden Anlage.",
+      "no_units": "Wähle mindestens ein Innengerät aus.",
+      "invalid_quiet": "Prüfe den Schalter oder die Stufe für den Leisebetrieb in den Raumeinstellungen."
     }
   },
   "entity": {
@@ -504,6 +518,14 @@
       "options": {
         "shadow": "Shadow – nur Vorschläge",
         "native": "Native – Geräte steuern"
+      }
+    },
+    "quiet_kind": {
+      "options": {
+        "none": "Keiner",
+        "switch": "Schalter",
+        "preset": "Voreinstellung",
+        "fan_mode": "Lüfterstufe"
       }
     }
   },

@@ -55,7 +55,13 @@ def payload(**changes):
 def test_health(endpoint):
     assert request(endpoint, method="GET", path="/v1/health") == (
         200,
-        {"service": "climatiq", "api": 1, "setpoint_margin": True, "heat_start": True},
+        {
+            "service": "climatiq",
+            "api": 1,
+            "setpoint_margin": True,
+            "heat_start": True,
+            "economic_step": True,
+        },
     )
 
 
@@ -237,7 +243,7 @@ def preview_request(endpoint, units=None, outdoor=5):
 
 
 def test_preview_single_and_stateless(endpoint):
-    expected = (200, {"units": [{"reason": "confirm_step", "setpoint_c": 22.0}]})
+    expected = (200, {"units": [{"reason": "cold_step", "setpoint_c": 23.0}]})
     assert preview_request(endpoint) == expected
     assert preview_request(endpoint) == expected
     status, data = preview_request(
@@ -264,6 +270,7 @@ def test_preview_midpoint_and_no_mutation():
 
 
 def test_preview_matches_original_regulator():
+    from dataclasses import replace
     from datetime import timedelta
     from app.preview import NOW, preview
     from app.room_regulator import (
@@ -275,30 +282,42 @@ def test_preview_matches_original_regulator():
     )
 
     for mode in ("heat", "off"):
-        for samples in ([[0, 19]], [[600, 21], [0, 23]], [[1801, 21]], []):
-            for current in (None, 16, 22, 30):
+        for samples in (
+            [[0, 19]],
+            [[0, 21.5]],
+            [[0, 23]],
+            [[600, 21], [0, 23]],
+            [[1801, 21]],
+            [],
+        ):
+            for current in (None, 16, 21.5, 22, 30):
                 unit = preview_unit(mode=mode, samples=samples, setpoint_c=current)
-                decision, _ = regulate(
-                    RegulatorConfig(),
-                    RoomTarget(22, 20, "heat", "fixed:1"),
-                    RoomInput(
-                        NOW,
-                        tuple(
-                            (NOW - timedelta(seconds=age), temp)
-                            for age, temp in samples
-                        ),
-                        5,
-                        current,
-                        mode == "heat",
-                        None,
-                        (16, 30),
-                        1,
-                        1,
-                        False,
-                        None,
+                cfg = RegulatorConfig()
+                target = RoomTarget(22, 20, "heat", "fixed:1")
+                inp = RoomInput(
+                    NOW,
+                    tuple(
+                        (NOW - timedelta(seconds=age), temp) for age, temp in samples
                     ),
-                    RoomState(),
+                    5,
+                    current,
+                    mode == "heat",
+                    None,
+                    (16, 30),
+                    1,
+                    1,
+                    False,
+                    None,
                 )
+                decision, state = regulate(cfg, target, inp, RoomState())
+                # Only upward votes carry over in the snapshot model. Give the
+                # live controller a second reading after a typical poll interval.
+                if state.pending_direction == "up" and decision.setpoint_c == current:
+                    later = NOW + timedelta(seconds=63)
+                    follow_up = replace(
+                        inp, now=later, temps=(*inp.temps, (later, inp.temps[-1][1]))
+                    )
+                    decision, _ = regulate(cfg, target, follow_up, state)
                 expected = decision.setpoint_c
                 if decision.hvac != "heat" or decision.reason == "stale_sensor":
                     expected = None
@@ -505,7 +524,7 @@ def test_preview_standalone_import(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
-        "units": [{"reason": "confirm_step", "setpoint_c": 22.0}]
+        "units": [{"reason": "cold_step", "setpoint_c": 23.0}]
     }
 
 
@@ -1094,3 +1113,103 @@ def test_fan_docker_sibling_import():
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == server.fan_plan(data)
+
+
+@pytest.mark.parametrize(
+    "room,current,reason,expected",
+    [
+        (18, 21, "cold_step", 22),
+        (20.5, 20.5, "step_up", 21),
+        (23, 21, "confirm_step", 21),
+    ],
+)
+def test_preview_confirmed_increases(endpoint, room, current, reason, expected):
+    unit = preview_unit(max_c=22, setpoint_c=current, samples=[[606, room], [8, room]])
+    assert preview_request(endpoint, [unit]) == (
+        200,
+        {"units": [{"reason": reason, "setpoint_c": expected}]},
+    )
+
+
+@pytest.mark.parametrize("step,current", [(0.1, 21.3), (0.5, 21.5), (1, 22)])
+def test_preview_preserves_grid_setpoint(endpoint, step, current):
+    unit = preview_unit(
+        max_c=22, step_c=step, setpoint_c=current, samples=[[591, 21.6], [4, 21.5]]
+    )
+    assert preview_request(endpoint, [unit])[1]["units"][0]["setpoint_c"] == current
+
+
+@pytest.mark.parametrize("minimum", [16, 18, 20])
+def test_hot_unit_at_minimum_never_switches_off(endpoint, minimum):
+    unit = preview_unit(
+        max_c=22,
+        device_min_c=minimum,
+        setpoint_c=minimum,
+        samples=[[613, 23], [7, 23.2]],
+    )
+    assert preview_request(endpoint, [unit]) == (
+        200,
+        {"units": [{"reason": "hold_far_above", "setpoint_c": minimum}]},
+    )
+    status, data = control_request(endpoint, [dict(unit, blocked=False)])
+    assert status == 200
+    assert data["command"] is None
+
+
+def start_partial_body(sock):
+    sock.sendall(
+        b"POST /v1/assess HTTP/1.1\r\nHost: local\r\n"
+        b"Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{"
+    )
+
+
+def test_partial_body_does_not_block_control(endpoint):
+    with socket.create_connection(endpoint, timeout=3) as slow:
+        start_partial_body(slow)
+        status, data = control_request(endpoint)
+        assert status == 200 and data["command"] is not None
+
+
+def test_body_deadline_despite_trickle(endpoint, monkeypatch):
+    from select import select
+
+    monkeypatch.setattr(server, "TIMEOUT", 0.3)
+    with socket.create_connection(endpoint, timeout=3) as slow:
+        start_partial_body(slow)
+        for delay in [0.04, 0.06, 0.05] * 6:
+            if select([slow], [], [], delay)[0]:
+                break
+            slow.sendall(b" ")
+        else:
+            pytest.fail("Each byte renewed the body timeout")
+        response = http.client.HTTPResponse(slow)
+        response.begin()
+        assert response.status == 408
+
+
+@pytest.mark.parametrize(
+    "partial", [b"GET /v1/health HTTP/1.1", b"GET /v1/health HTTP/1.1\r\nHost: local"]
+)
+def test_request_deadline_despite_header_trickle(endpoint, monkeypatch, partial):
+    from select import select
+
+    monkeypatch.setattr(server, "TIMEOUT", 0.3)
+    with socket.create_connection(endpoint, timeout=3) as slow:
+        slow.sendall(partial)
+        for delay in [0.04, 0.06, 0.05] * 6:
+            if select([slow], [], [], delay)[0]:
+                assert slow.recv(1) == b""
+                break
+            slow.sendall(b" ")
+        else:
+            pytest.fail("Each byte renewed the request timeout")
+
+
+def test_hot_off_grid_unit_holds_device_minimum(endpoint):
+    unit = preview_unit(
+        max_c=22, device_min_c=16.2, setpoint_c=16.3, samples=[[613, 23], [7, 23.2]]
+    )
+    assert preview_request(endpoint, [unit]) == (
+        200,
+        {"units": [{"reason": "hold_far_above", "setpoint_c": 16.2}]},
+    )

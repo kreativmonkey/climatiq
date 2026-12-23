@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from datetime import UTC, datetime
+import logging
 import math
 from statistics import median
 
@@ -11,6 +12,7 @@ QUARTER = 900
 HORIZON = 48 * 4
 HISTORY_SECONDS = 14 * 86400
 MAX_SAMPLE_GAP = 600
+_LOGGER = logging.getLogger(__name__)
 
 
 def _watts(value):
@@ -95,6 +97,41 @@ def _profile(state, start):
 
 def forecast(state, frame, plan, slots):
     """Publish mean W for the remaining current quarter and each following full quarter."""
+    # Validate before integration as well as profile lookup. The next meter
+    # sample may still belong to a damaged bucket restored from storage.
+    sample = state.get("sample")
+    if "sample" in state and not (
+        isinstance(sample, list)
+        and len(sample) == 2
+        and _timestamp(sample[0])
+        and (sample[1] is None or _watts(sample[1]))
+    ):
+        del state["sample"]
+        _LOGGER.warning("Skipping malformed MPC meter sample")
+    if "trim_day" in state and not (
+        type(state["trim_day"]) is int and _timestamp(state["trim_day"] * 86400)
+    ):
+        del state["trim_day"]
+        _LOGGER.warning("Resetting invalid MPC trim_day")
+    if "quarters" in state and not isinstance(state["quarters"], dict):
+        del state["quarters"]
+        _LOGGER.warning("Resetting invalid MPC quarters container")
+    quarters = state.get("quarters", {})
+    for key, bucket in list(quarters.items()):
+        if not (
+            isinstance(key, str)
+            and key.isdecimal()
+            and len(key) <= 10
+            and _timestamp(int(key))
+            and isinstance(bucket, list)
+            and len(bucket) == 2
+            and type(bucket[1]) in (int, float)
+            and 0 < bucket[1] <= QUARTER
+            and type(bucket[0]) in (int, float)
+            and _watts(bucket[0] / bucket[1])
+        ):
+            del quarters[key]
+            _LOGGER.warning("Skipping malformed MPC meter quarter %r", key)
     observe_power(state, frame)
     now = frame.get("ts")
     measured = frame.get("power_w")

@@ -8,8 +8,8 @@ speed). Other equipment changes must call abort; this ledger cannot detect them.
 
 Only positive, same-key report intervals <=75 s earn 5% exploration credit.
 start reserves 900 s, after >=900 s contiguous baseline and sufficient budget.
-There must be no tick between the fan request and confirmed start. The last
-baseline report must be <=75 s old. Its room/power values anchor confirmation;
+There must be no tick between the fan request and confirmed readback. The last
+baseline report must be <=75 s old. Its room/power values anchor the request;
 this short boundary interval is an estimate, not a fresh readback measurement.
 Power is integrated trapezoidally between reports, clipped to exact windows.
 
@@ -225,7 +225,7 @@ def ready(state, key, now):
 
 
 def start(state, key, now):
-    """On confirmed probe fan readback. Raise ValueError without a reservation."""
+    """Reserve at fan request time, including the wait for device readback."""
     if not ready(state, key, now):
         raise ValueError("trial not ready")
     state["reserved_s"] = WINDOW

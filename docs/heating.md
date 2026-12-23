@@ -16,9 +16,9 @@ Home Assistant and the devices must use °C. Each indoor unit needs a single tar
 
 1. Verify that each indoor unit accepts its advertised **0.5 or 1 °C** step. Choose a separate room temperature sensor for each controlled room and use Celsius in Home Assistant.
 2. Open **Settings → Devices & services → ClimatIQ → Reconfigure → Switch control mode only**. Existing room assignments, sensors and comfort bands stay in place.
-3. Choose **Shadow** to test. Under **Automatic heating start**, select only units that may switch from Off to Heat. Leave the list empty for setpoint adjustment only. An optional **Native enable signal** must be on at confirmation and for automatic commands. Use it to coordinate with another controller or maintenance switch.
-4. Disable other controllers and automations that send commands to these units. Choose **Native**, review the device list, start permissions and enable signal, then confirm. ClimatIQ blocks heating if a unit is cooling or has an unknown operating mode. It cannot detect every third-party automation.
-5. Check the first readback. To stop, switch back to **Shadow** before restoring the previous controller. This clears start permissions and leaves the current device settings in place.
+3. Choose **Shadow** to test. An optional **Native enable signal** must be on at confirmation and for automatic commands. Use it to coordinate with another controller or maintenance switch.
+4. Disable other controllers and automations that send commands to these units. Choose **Native**. Under **Automatic heating start**, select only units that may switch from Off to Heat. Leave the list empty for setpoint adjustment only. Review the device list, start permissions and enable signal, then confirm. ClimatIQ blocks heating if a unit is cooling or has an unknown operating mode. It cannot detect every third-party automation.
+5. Check the first readback. To stop, switch back to **Shadow** before restoring the previous controller. Both Shadow and monitoring clear start permissions and leave the current device settings in place. ClimatIQ also clears old permissions when it loads either mode. To allow starts again, use **Switch control mode only** and choose **Native**.
 
 ClimatIQ selects one adjustment per outdoor unit every 15 minutes at most. An automatic start needs at least five minutes of sustained cold without recovery. An explicit cold request supplies the demand directly. If needed, Home Assistant first sets a target near the middle of the comfort band while the unit is off. Only a matching readback and renewed demand permit the second call to switch to Heat. A shared room sensor cannot start another unit while one using that sensor is heating. Devices that cannot confirm a setpoint while off may need a manual start.
 
@@ -30,14 +30,14 @@ Possible or confirmed defrost suspends automatic selection, including early rest
 
 | Reason | Conditions |
 | --- | --- |
-| Persistent overheating | Setpoint reductions take priority. A stop requires at least 30 minutes in Heat, five minutes above the band and a projected overshoot in 30 minutes. Gaps over five minutes interrupt the check. If adaptive limits block a configured reduction, the overshoot must persist for 30 minutes. |
+| Persistent overheating | Setpoint reductions take priority. A stop requires at least 30 minutes in Heat, five minutes above the band and a projected overshoot in 30 minutes. Gaps over five minutes interrupt the check. If adaptive limits block a configured reduction, the overshoot must persist for 30 minutes. Outside the fan hours (08:00 to 20:00 by default), the room must exceed the upper limit by more than 1 °C. Hours of 0–24 disable this night restriction. After a restart, ClimatIQ waits at least two hours before stopping that unit for overheating again. An ignored stop starts the same wait when the unit returns to normal control. Repeated cycles double the wait up to eight hours. It resets after 24 hours without an overheat stop. |
 | Learning trial | Fresh room, outdoor and system power readings, 30 minutes of comparison data, at least 0.6 K of projected reserve in every room and 24 hours since the last automatic stop. Stopping the last heater requires 1 K of reserve, fewer than 24 passive model windows and outdoor air at least 3 K colder than the room. |
 | Lower measured power | At least 30 minutes for each combination, a difference of at least 5% and 20 W, 0.3 K of reserve and two hours since the last automatic stop. The controller checks projected cooling over two hours. |
-| Early restart | At least 15 minutes after a confirmed stop, the temperature is falling, within 0.3 K of the lower limit and expected to reach it within 30 minutes. A trial ending does not itself trigger a restart. |
+| Early restart | At least 15 minutes after an automatic stop, the temperature is falling, within 0.3 K of the lower limit and expected to reach it within 30 minutes. If the room is already below the lower limit and will not reach it within 30 minutes at its current rate, the restart takes priority over a normal correction elsewhere. An unconfirmed restart yields that priority for the next 15-minute slot. A trial ending does not itself trigger a restart. |
 
 The controller compares one change at a time. For each combination and 3 K outdoor temperature band it keeps up to twelve separate ten-minute windows over 14 days. Room mappings, comfort limits, setpoints and fan levels must match. A settings change or a power measurement gap over 75 seconds invalidates the window. Shared power readings cannot establish per-room consumption or prove savings.
 
-Check `selection_proposal`, `last_readback` and `auto_stopped_at` on the comfort sensor. If a change goes unconfirmed or permission is withdrawn after a stop, check **Settings → Repairs** and switch the unit on manually if needed.
+Check `selection_proposal`, `last_readback` and `auto_stopped_at` (the observed automatic stop time) on the comfort sensor. Partial or late device reports, fan reports while off and a Home Assistant restart do not cancel automatic recovery. A manual off takes precedence. If a change goes unconfirmed or permission is withdrawn after a stop, check **Settings → Repairs** and switch the unit on manually if needed.
 
 ## Manual changes and pauses
 
@@ -57,7 +57,9 @@ ClimatIQ requires 15 minutes of stable device settings. With frequent reports, i
 
 ### What happens on restart?
 
-If an indoor unit initially reports no target during setup, ClimatIQ blocks commands to that unit while Home Assistant restores its settings. The previous mode, target and fan setting must match exactly to resume immediately. After a minute of differing reports, the usual manual pause applies. Existing pauses, manual off holds and outstanding commands retain their protections.
+While Home Assistant marks an indoor unit as assumed or restored, the room sensor shows `unverified_device` in `automation_reason`. Control stays blocked and any manual pause remains visible. ClimatIQ waits for a verified report before sending a command or confirming a change. A matching verified report within 90 seconds confirms the command without a manual pause.
+
+If an indoor unit initially reports no target during setup, ClimatIQ blocks commands to that unit while Home Assistant restores its settings. The previous mode, target and fan setting must match exactly to resume immediately. After a minute of differing reports, the usual manual pause applies. Existing pauses, manual off holds and outstanding commands retain their protections. If a stop was pending during downtime, ClimatIQ can mistake a manual off for its own stop. It accepts an off report for up to five minutes after the 90-second readback deadline and treats a later off as manual.
 
 ### What if the room sensor stops reporting?
 

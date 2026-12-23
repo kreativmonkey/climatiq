@@ -13,6 +13,13 @@ STEP = 900
 MAX_GAP = 330
 MAX_SUPPORT = 2048
 RIDGE = 12.0
+# About 1,000 observed quarters of memory. Bound uncertainty at the original
+# ridge prior so rarely excited features cannot acquire an unbounded gain.
+FORGETTING = 0.999
+
+
+class InvalidModel(ValueError):
+    """The stored regression cannot be updated safely."""
 
 
 def _clip(x, lo, hi):
@@ -24,16 +31,35 @@ def _number(x, lo, hi):
 
 
 def _dimension(n):
-    return 6 + 15 * n + n * (n - 1) // 2
+    return 6 + 16 * n + n * (n - 1) // 2
 
 
-def valid_state(state, entities):
+def migrate(state, entities):
+    """Expand only a verified v1 model. Preserve the full learned covariance."""
+    if not state or not valid_state(state, entities, legacy=True):
+        return
+    n = len(entities)
+    size = _dimension(n)
+    for row in state["weights"]:
+        row.extend([0.0] * n)
+    for matrix in [state["covariance"], *state.get("other_covariances", [])]:
+        for row in matrix:
+            row.extend([0.0] * n)
+        for i in range(size - n, size):
+            row = [0.0] * size
+            row[i] = 1 / RIDGE
+            matrix.append(row)
+    reset_pending(state)
+    state["schema"] = 2
+
+
+def valid_state(state, entities, *, legacy=False):
     """Check durable fields before restore. Always discard pending on reload."""
     if state == {}:
         return True
     entities = sorted(entities)
     n = len(entities)
-    size = _dimension(n)
+    size = _dimension(n) - (n if legacy else 0)
 
     def matrix(rows, count, bound):
         return (
@@ -47,9 +73,14 @@ def valid_state(state, entities):
             )
         )
 
+    def covariance(rows):
+        return matrix(rows, size, 1) and all(
+            0 < row[i] <= 1 / RIDGE for i, row in enumerate(rows)
+        )
+
     return (
         isinstance(state, dict)
-        and state.get("schema") == 1
+        and state.get("schema") == (1 if legacy else 2)
         and state.get("entities") == entities
         and type(state.get("samples")) is int
         and state["samples"] >= 0
@@ -60,8 +91,15 @@ def valid_state(state, entities):
             for v in state["target_samples"]
         )
         and matrix(state.get("weights"), n + 1, 100)
-        and matrix(state.get("covariance"), size, 1)
-        and all(0 < row[i] <= 1 / RIDGE for i, row in enumerate(state["covariance"]))
+        and covariance(state.get("covariance"))
+        and (
+            "other_covariances" not in state
+            or (
+                isinstance(state["other_covariances"], list)
+                and len(state["other_covariances"]) == n
+                and all(covariance(rows) for rows in state["other_covariances"])
+            )
+        )
         and isinstance(state.get("support"), dict)
         and len(state["support"]) <= MAX_SUPPORT
         and all(
@@ -86,7 +124,7 @@ def _new(entities):
     for i, row in enumerate(covariance):
         row[i] = 1 / RIDGE
     return dict(
-        schema=1,
+        schema=2,
         entities=entities,
         samples=0,
         target_samples=[0] * (n + 1),
@@ -149,6 +187,12 @@ def _features(frame, actions):
         contexts.append(
             f"{i}/{int(on)}/{int(on - was)}/{round(fan * 10)}/{step:g}/{round(speed * 10)}/{int(outdoor // 5)}"
         )
+        if on and a.get("quiet") is True:
+            contexts[-1] += "/quiet"
+    # Append in canonical entity order, after all pre-existing interactions.
+    x.extend(
+        on * float(a.get("quiet") is True) for on, a in zip(mask, actions, strict=True)
+    )
     if count and not started and metered:
         watts = 0.65 * watts + 0.35 * frame["power_w"]
     prior.append(watts / 1000)
@@ -239,21 +283,42 @@ def predict(state, frame, actions):
     }
 
 
-def _update(state, x, prior, contexts, targets):
-    """Sherman-Morrison rank-one update shared by all response variables."""
-    cov = state["covariance"]
+def _gain(cov, x):
     px = [sumprod(row, x) for row in cov]
-    denominator = 1.0 + sumprod(px, x)
-    if denominator < 1:
-        raise ValueError("Invalid MPC covariance")
+    denominator = FORGETTING + sumprod(px, x)
+    if denominator < FORGETTING:
+        raise InvalidModel("Invalid MPC covariance")
     gain = [v / denominator for v in px]
+    # Scale both axes together to preserve positive definiteness at the cap.
+    scales = []
     for i, row in enumerate(cov):
-        row[:] = [v - gain[i] * w for v, w in zip(row, px, strict=True)]
+        variance = (row[i] - gain[i] * px[i]) / FORGETTING
+        if not variance > 0:
+            raise InvalidModel("Invalid MPC covariance")
+        scales.append(min(1.0, (RIDGE * variance) ** -0.5))
+    for i, row in enumerate(cov):
+        row[:] = [
+            (v - gain[i] * w) / FORGETTING * scales[i] * scale
+            for v, w, scale in zip(row, px, scales, strict=True)
+        ]
+        row[i] = min(row[i], 1 / RIDGE)
+        # Forgetting amplifies roundoff in the antisymmetric part. Both rows
+        # are updated by this point, so restore symmetry for each pair once.
+        for j in range(i):
+            row[j] = cov[j][i] = (row[j] + cov[j][i]) / 2
+    return gain
+
+
+def _update(state, x, prior, contexts, targets):
+    """Split the legacy shared prior before the first target-specific update."""
+    cov = state["covariance"]
+    if "other_covariances" not in state:
+        state["other_covariances"] = [[r.copy() for r in cov] for _ in targets[1:]]
+    covariances = [cov, *state["other_covariances"]]
     for i, row in enumerate(state["weights"]):
-        # Mask missing responses: shared design matrix, zero innovation for
-        # that output. No target is inferred from a carried sensor value.
         if targets[i] is None:
             continue
+        gain = _gain(covariances[i], x)
         state["target_samples"][i] += 1
         error = targets[i] - prior[i] - sumprod(row, x)
         row[:] = [v + error * w for v, w in zip(row, gain, strict=True)]
@@ -282,18 +347,20 @@ def _snapshot(frame):
             and _number(u["room_c"], -20, 60)
             and _number(u["trend"], -3, 3)
             and _number(u["fan"], 0, 100)
+            and type(u.get("quiet", False)) is bool
             and _number(u["reported_ts"], ts - 1800, ts)
         ):
             return None
         units.append(
             {
-                k: u.get(k)
+                k: u.get(k, False) if k == "quiet" else u.get(k)
                 for k in (
                     "temperature",
                     "entity",
                     "mode",
                     "setpoint_c",
                     "fan",
+                    "quiet",
                     "room_c",
                     "trend",
                     "reported_ts",
@@ -311,7 +378,10 @@ def _snapshot(frame):
 
 
 def _signature(units):
-    return [(u["setpoint_c"], u["fan"]) if u["mode"] == "heat" else None for u in units]
+    return [
+        (u["setpoint_c"], u["fan"], u["quiet"]) if u["mode"] == "heat" else None
+        for u in units
+    ]
 
 
 def _finish(state, pending, current, elapsed):
@@ -426,7 +496,13 @@ def observe(state, frame):
     origin = {
         **current,
         "units": [
-            {**u, "mode": v["mode"], "setpoint_c": v["setpoint_c"], "fan": v["fan"]}
+            {
+                **u,
+                "mode": v["mode"],
+                "setpoint_c": v["setpoint_c"],
+                "fan": v["fan"],
+                "quiet": v["quiet"],
+            }
             for u, v in zip(units, previous, strict=True)
         ],
     }

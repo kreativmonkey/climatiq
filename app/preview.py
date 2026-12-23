@@ -128,7 +128,9 @@ def _preview_unit(unit, outdoor):
             fan_policy="fixed:1",
         ),
         inp,
-        RoomState(),
+        # A snapshot cannot accumulate votes. Assume prior agreement only
+        # for increases so reductions retain their usual safeguards.
+        RoomState(pending_direction="up", pending_count=cfg.confirm_evals - 1),
     )
     if (
         decision.reason == "stale_sensor"

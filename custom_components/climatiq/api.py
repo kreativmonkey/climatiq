@@ -97,14 +97,25 @@ async def control(hass, url, payload, *, mode, readback=None):
     except _UnsupportedRequest:
         # Older v1 planners reject unknown fields. Preserve fresh peers and
         # unit indices, but exclude the carried rooms from the fallback plan.
-        units = list(payload["units"])
+        units = [unit.copy() for unit in payload["units"]]
+        strip_economy = False
+        if any("economic_step" in unit for unit in units):
+            # Probe only after rejection. A missing health response must not
+            # prevent the one retry for conventional comfort control.
+            try:
+                health = await _request(hass, url, "health")
+            except BackendError:
+                health = {}
+            strip_economy = health.get("economic_step") is not True
         for i, unit in enumerate(units):
+            if strip_economy:
+                unit.pop("economic_step", None)
             if unit.get("last_known"):
                 excluded.add(i)
-                units[i] = dict(unit, blocked=True)
-                units[i].pop("last_known")
-                units[i].pop("setpoint_margin_c", None)
-        if not excluded:
+                unit["blocked"] = True
+                unit.pop("last_known")
+                unit.pop("setpoint_margin_c", None)
+        if not excluded and not strip_economy:
             raise
         data = await _request(
             hass, url, "control", dict(payload, units=units), headers=headers

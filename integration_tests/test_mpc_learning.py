@@ -174,6 +174,7 @@ def test_replay_actual_sources_no_commands_and_temporal_scoring(tmp_path):
         item.update(
             interval_end_utc=datetime.fromtimestamp(300 * (i + 1), UTC).isoformat(),
             ac_power_w=550,
+            ac_power_w_age_min=4.97,
         )
         rows.append(item)
     with gzip.open(path, "wt") as dest:
@@ -187,9 +188,82 @@ def test_replay_actual_sources_no_commands_and_temporal_scoring(tmp_path):
     assert "pending" not in seed["model"]
     assert "sample" not in seed["forecast"]
     assert seed["forecast"]["quarters"]["0"] == [550 * 900, 900]
+    stale = deepcopy(data)
+    stale[1800]["ac_power_w_age_min"] = 5.03
+    _, masked = prepare(entry, legacy, stale, 0)
+    assert masked["target_samples"] == [2, 1]
+    for flag in ("possible", "active"):
+        interrupted = deepcopy(data)
+        interrupted[1800]["defrost_state"] = flag
+        _, filtered = prepare(entry, legacy, interrupted, 0)
+        assert filtered["samples"] == 1
     invalid = deepcopy(entry)
     invalid["data"]["units"][0]["temperature"] = "sensor.changed"
     with pytest.raises(ValueError):
         prepare(invalid, legacy, data, 0)
     with pytest.raises(ValueError):
         read_rows([path], 2399)
+
+
+def test_masked_room_retains_gain():
+    state = {}
+    for ts in (0, 299, 603, 904):
+        sample = frame(ts)
+        sample["units"][0]["reported_ts"] = 0
+        model.observe(state, sample)
+        if not ts:
+            before = deepcopy(state["covariance"])
+    assert state["target_samples"] == [0, 1, 1]
+    assert state["covariance"] == before
+    assert state["other_covariances"][0] != before
+
+
+def test_stationary_gain_stays_adaptive():
+    state = model._new(["climate.a"])
+    x = [1.0] + [0.0] * (len(state["covariance"]) - 1)
+    for _ in range(2200):
+        model._update(state, x, [0, 0], [], [0.01, 0.5])
+    assert model.valid_state(state, ["climate.a"])
+    assert state["covariance"][0][0] > 0.001
+
+
+def test_year_of_mixed_excitation_preserves_symmetry(monkeypatch):
+    from random import Random
+
+    # Exercise the real update and validation on a small design matrix.
+    monkeypatch.setattr(model, "_dimension", lambda n: 7)
+    entities = ["climate.a"]
+    state = model._new(entities)
+    rng = Random(2)
+    for k in range(50000):
+        x = [1.0, *(rng.uniform(-1, 1) for _ in range(4)), float(k % 997 == 0), 0.0]
+        model._update(state, x, [0, 0], [], [0.01, 0.5])
+        if (k + 1) % 5000 == 0:
+            assert model.valid_state(state, entities)
+            for cov in (state["covariance"], *state["other_covariances"]):
+                assert (
+                    max(
+                        abs(v - cov[j][i])
+                        for i, row in enumerate(cov)
+                        for j, v in enumerate(row)
+                    )
+                    < 1e-9
+                )
+
+
+def test_device_quiet_upgrade_and_missing():
+    entities = ["climate.a", "climate.b"]
+    state = model._new(entities)
+    state["schema"] = 1
+    state["weights"] = [[0.2] * 37 for _ in range(3)]
+    state["covariance"] = [row[:37] for row in state["covariance"][:37]]
+    model.migrate(state, entities)
+    assert model.valid_state(state, entities)
+    assert state["weights"][0] == [0.2] * 37 + [0, 0]
+    for ts in range(0, 901, 300):
+        model.observe(state, frame(ts, quiet=None))
+    assert state["samples"] == 0
+    for ts in range(1200, 2101, 300):
+        model.observe(state, frame(ts, quiet=True))
+    assert state["samples"] == 1
+    assert all(row[-2] and not row[-1] for row in state["weights"])

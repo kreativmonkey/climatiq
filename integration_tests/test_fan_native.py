@@ -344,3 +344,192 @@ async def test_last_known_cannot_start_fan_assistance_or_probe(
     assert writes == []
     assert hass.states.get(ROOM) is original
     assert tuple(entry.runtime_data.samples[CLIMATE]) == samples
+
+
+SWITCH = "switch.synthetic_quiet"
+
+
+def quiet_plant(kind):
+    control = {"kind": kind}
+    attrs = {}
+    if kind == "switch":
+        control["entity"] = SWITCH
+    else:
+        control["label"] = "silent"
+        if kind == "preset":
+            attrs.update(
+                preset_modes=["none", "silent"],
+                preset_mode="none",
+                supported_features=ATTRS["supported_features"]
+                | int(ClimateEntityFeature.PRESET_MODE),
+            )
+        else:
+            attrs["fan_modes"] = [*ATTRS["fan_modes"], "silent"]
+    unit = {
+        "climate": CLIMATE,
+        "temperature": ROOM,
+        "min_c": 21.5,
+        "max_c": 22.5,
+        "quiet_control": control,
+    }
+    return {
+        "attrs": attrs,
+        "config": {"units": [unit], "fan_start_hour": 18, "fan_end_hour": 19},
+    }
+
+
+@pytest.mark.parametrize(
+    "fan_plant",
+    [quiet_plant(k) for k in ("switch", "preset", "fan_mode")],
+    indirect=True,
+)
+async def test_device_quiet_night(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    kind = entry.data["units"][0]["quiet_control"]["kind"]
+
+    async def actuator(call):
+        writes.append((call.service, dict(call.data)))
+
+    for service in ("turn_on", "turn_off"):
+        hass.services.async_register("switch", service, actuator)
+    hass.services.async_register("climate", "set_preset_mode", actuator)
+    hass.states.async_set(SWITCH, "off")
+
+    async def confirm(on):
+        if kind == "switch":
+            assert writes.pop() == (
+                "turn_on" if on else "turn_off",
+                {"entity_id": SWITCH},
+            )
+            hass.states.async_set(SWITCH, "on" if on else "off")
+        else:
+            key = "preset_mode" if kind == "preset" else "fan_mode"
+            label = "silent" if on else "none" if kind == "preset" else "20%"
+            assert writes.pop() == ("set_" + key, {"entity_id": CLIMATE, key: label})
+            hass.states.async_set(
+                CLIMATE, "heat", {**hass.states.get(CLIMATE).attributes, key: label}
+            )
+        await hass.async_block_till_done()
+        data = entry.runtime_data.native.data
+        assert data["fan_readback"][CLIMATE]["result"] == "confirmed"
+        (sensor,) = hass.data["climatiq"]
+        info = hass.states.get(sensor.entity_id).attributes["quiet_control"]
+        assert info["state"] is on
+        assert info["last_decision"] == (
+            "quiet_on_confirmed" if on else "quiet_off_confirmed"
+        )
+        assert not data["paused"] and not data["pending"]
+
+    for _ in range(5):
+        await observe(hass, entry, freezer, temperature="22.2")
+        if writes:
+            break
+    await confirm(True)
+    for _ in range(5):
+        await observe(hass, entry, freezer, temperature="21.8")
+    assert not writes
+    assert any(
+        s.attributes.get("quiet_control", {}).get("state") is True
+        for s in hass.states.async_all("sensor")
+    )
+    for _ in range(6):
+        await observe(hass, entry, freezer)
+        if writes:
+            break
+    await confirm(False)
+    if kind == "switch":
+        hass.states.async_set(SWITCH, "on")
+        await hass.async_block_till_done()
+        assert CLIMATE in entry.runtime_data.native.data["paused"]
+
+
+@pytest.mark.parametrize("fan_plant", [quiet_plant("switch")], indirect=True)
+async def test_device_quiet_unavailable(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    hass.states.async_set(SWITCH, "unavailable")
+    await stalled(hass, fan_plant, freezer)
+    assert not writes
+    assert any(
+        s.attributes.get("quiet_control", {}).get("kind") == "switch"
+        and s.attributes["quiet_control"]["state"] is None
+        for s in hass.states.async_all("sensor")
+    )
+
+
+@pytest.mark.parametrize("fan_plant", [quiet_plant("switch")], indirect=True)
+async def test_device_quiet_gates(hass, fan_plant, freezer):
+    entry, _, _, _ = fan_plant
+    hass.states.async_set(SWITCH, "on")
+    await refresh(hass, entry)
+    fan = entry.runtime_data.native.fan
+    profile = {"mode": "heat", "samples": [[0, 21]], "min_c": 21.5}
+    with patch.object(fan, "_quiet", return_value=True):
+        assert fan._eligible(0, profile, dt_util.utcnow()) == "quiet_feedback"
+    fan.inhibited = True
+    assert fan._eligible(0, profile, dt_util.utcnow()) == "plant_inhibited"
+
+
+@pytest.mark.parametrize(
+    "fan_plant",
+    [
+        {
+            "config": {
+                **quiet_plant("switch")["config"],
+                "native_control": False,
+                "shadow_control": True,
+            }
+        }
+    ],
+    indirect=True,
+)
+async def test_device_quiet_shadow(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    hass.states.async_set(SWITCH, "off")
+    await observe(hass, entry, freezer, temperature="22.2")
+    await observe(hass, entry, freezer, temperature="22.2")
+    assert entry.runtime_data.data[0]["fan_decision"] == {
+        "reason": "shadow",
+        "quiet": True,
+    }
+    assert not writes and hass.states.get(SWITCH).state == "off"
+
+
+@pytest.mark.parametrize("fan_plant", [quiet_plant("fan_mode")], indirect=True)
+async def test_device_quiet_model_fan_anchor(hass, fan_plant, freezer):
+    from custom_components.climatiq import quiet
+
+    entry, _, _, _ = fan_plant
+    await echo(hass, entry, "silent")
+    unit = entry.data["units"][0]
+    assert quiet.fan_label(hass.states.get(CLIMATE), unit, entry.data) == "20%"
+    assert (
+        quiet.fan_label(
+            hass.states.get(CLIMATE), unit, {**entry.data, "fan_min_percent": 40}
+        )
+        == "40%"
+    )
+
+
+@pytest.mark.parametrize(
+    "fan_plant",
+    [{"config": {"units": quiet_plant("switch")["config"]["units"]}}],
+    indirect=True,
+)
+async def test_device_quiet_daytime_assist(hass, fan_plant, freezer):
+    entry, writes, requests, reply = fan_plant
+
+    async def actuator(call):
+        writes.append((call.service, dict(call.data)))
+
+    hass.services.async_register("switch", "turn_off", actuator)
+    hass.states.async_set(SWITCH, "on")
+    reply["value"] = {"action": "hold", "reason": "observing"}
+    await stalled(hass, fan_plant, freezer)
+    assert requests and requests[-1]["assist"] and not writes
+    reply["value"] = {"action": "assist", "reason": "stalled"}
+    await observe(hass, entry, freezer)
+    assert writes == [("turn_off", {"entity_id": SWITCH})]
+    hass.states.async_set(SWITCH, "off")
+    await hass.async_block_till_done()
+    await observe(hass, entry, freezer)
+    assert len(writes) == 1

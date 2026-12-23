@@ -227,3 +227,14 @@ def test_nested_overlaps_reject_all_affected_intervals():
         {"start": at(15), "end": at(20), "eur_per_kwh": 3},
     ]
     assert slots(data, CONFIG, NOW) == []
+
+
+@pytest.mark.parametrize(("power", "expected"), [(730, 0.93), (None, 0.2), (4000, 3)])
+def test_surplus_before_ac_draw(power, expected):
+    data = plan()
+    data.update(
+        current_surplus_kw=0.2, pv_production=[{"at": at(-1), "production_kw": 4}]
+    )
+    result = slots(data, CONFIG, NOW, ac_power_w=power)
+    assert result[0]["solar_kw"] == pytest.approx(expected)
+    assert result[1]["solar_kw"] == pytest.approx(3 * 14 / 15)

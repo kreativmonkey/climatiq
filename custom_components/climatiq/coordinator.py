@@ -22,6 +22,9 @@ from homeassistant.util.unit_conversion import (
 from homeassistant.util import dt as dt_util
 
 from . import DOMAIN
+from .core.mpc_policy import comfort_target
+from .fan_control import quiet_step
+from .fan_levels import quiet_feedback
 from .api import BackendError, assess, check_backend, preview
 from .inference import PlantEstimator
 from .economic import compare
@@ -167,6 +170,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         self.suspect = set()
         self.frozen_at = {}
         self.last_good_room = {}
+        self.last_heater = {}
         self.sibling_evidence = {}
         self.optional_age = entry.data.get("optional_max_age_s", OPTIONAL_MAX_AGE)
         super().__init__(
@@ -318,13 +322,24 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             else None
         )
         device = self.hass.states.get(key)
-        heating = bool(
+        heater = bool(
             device
             and device.state == "heat"
+            and not device.attributes.get("assumed_state")
+            and not device.attributes.get("restored")
             and self.hass.config.units.temperature_unit == UnitOfTemperature.CELSIUS
-            and 0 <= (now - device.last_reported).total_seconds() <= 300
+            and device.last_updated <= now
         )
+        heating = heater and 0 <= (now - device.last_reported).total_seconds() <= 300
         attrs = device.attributes if heating else {}
+        # An on-change reading can veto a hold even when too old to diagnose
+        # a frozen room sensor. Repeating it advances last_reported in place.
+        internal = device.attributes.get("current_temperature") if heater else None
+        prior = self.last_heater.pop(key, None)
+        if type(internal) in (int, float) and math.isfinite(internal):
+            self.last_heater[key] = (device.last_updated, internal)
+        else:
+            internal = None
         quality = self.trackers.setdefault(("room", key), QualityTracker()).observe(
             source,
             now,
@@ -364,12 +379,18 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             self.last_good_room.pop(key, None)
             return
         report = (source.last_reported, source.state)
-        internal = attrs.get("current_temperature")
-        if type(internal) not in (int, float) or not math.isfinite(internal):
-            internal = None
         previous, baseline, veto = self.last_good_room.get(key, (None, None, False))
         if previous != report:
             baseline, veto = None, False
+            # The heater may have changed after the room report but before
+            # this poll. Use the reading in effect at the room report.
+            if (
+                internal is not None
+                and device.last_updated > source.last_reported
+                and prior
+                and prior[0] <= source.last_reported
+            ):
+                baseline = prior[1]
         if baseline is None:
             baseline = internal
         # A rise at the heating unit only vetoes an extension. Never
@@ -749,6 +770,11 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     "setpoint_margin_c", 0
                 )
                 if isinstance(self.native, NativeControl):
+                    if (
+                        self.native.mpc
+                        and result["setpoint_margin_status"] == "within_band"
+                    ):
+                        profile["mpc_raise_margin_c"] = limit
                     # Reserve the gentler step even while its evidence accumulates.
                     self.native.selection.reserve_reduction(
                         entity,
@@ -858,6 +884,10 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 )
             if config.get("fan_control") is True:
                 fan = self.native.fan
+                fan.targets = {
+                    u["climate"]: comfort_target(p, preferences.get(u["climate"], {}))
+                    for u, p in zip(config["units"], profiles, strict=True)
+                }
                 current = dt_util.utcnow()
                 fan.watts = _thermal_reading(
                     self.hass, config.get("power_sensor"), current, "power", 75
@@ -873,8 +903,43 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             decisions = await shadow_assessment(
                 self.hass, config, profiles, payload["outdoor_c"], snapshot
             )
-            for result, decision in zip(results, decisions, strict=True):
+            for unit, profile, result, decision in zip(
+                config["units"], profiles, results, decisions, strict=True
+            ):
                 result.update(decision)
+                if (
+                    unit.get("quiet_control")
+                    and decision["shadow_state"] == "hold"
+                    and self.activity.get("defrost_state") not in ("possible", "active")
+                    and self.activity.get("compressor_state") != "idle"
+                ):
+                    entity = unit["climate"]
+                    sensor = next(
+                        (
+                            s
+                            for s in self.hass.data.get(DOMAIN, ())
+                            if s.coordinator is self and s.climate == entity
+                        ),
+                        None,
+                    )
+                    records = (
+                        sensor.comfort_records
+                        if sensor and sensor.comfort_storage_valid
+                        else None
+                    )
+                    proposal = quiet_step(
+                        self.hass,
+                        config,
+                        unit,
+                        profile,
+                        comfort_target(
+                            profile, sensor.comfort_preference() if sensor else {}
+                        ),
+                        now,
+                        quiet_feedback(self.config_entry, entity, now, records=records),
+                    )
+                    if proposal is not None:
+                        result["fan_decision"] = {"reason": "shadow", "quiet": proposal}
         elif config.get("enable_preview"):
             try:
                 decisions = await preview(
@@ -886,7 +951,12 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                             {
                                 k: v
                                 for k, v in profile.items()
-                                if k not in ("setpoint_margin_c", "last_known")
+                                if k
+                                not in (
+                                    "setpoint_margin_c",
+                                    "last_known",
+                                    "mpc_raise_margin_c",
+                                )
                             }
                             for profile in profiles
                         ],
@@ -927,6 +997,10 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 room["automation_state"], room["pause_until"] = self.native.status(
                     unit["climate"]
                 )
+                if isinstance(
+                    self.native, NativeControl
+                ) and self.native.unverified_device(unit["climate"]):
+                    room["automation_reason"] = "unverified_device"
         if self.planning.configured:
             self.planning.summary["room_decisions"] = [
                 {"unit": i + 1, **room["economic_decision"]}

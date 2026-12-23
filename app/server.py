@@ -1,5 +1,6 @@
 """Stateless internal ClimatIQ HTTP API; Python 3.13+, no HA access."""
 
+import io
 import json
 import math
 import re
@@ -7,7 +8,9 @@ import signal
 import sys
 from collections import Counter
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
+from time import monotonic
 
 if __package__:
     from .defrost import DefrostConfig, defrost_rate_per_run_h
@@ -26,6 +29,7 @@ MAX_BODY = 65536
 MAX_UNITS = 256
 TIMEOUT = 5
 DEFROST = DefrostConfig()
+LOG_LOCK = Lock()
 
 
 def log_line(event, **fields):
@@ -36,13 +40,14 @@ def log_line(event, **fields):
             .isoformat(timespec="seconds")
             .replace("+00:00", "Z")
         )
-        print(
-            stamp,
-            event,
-            *(f"{key}={value}" for key, value in fields.items()),
-            file=sys.stderr,
-            flush=True,
-        )
+        with LOG_LOCK:
+            print(
+                stamp,
+                event,
+                *(f"{key}={value}" for key, value in fields.items()),
+                file=sys.stderr,
+                flush=True,
+            )
     except Exception:
         pass  # A broken log sink must never change an HTTP result.
 
@@ -132,17 +137,37 @@ def assess(data):
     return {"comfort": comfort, "defrost_per_hour": rate}
 
 
+class RequestReader(io.RawIOBase):
+    """Bound all socket reads, including those inside buffered readline()."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.deadline = monotonic() + TIMEOUT
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        self.sock.settimeout(remaining)
+        return self.sock.recv_into(buffer)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
     def setup(self):
-        self.request.settimeout(TIMEOUT)
         super().setup()
+        self.rfile.close()
+        self.rfile = io.BufferedReader(RequestReader(self.request))
 
     def log_message(self, *args):
         pass
 
     def reply(self, status, payload):
+        self.request.settimeout(TIMEOUT)
         body = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
         self.close_connection = True
         self.send_response(status)
@@ -314,6 +339,7 @@ class Handler(BaseHTTPRequestHandler):
                     "api": 1,
                     "setpoint_margin": True,
                     "heat_start": True,
+                    "economic_step": True,
                 },
             )
 
@@ -374,7 +400,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, result)
 
 
-class Server(HTTPServer):
+class Server(ThreadingHTTPServer):
     def server_activate(self):
         super().server_activate()
         log_line("startup", api=1)

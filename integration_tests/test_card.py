@@ -2047,3 +2047,164 @@ def test_forecast_quality_sparse(page, language, title, empty):
     assert "12" in rows.nth(0).inner_text()
     assert "25" in rows.nth(0).inner_text()
     assert empty in rows.nth(1).inner_text()
+
+
+def test_history_card_locale_changes_without_state_change(page):
+    page.clock.set_fixed_time("2026-03-29T00:47:19Z")
+    history_card(page)
+    page.evaluate("""() => {
+      panel.hass = {...hass, language:"en", config:{...hass.config,time_zone:"Europe/Berlin"},
+        locale:{language:"en",time_format:"24",time_zone:"server",number_format:"comma_decimal"}};
+    }""")
+    assert page.locator("nav").get_attribute("aria-label") == "Room"
+    assert "arrow keys" in page.locator("svg").get_attribute("aria-label")
+    assert "04:47" in page.locator("#readout").inner_text()
+    assert "22.2 °C" in page.locator("#readout").inner_text()
+    assert "Shared room sensor" in page.locator("footer").inner_text()
+    page.locator("svg").press("ArrowLeft")
+    assert "01:32" in page.locator("#readout").inner_text()
+    page.evaluate("""() => {
+      panel.hass = {...panel._hass, locale:{language:"en",time_format:"12",time_zone:"local",
+        number_format:"decimal_comma"}};
+    }""")
+    local = page.evaluate("""new Intl.DateTimeFormat("en",{hour:"numeric",minute:"2-digit",
+          hourCycle:"h12"}).format(Date.now()-900000)""")
+    assert local in page.locator("#readout").inner_text()
+    assert "Target 24,0 °C" in page.locator("#readout").inner_text()
+    assert page.evaluate("calls") == []
+
+
+def test_history_card_climate_only(page):
+    history_card(page)
+    page.evaluate("""() => {
+      for (const id of ["sensor.first","sensor.second"]) {
+        const a = {...hass.states[id].attributes, automation_state:"disconnected",native_control:false};
+        delete a.temperature_entity;
+        delete a.mpc_plan;
+        delete a.mpc_decision;
+        hass.states[id]={attributes:a};
+      }
+      panel.hass=hass;
+    }""")
+    assert "filter_entity_id=climate.ac&" in page.evaluate("requests.at(-1)[1]")
+    page.locator("svg").press("ArrowLeft")
+    assert "Soll 24,0 °C · Lüfter 60 %" in page.locator("#readout").inner_text()
+    assert "Gemeinsamer" not in page.locator("footer").inner_text()
+    assert "unvollständig" not in page.locator("footer").inner_text()
+    assert page.evaluate("calls") == []
+
+
+def test_history_card_pause_only_when_paused(page):
+    history_card(page)
+    page.evaluate("""() => {
+      hass.states["sensor.first"]={attributes:{native_control:false,automation_state:"disconnected"}};
+      hass.states["sensor.second"]={attributes:{native_control:true,automation_state:"paused"}};
+      panel.hass=hass;
+    }""")
+    assert "Pause" not in page.locator("[data-room='0']").inner_text()
+    assert "Pause" in page.locator("[data-room='1']").inner_text()
+
+
+def test_history_card_fahrenheit_and_midpoint(page):
+    history_card(page)
+    page.evaluate("""() => {
+      hass.states["sensor.first"]={attributes:{temperature_entity:"sensor.temp",climate_entity:"climate.ac",
+        min_c:20,max_c:22,automation_state:"disconnected"}};
+      hass.states["sensor.temp"]={state:"69.7",attributes:{unit_of_measurement:"°F"}};
+      hass.states["climate.ac"]={state:"heat",attributes:{temperature:72,unit_of_measurement:"°F"}};
+      hass.callApi=async()=>[];
+      panel.setConfig({rooms:[{name:"EG",entity:"sensor.first"}],outdoor:"sensor.temp"});
+      panel.hass=hass;
+    }""")
+    assert "69,7 °F" in page.locator(".metrics").inner_text()
+    room = page.locator("[data-room='0']")
+    assert "72,0 °F" in room.inner_text()
+    assert room.locator(".alert").count() == 0
+    assert "68,0–71,6 °F" in page.locator("#range").inner_text()
+    assert "69,7 °F" in page.locator("svg").text_content()
+    # Band 68–71.6 gives padded limits 67.5 and 72.0.
+    assert "69,75" in page.locator("svg").text_content()
+
+
+@pytest.mark.parametrize("check", ["time", "tick"])
+def test_history_card_server_time_and_mid_tick(page, check):
+    page.clock.set_fixed_time("2026-03-29T00:47:19Z")
+    history_card(page)
+    page.evaluate("""() => {
+      hass.config.time_zone="Asia/Kathmandu";
+      hass.states["sensor.first"]={attributes:{...hass.states["sensor.first"].attributes,
+        max_c:22.7,mpc_decision:{status:"fallback"}}};
+      panel.hass=hass;
+    }""")
+    page.locator("svg").press("ArrowLeft")
+    if check == "time":
+        expected = page.evaluate("""new Intl.DateTimeFormat("de", {hour:"numeric", minute:"2-digit",
+            hourCycle:"h23", timeZone:"Asia/Kathmandu"}).format(Date.now()-900000)""")
+        assert page.locator("#readout").inner_text().startswith(expected)
+        return
+    # The padded axis runs from 19.5 to 23.0.
+    assert "21,25" in page.locator("svg").text_content()
+
+
+@pytest.mark.parametrize(
+    ("language", "label", "current", "past"),
+    [
+        ("en", "Device reading", "21.4 °C", "19.6 °C"),
+        ("de", "Gerätefühler", "21,4 °C", "19,6 °C"),
+    ],
+)
+def test_history_card_device_temperature_without_room_sensor(
+    page, language, label, current, past
+):
+    history_card(page)
+    page.evaluate(
+        """language => {
+      const now = Date.now(), iso = seconds => new Date(now - seconds * 1000).toISOString();
+      const climate = {...hass.states["climate.ac"], state:"off", last_updated:iso(587),
+        attributes:{temperature:23, current_temperature:21.4, temperature_unit:"°C"}};
+      hass.states["climate.ac"] = climate;
+      hass.states["sensor.first"] = {attributes:{climate_entity:"climate.ac",
+        temperature_entity:null, min_c:20, max_c:22, automation_state:"disconnected"}};
+      hass.callApi = async (method,url) => {
+        requests.push([method,url]);
+        return [[{...climate,state:"heat",last_updated:iso(3617),
+          attributes:{temperature:24,current_temperature:19.6,fan_mode:"60%"}}, climate]];
+      };
+      panel.hass = {...hass,language};
+    }""",
+        language,
+    )
+    room = page.locator("[data-room='0']")
+    assert current in room.inner_text()
+    assert label in room.inner_text()
+    assert room.locator(".alert").count() == 0
+    svg = page.locator("svg")
+    assert label in svg.get_attribute("aria-label")
+    assert label in svg.text_content()
+    assert svg.locator("path[data-series='temp']").count() == 1
+    svg.press("ArrowLeft")
+    assert f"{label} {past}" in page.locator("#readout").inner_text()
+    page.evaluate("""() => {
+      const climate = hass.states["climate.ac"];
+      hass.states["climate.ac"] = {...climate,last_updated:new Date().toISOString(),
+        attributes:{...climate.attributes,current_temperature:22.3}};
+      panel.hass = {...panel._hass,states:hass.states};
+    }""")
+    assert room.locator(".alert").count() == 1
+    assert page.evaluate("calls") == []
+
+
+@pytest.mark.parametrize(
+    ("unit", "value", "expected"),
+    [("W", "1403.2", "1.403 W"), ("kW", "1.4032", "1,40 kW")],
+)
+def test_history_card_power_precision(page, unit, value, expected):
+    history_card(page)
+    page.evaluate(
+        """([unit,value]) => {
+      hass.states["sensor.power"] = {state:value,attributes:{unit_of_measurement:unit}};
+      panel.setConfig({...panel.config,power:"sensor.power"});
+    }""",
+        [unit, value],
+    )
+    assert page.locator(".metrics strong").first.inner_text() == expected

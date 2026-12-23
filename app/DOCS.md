@@ -32,6 +32,8 @@ The optional HTTP headers `X-ClimatIQ-Mode` and `X-ClimatIQ-Readback` carry diag
 
 ## HTTP API v1
 
+The server allows five seconds to read the entire request, including headers and body.
+
 ### Health and comfort assessment
 
 `GET /v1/health` reports the service and API version. `POST /v1/assess` returns comfort assessments and estimated defrosts per compressor operating hour. Temperatures are in °C. Use `null` for missing measurements.
@@ -50,7 +52,9 @@ Comfort values are `below`, `within`, `above`, or `unknown`. The defrost estimat
 
 ### Heating preview
 
-`POST /v1/preview` calculates one stateless regulator preview per indoor unit. Sample ages are relative seconds. Responses preserve unit order and include `reason` and `setpoint_c` or `null`. Mode `other` blocks heating proposals for the whole system.
+`POST /v1/preview` calculates one stateless regulator preview per indoor unit. Sample ages are relative seconds. Responses preserve unit order and include `reason` and `setpoint_c` or `null`. Mode `other` blocks heating proposals for the whole system. The preview assumes a previous vote for an increase. A hot room already at the minimum keeps its setpoint. If the reported value there is off the device grid, the preview uses the lowest valid device setting. The planner never switches a unit off.
+
+The preview can reduce the setpoint by up to 2 K when both the current temperature and the 10-minute prediction are at least 1.5 K above the band midpoint. The 15-minute trend must be rising. To check for sustained warmth, the regulator takes the median of readings from the last 10 minutes and one reading 10–15 minutes old. That median must also be at least 1.5 K above the midpoint.
 
 ```json
 {"outdoor_c":4,"units":[{"mode":"heat","min_c":21,"max_c":23,"setpoint_c":22,"device_min_c":16,"device_max_c":30,"step_c":0.5,"samples":[[300,20.5],[0,20.4]]}]}
@@ -70,7 +74,7 @@ When health advertises `heat_start: true`, the caller may set `allow_heat_start:
 
 `POST /v1/economy` compares equivalent heating now and at first predicted demand. The adapter sends up to eight 15-minute slots, export compensation and anonymous room readings, forecast temperatures, electrical load and cooling rates. No entity IDs leave HA. Decisions include estimated costs in EUR, signed electrical energy difference in kWh and a reason. The model uses a bounded temperature-lift approximation and a retention factor derived from room cooling. A 1 kW normalized calculation can never authorize an advance.
 
-`POST /v1/control` accepts an optional `economic_step` of `advance` or `return` after adapter checks. It independently verifies the half-degree step, operating mode, samples and limits. It handles regular commands and safety rollback first. Only the HA adapter can relay a step and verify its ownership and readback. The app log distinguishes comparisons, proposals and readbacks.
+When health advertises `economic_step: true`, `POST /v1/control` accepts an optional `economic_step` of `advance` or `return` after adapter checks. If an older planner rejects the request and does not advertise this capability, HA retries once without economic steps so comfort control can continue. It independently verifies the half-degree step, operating mode, samples and limits. It handles regular commands and safety rollback first. Only the HA adapter can relay a step and verify its ownership and readback. The app log distinguishes comparisons, proposals and readbacks.
 
 ## Fan decisions
 

@@ -5,18 +5,55 @@ from datetime import UTC, datetime
 import logging
 from math import isfinite
 from pathlib import Path
+from statistics import mean
 
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from . import DOMAIN, fan_trials, mpc_forecast
+from . import DOMAIN, fan_trials, mpc_forecast, quiet
+from .comfort import BUCKET_HOURS
 from .core import mpc_learning, mpc_policy, response_score
 from .economic_slots import slots
-from .fan_control import _evidence, _modes, _window
+from .fan_control import _modes, _trend
 from .fan_levels import _percent
 from .learning import _read_seed
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _price_window(raw, config, now, meter):
+    fixed = config.get("fixed_eur_kwh")
+    if type(fixed) not in (int, float) or not 0 <= fixed <= 5:
+        fixed = None
+    variable = any(
+        config.get(key)
+        for key in ("price_entity", "pv_entity", "pv_tomorrow_entity", "surplus_entity")
+    )
+    enabled = config.get("economic_control") is True
+    window = slots(
+        raw,
+        {**config, "fixed_eur_kwh": fixed},
+        now,
+        ac_power_w=meter.get("power_w") if meter.get("power_fresh") else None,
+        allow_unpriced=enabled and variable and not config.get("price_entity"),
+    )
+    if variable and not enabled:
+        # A single ranking price gives no incentive to shift load or chase PV.
+        price = mean(s["price"] for s in window) if window else fixed
+        if price is None:
+            return []
+        return [
+            {"price": price, "solar_kw": 0, "flat": True, "ranking_only": True}
+            for _ in range(mpc_policy.HORIZON)
+        ]
+    for slot in window:
+        if not variable:
+            slot["flat"] = True
+        if not enabled:
+            slot["outdoor_c"] = None
+        if slot["price"] is None:
+            slot.update(price=mpc_policy.NOMINAL_EUR_KWH, ranking_only=True)
+    return window
 
 
 def mpc_store(hass, entry_id):
@@ -38,14 +75,6 @@ def _verified(state):
     )
 
 
-def _trend(samples):
-    age, value = samples[-1]
-    for earlier, before in samples:
-        if 60 <= earlier - age <= 900:
-            return max(-1.5, min(1.5, (value - before) * 900 / (earlier - age)))
-    return 0.0
-
-
 def _level(label):
     pct = _percent(label)
     return int(pct) if pct and int(pct) == pct else 0
@@ -54,27 +83,25 @@ def _level(label):
 def _fan_choices(native, i, p, u, now):
     entity = u["entity"]
     fan = native.fan
-    if (
-        fan.config.get("fan_control") is not True
-        or not u["fan"]
-        or not _window(fan.config, now, 900)
-        or fan.inhibited
-    ):
+    if fan.config.get("fan_control") is not True or not u["fan"] or fan.inhibited:
         return {}
     current = native.data["observed"][entity][2]
     choices = {}
-    if (
-        u["room_c"] < u["min_c"]
-        and fan._eligible(i, p, now) == "observing"
-        and _evidence(p, False)
+    if u["room_c"] < u["target_c"] and fan._eligible(i, p, now) in (
+        "stabilizing",
+        "observing",
     ):
         target = fan._next(entity, current)
         last = native.data.get("fan_assists", {}).get(entity, {})
         if target and _level(target) and now.timestamp() >= last.get("retry_at", 0):
             key = fan._trial_key(entity, current, target, p)
+            # Trial metering expires after 75 s, earlier than the MPC meter.
+            # Still honor negative evidence throughout the five-minute window.
+            if key is None and fan.outdoor is not None:
+                key = f"{entity}:{current}>{target}:{int(fan.outdoor // 5)}:{p['setpoint_c']:g}"
             if fan_trials.status(fan.ledger, key)["last_result"] != "negative":
                 choices[_level(target)] = target
-    if u["room_c"] >= (u["min_c"] + u["max_c"]) / 2 and u["room_c"] <= u["max_c"] + 0.3:
+    if u["target_c"] <= u["room_c"] <= u["max_c"] + 0.3:
         for label in _modes(native.hass.states.get(entity)) or ():
             if _level(label) and fan._next(entity, label) == current:
                 choices[_level(label)] = label
@@ -89,7 +116,7 @@ def _options(native, i, p, u, now, command):
         or not u["fresh"]
         or not native._fresh(i)
         or not native._unused_report(i)
-        or (command and (command["index"] != i or "hvac_mode" in command))
+        or (command and "hvac_mode" in command)
     ):
         return {}
     low, high, room = u["min_c"], u["max_c"], u["room_c"]
@@ -103,12 +130,20 @@ def _options(native, i, p, u, now, command):
     # Use two real reports before adding any discretion beyond the normal relay.
     if not any(60 <= age - p["samples"][-1][0] <= 900 for age, _ in p["samples"]):
         return {}
-    if command:
+    if command and command["index"] == i:
         u["options"].append({"setpoint_c": command["to_c"]})
-    elif low <= room <= high:
-        # Keep a comfort reserve. Never increase above the band or lower
-        # through it. A high heating target may unwind one step at a time.
-        middle = (low + high) / 2
+    if low <= room <= high:
+        # Only the guard's narrowed raise limit can compensate a warm head.
+        # Economic preheating at the comfort target stays inside the band.
+        middle = u["target_c"]
+        margin = p.get("mpc_raise_margin_c")
+        if (
+            type(margin) not in (int, float)
+            or not 0 < margin <= 3
+            or margin % 0.5
+            or room >= middle
+        ):
+            margin = 0
         if (
             room >= middle
             and room + u["trend"] >= middle
@@ -117,13 +152,15 @@ def _options(native, i, p, u, now, command):
             u["options"].append({"setpoint_c": target - step})
         if (
             room < middle
-            and target + step <= min(high, p["device_max_c"])
-            and (
-                room + u["trend"] <= low
-                or native.entry.data.get("economic_control") is True
-            )
-        ):
+            or (room == middle and native.entry.data.get("economic_control") is True)
+        ) and target + step <= min(high + margin, p["device_max_c"], 30):
             u["options"].append({"setpoint_c": target + step})
+    if "quiet" in u:
+        option = native.fan.quiet_option(i, p, u["target_c"], now)
+        if option is not None:
+            u["options"].append({"quiet": option})
+        if u["quiet"] is not False:
+            return {}
     labels = _fan_choices(native, i, p, u, now)
     u["options"].extend({"fan": v} for v in labels)
     return labels
@@ -154,7 +191,11 @@ def _room_plans(frame, plan):
             trace = traces[unit["entity"]]
             trace["room_c"].append(temp)
             trace["setpoint_c"].append(unit["setpoint_c"])
-            trace["fan_percent"].append(unit["fan"] or None)
+            trace["fan_percent"].append(
+                None if unit.get("quiet") else unit["fan"] or None
+            )
+            if "quiet" in unit:
+                trace.setdefault("quiet", []).append(unit["quiet"])
             trace["mode"].append(unit["mode"])
     return traces
 
@@ -177,9 +218,25 @@ class PredictiveControl:
         self.rollout = None
         self.diagnostics = {"status": "starting"}
         self.loaded = False
+        self.model_reset = False
+        self.deviations = {}
+        self.preheats = {}
+        self.preferences = {}
         self.checkpoint = 0
         self.inputs = None
         self.reference_frame = None
+
+    async def _reset_invalid(self, payload):
+        backup = Store(
+            self.hass, 1, self.store.key + ".invalid", private=True, atomic_writes=True
+        )
+        await backup.async_save(deepcopy(payload))
+        _LOGGER.warning("Saved invalid MPC state to %s and reset the model", backup.key)
+        self.model = {}
+        self.imported = 0
+        self.model_reset = True
+        self.diagnostics["model_reset"] = "model_reset_invalid_state"
+        self.checkpoint = 0
 
     async def load(self):
         try:
@@ -193,15 +250,19 @@ class PredictiveControl:
                 )
                 saved = await self.hass.async_add_executor_job(_read_seed, path)
             if saved is not None:
-                if saved["sources"] != sources(self.config):
+                if not isinstance(saved, dict) or "sources" not in saved:
+                    await self._reset_invalid(saved)
+                elif saved["sources"] != sources(self.config):
                     _LOGGER.warning(
                         "ClimatIQ MPC sensor mapping changed, starting a new model"
                     )
                 else:
+                    mpc_learning.migrate(saved.get("model"), self.native.devices)
                     if not mpc_learning.valid_state(
-                        saved["model"], self.native.devices
+                        saved.get("model"), self.native.devices
                     ):
-                        raise ValueError("Invalid MPC model")
+                        await self._reset_invalid(saved)
+                        saved = {**saved, "model": {}, "imported": 0}
                     self.model = saved["model"]
                     self.imported = (
                         self.model.get("samples", 0)
@@ -284,19 +345,43 @@ class PredictiveControl:
     async def publish(self, plan=None, window=None):
         """Keep metering independent from command eligibility and model health."""
         try:
+            history = deepcopy(self.history)
             self.forecast = await self.hass.async_add_executor_job(
                 mpc_forecast.forecast,
-                self.history,
+                history,
                 self.meter,
                 plan or {},
                 window or [],
             )
+            self.history = history
         except Exception:
             self.forecast = {}
-            self.history = {}
-            _LOGGER.exception("Discarding invalid MPC meter profile")
+            self.history.pop("sample", None)
+            _LOGGER.exception("Skipping invalid MPC meter sample")
         if self.meter["ts"] - self.checkpoint >= 300:
             await self.save()
+
+    def _preference(self, sensor, profile, local):
+        if sensor is None:
+            return {}
+        # Feedback publication replaces the list, including on removal. Keeping
+        # its reference makes the common unchanged comparison constant time.
+        key = (
+            sensor.comfort_records,
+            len(sensor.comfort_records),
+            sensor.comfort_storage_valid,
+            sensor.unit["min_c"],
+            sensor.unit["max_c"],
+            profile["min_c"],
+            profile["max_c"],
+            local.date(),
+            local.hour // BUCKET_HOURS,
+        )
+        cached = self.preferences.get(sensor.climate)
+        if cached is None or cached[0] != key:
+            cached = key, sensor.comfort_preference()
+            self.preferences[sensor.climate] = cached
+        return cached[1]
 
     def _frame(self, units):
         _, outdoor, _, defrost = self.inputs
@@ -310,8 +395,15 @@ class PredictiveControl:
             )
             return None
         frame = {**self.meter, "outdoor_c": outdoor, "units": []}
+        local = dt_util.now()
+        sensors = {
+            sensor.climate: sensor
+            for sensor in self.hass.data.get(DOMAIN, ())
+            if sensor.coordinator.config_entry is self.native.entry
+        }
         for i, p in enumerate(units):
             entity = self.native.devices[i]
+            preference = self._preference(sensors.get(entity), p, local)
             device = self.hass.states.get(entity)
             sensor = self.hass.states.get(self.native.units[i]["temperature"])
             samples = p["samples"]
@@ -341,21 +433,30 @@ class PredictiveControl:
                     "room_c": samples[-1][1],
                     "min_c": p["min_c"],
                     "max_c": p["max_c"],
+                    "target_c": mpc_policy.comfort_target(p, preference),
                     "setpoint_c": p["setpoint_c"],
-                    "fan": _level(device.attributes.get("fan_mode")),
+                    "fan": _level(
+                        quiet.fan_label(device, self.native.units[i], self.config)
+                    ),
+                    **(
+                        {"quiet": quiet.read(self.hass, self.native.units[i])}
+                        if self.native.units[i].get("quiet_control")
+                        else {}
+                    ),
                     "trend": _trend(samples),
                     "reported_ts": sensor.last_reported.timestamp(),
                     "fresh": samples[-1][0] <= 300,
                     "air_k_h": self.air.get(entity, {}).get("adjustment_k_h", 0),
                     "air_source": self.air.get(entity, {}).get("source_id", ""),
                     "options": [],
-                    **(
-                        {"return_band": self.return_bands[entity]}
-                        if entity in self.return_bands
-                        else {}
-                    ),
                 }
             )
+            if band := self.return_bands.get(entity):
+                home = {"min_c": band["home_min_c"], "max_c": band["home_max_c"]}
+                frame["units"][-1]["return_band"] = {
+                    **band,
+                    "home_target_c": mpc_policy.comfort_target(home, preference),
+                }
         return frame
 
     def _score(self, state, result, now):
@@ -374,16 +475,52 @@ class PredictiveControl:
             _LOGGER.exception("Discarding invalid response diagnostics")
 
     def _compute(self, frame, window, eligible):
-        result = mpc_learning.observe(self.model, frame)
-        self._score(self.responses, result, frame["ts"])
+        # Stop-time saves can read the last committed snapshot throughout.
+        model = deepcopy(self.model)
+        if not mpc_learning.valid_state(model, self.native.devices):
+            raise mpc_learning.InvalidModel("Invalid MPC model")
+        result = mpc_learning.observe(model, frame)
         plan = (
-            mpc_policy.plan(
-                self.model, frame, window, self.config.get("export_eur_kwh")
-            )
+            mpc_policy.plan(model, frame, window, self.config.get("export_eur_kwh"))
             if eligible
             else {}
         )
-        return plan
+        return model, result, plan
+
+    def _track_deviations(self, units, now):
+        """Only observed recovery clears the original prediction deadline."""
+        for entity, unit in zip(self.native.devices, units, strict=True):
+            if not unit["samples"]:
+                continue
+            age, temp = unit["samples"][-1]
+            if unit["min_c"] <= temp <= unit["max_c"]:
+                self.deviations.pop(entity, None)
+                continue
+            stamp = now - age
+            record = self.deviations.setdefault(entity, {"cold_s": 0})
+            if "below_since" in record:
+                record["cold_s"] += max(0, stamp - record.pop("below_since"))
+            if temp < unit["min_c"]:
+                record["below_since"] = stamp
+
+    def _confirmed_preheat(self, room, now):
+        """Carry a cheap step into replans only after an echo and a measured rise."""
+        entity = room["entity"]
+        step = self.preheats.get(entity)
+        if not step:
+            return
+        age = now - step["ts"]
+        if age >= 7200 or room["room_c"] < room["min_c"] or room["mode"] != "heat":
+            del self.preheats[entity]
+            return
+        if (
+            age <= 900
+            and room["setpoint_c"] == step["setpoint"]
+            and room["room_c"] > max(step["start"], room["target_c"])
+        ):
+            step["confirmed"] = True
+        if step.get("confirmed"):
+            room["preheat_price"] = step["price"]
 
     async def decide(self, units, command, priority):
         """Return (index, change, fan label) or None for native fallback."""
@@ -397,27 +534,36 @@ class PredictiveControl:
             "samples": self.model.get("samples", 0),
         }
         try:
+            self._track_deviations(units, now.timestamp())
             frame = self._frame(units)
             self.reference_frame = frame
             labels = {}
-            window = (
-                slots(raw, self.config, now)
-                if self.config.get("economic_control") is True
-                else []
-            )
+            window = _price_window(raw, self.config, now, self.meter)
             if not frame:
                 mpc_learning.reset_pending(self.model)
                 plan = {}
             else:
+                if window and not window[0].get("flat"):
+                    for room in frame["units"]:
+                        self._confirmed_preheat(room, frame["ts"])
                 if not priority and frame["power_fresh"]:
                     for i, (p, u) in enumerate(zip(units, frame["units"], strict=True)):
                         labels[i] = _options(self.native, i, p, u, now, command)
-                plan = await self.hass.async_add_executor_job(
-                    self._compute,
-                    frame,
-                    window,
-                    not priority and frame["power_w"] is not None,
-                )
+                try:
+                    self.model, result, plan = await self.hass.async_add_executor_job(
+                        self._compute,
+                        frame,
+                        window,
+                        not priority and frame["power_w"] is not None,
+                    )
+                except mpc_learning.InvalidModel:
+                    await self._reset_invalid(
+                        {"model": self.model, "sources": sources(self.config)}
+                    )
+                    self.diagnostics["reason"] = "model_reset_invalid_state"
+                    await self.publish()
+                    return None
+                self._score(self.responses, result, frame["ts"])
                 if priority:
                     self.diagnostics["reason"] = "native_priority"
                 elif frame["power_w"] is None:
@@ -425,6 +571,7 @@ class PredictiveControl:
                         input_issue="power",
                         input_entity=self.config.get("power_sensor"),
                     )
+            overrode = None
             if plan:
                 i, change = plan["index"], plan["change"]
                 if not (
@@ -434,15 +581,40 @@ class PredictiveControl:
                         and 0 <= i < len(units)
                         and change in frame["units"][i]["options"]
                         and all(
-                            type(v) in (float, int) and isfinite(v)
-                            for v in change.values()
+                            type(v) is bool
+                            if k == "quiet"
+                            else type(v) in (float, int) and isfinite(v)
+                            for k, v in change.items()
                         )
                     )
                 ):
                     raise ValueError("MPC selected an inadmissible step")
-                if not change and command:
-                    self.diagnostics["reason"] = "comfort_correction"
-                    plan = {}
+                if command:
+                    # Native has already checked sustained evidence with _safe_step.
+                    j = command["index"]
+                    room = frame["units"][j]
+                    low, high = room["min_c"], room["max_c"]
+                    record = self.deviations.get(room["entity"], {})
+                    missed = record.get("deadline", float("inf")) <= frame["ts"]
+                    prolonged = record.get("cold_s", 0) > 1800
+                    if {"setpoint_c": command["to_c"]} not in room["options"]:
+                        self.diagnostics["reason"] = "comfort_correction"
+                        plan = {}
+                    elif not low <= room["room_c"] <= high and (
+                        missed or prolonged or not low <= plan["rooms_c"][1][j] <= high
+                    ):
+                        self.diagnostics["reason"] = "emergency_correction"
+                        if missed or prolonged:
+                            self.diagnostics["sub_reason"] = (
+                                "prediction_missed" if missed else "prolonged_cold"
+                            )
+                        plan = {}
+                    elif i != j or change.get("setpoint_c") != command["to_c"]:
+                        record.setdefault("deadline", frame["ts"] + 1800)
+                        overrode = {
+                            "entity": room["entity"],
+                            "setpoint_c": command["to_c"],
+                        }
             await self.publish(plan, window)
             if not plan:
                 return None
@@ -452,7 +624,7 @@ class PredictiveControl:
                 "power_fresh": frame["power_fresh"],
                 "imported": self.imported,
                 "target_samples": list(self.model.get("target_samples", [])),
-                "price_slots": len(window),
+                "price_slots": sum(not s.get("ranking_only") for s in window),
                 "ventilation_correction_k": {
                     u["entity"]: mpc_learning.air_correction(self.model, u)
                     for u in frame["units"]
@@ -470,6 +642,24 @@ class PredictiveControl:
                     if k in plan
                 },
             }
+            if overrode:
+                self.diagnostics["overrode_correction"] = overrode
+            if "setpoint_c" in change and window and not window[0].get("flat"):
+                room = frame["units"][i]
+                if (
+                    change["setpoint_c"] > room["setpoint_c"]
+                    and room["room_c"] >= room["min_c"]
+                ):
+                    self.preheats[room["entity"]] = {
+                        "ts": frame["ts"],
+                        "start": room["room_c"],
+                        "setpoint": change["setpoint_c"],
+                        "price": mpc_policy.effective_price(
+                            window[0],
+                            self.config.get("export_eur_kwh"),
+                            plan["power_w"][0],
+                        ),
+                    }
             selection = i, change, labels[i][change["fan"]] if "fan" in change else None
             self.rollout = frame, plan
             return selection
@@ -478,3 +668,6 @@ class PredictiveControl:
             self.diagnostics["reason"] = "planner_error"
             _LOGGER.exception("MPC unavailable, falling back to native heat control")
             return None
+        finally:
+            if self.model_reset:
+                self.diagnostics["model_reset"] = "model_reset_invalid_state"

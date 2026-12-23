@@ -85,7 +85,7 @@ def test_short_heating_bursts_never_settle():
 
 def test_five_minute_spacing_works_but_longer_gaps_do_not():
     assert learned_range(history(step=300), 20, 23, 0.5)["margin_c"] == 1
-    result = learned_range(history(step=301, duration=3010), 20, 23, 0.5)
+    result = learned_range(history(step=361, duration=3610), 20, 23, 0.5)
     assert result["margin_c"] is None
     assert result["evidence"]["rejected"]["gap"] > 0
 
@@ -234,3 +234,30 @@ def test_invalid_configuration_is_json_safe(low, high, step):
     assert result["status"] == "invalid_config"
     assert result["margin_c"] is None
     json.dumps(result, allow_nan=False)
+
+
+def test_jittered_room_reports_survive_frequent_refreshes():
+    rows = history(step=30, duration=3300)
+    for at, _, data in rows:
+        day, offset = divmod(at - START, DAY)
+        data["room_reported_at"] = START + day * DAY + (offset // 300.1) * 300.1
+    assert learned_range(rows, 20, 23, 0.5)["status"] == "supported_observation"
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_missed_poll_at_bin_boundary(dense):
+    rows = history(step=30 if dense else 300, duration=3300)
+    if dense:
+        rows = [row for row in rows if (row[0] - START) % DAY != 1530]
+    for row in rows:
+        day, offset = divmod(row[0] - START, DAY)
+        if not dense and offset == 1500:
+            row[0] += 59.9
+        if dense:
+            report = offset // 300 * 300
+            if 1500 <= offset < 1560:
+                report = 1200
+            elif report == 1500:
+                report = 1560
+            row[2]["room_reported_at"] = START + day * DAY + report
+    assert learned_range(rows, 20, 23, 0.5)["status"] == "supported_observation"
