@@ -732,3 +732,31 @@ def test_room_bias_cannot_be_diluted_or_cancelled(bias, opposite):
     assert (
         response_score.day_accuracy(history, 1000)["day_horizon_reason"] == "validated"
     )
+
+
+def test_pooled_bias_without_any_room_at_24_quarters():
+    history = _responses(count=100)
+    for i, row in enumerate(history["heating"]):
+        row["values"] = {f"t{i % 5}": [0.0, 0.2, 0.0]}
+    report = response_score.day_accuracy(history, 1000)
+    assert report["day_worst_room"] is None
+    assert report["day_temperature_bias_k"] == 0.2
+    assert report["day_horizon_reason"] == "temperature_bias"
+
+
+@pytest.mark.parametrize(
+    "regular_bias,expected",
+    [(0.0, "validated"), (0.01, "temperature_bias")],
+)
+def test_sparse_room_contributes_to_pooled_bias(regular_bias, expected):
+    history = _responses(count=100)
+    for i, row in enumerate(history["heating"]):
+        row["values"] = {"regular": [0.0, regular_bias, 0.0]}
+        if i % 10 == 0:
+            row["values"]["sparse"] = [0.0, 0.08, 0.0]
+    report = response_score.day_accuracy(history, 1000)
+    assert report["day_worst_room"] == "regular"
+    assert report["day_temperature_bias_k"] == pytest.approx(
+        (100 * regular_bias + 10 * 0.08) / 110
+    )
+    assert report["day_horizon_reason"] == expected

@@ -199,7 +199,10 @@ def day_accuracy(state, now):
             )
         if len(rows) < MIN_HEATING_QUARTERS:
             reason = "insufficient_history"
-        elif worst is not None and not abs(biases[worst]) <= 0.015:
+        elif (
+            not max(abs(report["day_temperature_bias_k"]), abs(biases.get(worst, 0.0)))
+            <= 0.015
+        ):
             reason = "temperature_bias"
         elif not abs(report["day_energy_bias_kwh"]) <= 0.01:
             reason = "energy_bias"
