@@ -141,7 +141,11 @@ async def test_review_quiet_recovery(hass, fan_plant, freezer, veto):
     assert not entry.runtime_data.native.data["paused"]
 
 
-@pytest.mark.parametrize("fan_plant", [plant(**CONFIG)], indirect=True)
+@pytest.mark.parametrize(
+    "fan_plant",
+    [{**plant(**CONFIG), "attrs": {"fan_mode": "40%", "max_temp": 24}}],
+    indirect=True,
+)
 async def test_review_quiet_mpc_exit(hass, fan_plant, freezer):
     entry, writes, _, _ = fan_plant
     actuator(hass, writes)

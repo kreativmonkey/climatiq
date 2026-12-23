@@ -64,7 +64,7 @@ async def plant(hass, enable_custom_integrations, request):
 
     async def backend(hass, url, path, payload=None, *, headers=None):
         if path == "health":
-            return {"service": "climatiq", "api": 1, "setpoint_margin": True}
+            return {"service": "climatiq", "api": 1, "full_range": True}
         if path == "assess":
             return {"comfort": ["below"], "defrost_per_hour": None}
         assert path == "control"
@@ -137,7 +137,6 @@ async def test_restart_does_not_own_unconfirmed_temperature(hass, plant, manual_
     controller = entry.runtime_data.native
     assert controller.data["pending"] is None
     assert controller.data["observed"][CLIMATE][1] == manual_target
-    assert CLIMATE not in controller.boosts
     if manual_target != 22.5:
         assert CLIMATE in controller.data["paused"]
     assert writes == [{"entity_id": CLIMATE, "temperature": 22.5}]
@@ -891,7 +890,7 @@ async def test_ac22_only_one_native_step_before_confirmed_response(
         if writes:
             break
     assert writes == [{"entity_id": CLIMATE, "temperature": 23.5}]
-    assert requests[-1]["units"][0]["setpoint_margin_c"] == 2
+    assert "setpoint_margin_c" not in requests[-1]["units"][0]
     await refresh(hass, entry)
     assert requests[-1]["units"][0]["blocked"]
     assert "setpoint_margin_c" not in requests[-1]["units"][0]
@@ -925,22 +924,10 @@ def test_ac22_relay_double_checks_extra_step(direction):
     command = {"from_c": current, "to_c": current + direction * 0.5}
     assert _safe_step(unit, command)
     for changes in (
-        {"setpoint_margin_c": 0},
-        {"setpoint_margin_c": True},
-        {"setpoint_margin_c": 3.5},
-        {"setpoint_margin_c": 0.5},
         {"blocked": True},
         {"mode": "off"},
-        {"samples": samples[1:]},
-        {"samples": [[820, measured], *samples[1:]]},
+        {"samples": samples[-1:]},
         {"samples": [samples[0], [507, 22], samples[-1]]},
-        {
-            "samples": [
-                [500, measured - 0.3 * direction],
-                [350, measured],
-                [200, measured],
-            ]
-        },
     ):
         assert not _safe_step({**unit, **changes}, command)
 
@@ -948,20 +935,16 @@ def test_ac22_relay_double_checks_extra_step(direction):
 @pytest.mark.parametrize(
     "plant", [{"min_c": 21.5, "max_c": 22.5, "setpoint_margin_c": 2}], indirect=True
 )
-async def test_silent_temperature_still_allows_one_stabilized_margin_step(
-    hass, plant, freezer
-):
+async def test_silent_temperature_still_allows_one_step(hass, plant, freezer):
     entry, writes, requests = plant
     hass.states.async_set(ROOM, "21.3", {"unit_of_measurement": "°C"})
     await refresh(hass, entry)
     for minute in range(2, 31, 2):
         freezer.tick(timedelta(minutes=2))
         await refresh(hass, entry)
-        if minute < 16:
-            assert not writes
         if writes and entry.runtime_data.native.data["pending"]:
-            assert 16 <= minute <= 18
             assert requests[-1]["units"][0]["last_known"]
+            assert minute == 6
             assert writes == [{"entity_id": CLIMATE, "temperature": 23.5}]
             hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23.5})
             await hass.async_block_till_done()
@@ -994,15 +977,22 @@ async def test_last_known_expires_during_intent_save(hass, plant, freezer):
 async def test_older_planner_only_gets_fresh_peers_after_rejection(hass, index):
     payload = {
         "request_id": "f" * 32,
+        "full_range": True,
         "units": [
-            {"last_known": True, "setpoint_margin_c": 2, "blocked": False},
+            {"last_known": True, "head_c": 22, "blocked": False},
             {"blocked": False},
         ],
     }
     command = {"index": index, "from_c": 22, "to_c": 22.5}
     response = {"request_id": payload["request_id"], "command": command}
     with patch.object(
-        api, "_request", side_effect=[api._UnsupportedRequest(), response]
+        api,
+        "_request",
+        side_effect=[
+            {"service": "climatiq", "api": 1, "full_range": True},
+            api._UnsupportedRequest(),
+            response,
+        ],
     ) as request:
         if index:
             assert (
@@ -1012,6 +1002,7 @@ async def test_older_planner_only_gets_fresh_peers_after_rejection(hass, index):
         else:
             with pytest.raises(api.BackendError):
                 await api.control(hass, "http://backend", payload, mode="native")
+    assert "full_range" not in request.call_args.args[3]
     assert request.call_args.args[3]["units"] == [{"blocked": True}, {"blocked": False}]
     assert payload["units"][0]["last_known"]
 
@@ -1215,13 +1206,166 @@ async def test_unverified_echo_waits_for_real_readback(hass, plant, flag, freeze
     await hass.async_block_till_done()
     await refresh(hass, entry)
     assert controller.data["pending"] is not None
-    assert CLIMATE not in controller.boosts
 
     freezer.tick(timedelta(seconds=31))
     hass.states.async_set(CLIMATE, "heat", attrs)
     await hass.async_block_till_done()
     assert controller.data["pending"] is None
     assert controller.data["readback"][CLIMATE]["result"] == "confirmed"
-    assert CLIMATE in controller.boosts
     assert CLIMATE not in controller.data["paused"]
     assert len(writes) == 1
+
+
+@pytest.mark.parametrize(
+    "plant,room,limit",
+    [
+        ({"min_c": 23, "max_c": 24}, 24.6, 18),
+        ({"min_c": 21.5, "max_c": 23}, 20.9, 30),
+        (
+            {
+                "min_c": 23,
+                "max_c": 24,
+                "setpoint_margin_c": 0.5,
+                "setpoint_reduction_c": 1,
+            },
+            24.6,
+            18,
+        ),
+    ],
+    indirect=["plant"],
+)
+async def test_full_range(hass, plant, freezer, room, limit):
+    entry, writes, requests = plant
+    direction = 1 if limit == 30 else -1
+    current = 23
+
+    def report(value):
+        hass.states.async_set(ROOM, str(value), {"unit_of_measurement": "°C"})
+
+    report(room)
+    await refresh(hass, entry)
+    for count in range(15):
+        freezer.tick(timedelta(minutes=14))
+        report(room)
+        await refresh(hass, entry)
+        assert len(writes) == count
+        freezer.tick(timedelta(minutes=1))
+        report(room)
+        await refresh(hass, entry)
+        if current == limit:
+            assert len(writes) == count
+            break
+        current += direction * 0.5
+        assert writes[-1]["temperature"] == current
+        hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": current})
+        await hass.async_block_till_done()
+    assert current == limit
+    assert requests[-1]["full_range"] is True
+    assert requests[-1]["units"][0]["head_c"] == 19
+    if limit == 18:
+        for value in (23.4, 23.2):
+            freezer.tick(timedelta(minutes=2))
+            report(value)
+            await refresh(hass, entry)
+        assert writes[-1]["temperature"] == 18.5
+
+
+async def test_sensor_silence_repairs(hass, plant, freezer):
+    from homeassistant.helpers import issue_registry as ir
+
+    entry, writes, _ = plant
+
+    def issues():
+        return [
+            i
+            for i in ir.async_get(hass).issues.values()
+            if i.translation_key == "room_sensor_not_reporting"
+        ]
+
+    hass.states.async_set(ROOM, "22", {"unit_of_measurement": "°C"})
+    await refresh(hass, entry)
+    freezer.tick(timedelta(minutes=29))
+    await refresh(hass, entry)
+    assert not issues()
+    freezer.tick(timedelta(minutes=1))
+    await refresh(hass, entry)
+    assert len(issues()) == 1
+    hass.states.async_set(ROOM, "unavailable")
+    await refresh(hass, entry)
+    assert len(issues()) == 1
+    hass.states.async_set(ROOM, "19", {"unit_of_measurement": "°C"})
+    await refresh(hass, entry)
+    assert not issues()
+    assert not writes
+
+
+def test_relay_rejects_satisfied_head_and_in_band_reduction():
+    from custom_components.climatiq.native import _safe_step
+
+    profile = dict(
+        mode="heat",
+        blocked=False,
+        min_c=21.5,
+        max_c=23,
+        device_min_c=16,
+        device_max_c=30,
+        step_c=0.5,
+        setpoint_c=21.5,
+        samples=[[90, 23.6], [0, 23.6]],
+    )
+    down = dict(from_c=21.5, to_c=21)
+    assert _safe_step(profile, down)
+    assert not _safe_step(dict(profile, head_c=22.5), down)
+    assert not _safe_step(
+        dict(profile, setpoint_c=24, samples=[[90, 22.5], [0, 22.8]]),
+        dict(from_c=24, to_c=23.5),
+    )
+
+
+@pytest.mark.parametrize("advertised", [True, False])
+async def test_control_negotiates_full_range(hass, advertised, freezer):
+    health = {"service": "climatiq", "api": 1}
+    if advertised:
+        health["full_range"] = True
+    payload = {
+        "request_id": "a" * 32,
+        "outdoor_c": 0,
+        "full_range": True,
+        "units": [
+            dict(
+                blocked=False,
+                mode="heat",
+                min_c=21.5,
+                max_c=23,
+                device_min_c=16,
+                device_max_c=30,
+                setpoint_c=21.5,
+                step_c=0.5,
+                samples=[[90, 23.6], [0, 23.6]],
+                head_c=21,
+            )
+        ],
+    }
+    paths = []
+
+    async def backend(hass, url, path, data=None, *, headers=None):
+        paths.append(path)
+        if path == "health":
+            return health
+        assert ("full_range" in data) is advertised
+        assert ("head_c" in data["units"][0]) is advertised
+        return control(data)
+
+    with patch.object(api, "_request", side_effect=backend):
+        for mode in ("native", "shadow"):
+            result = await api.control(hass, "http://backend", payload, mode=mode)
+            assert result == (
+                {"index": 0, "from_c": 21.5, "to_c": 21} if advertised else None
+            )
+        assert paths == ["health", "control", "control"]
+        freezer.tick(timedelta(minutes=5))
+        advertised = not advertised
+        health["full_range"] = advertised
+        await api.control(hass, "http://backend", payload, mode="native")
+        assert paths[3:] == ["health", "control"]
+    assert payload["full_range"] and payload["units"][0]["head_c"] == 21

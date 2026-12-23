@@ -62,7 +62,7 @@ def test_last_known_attested_margin(call, direction, step):
     )
     assert call(payload([item]))["command"]["to_c"] == current + direction * step
     item["setpoint_margin_c"] = 0
-    assert call(payload([item]))["command"] is None
+    assert call(payload([item]))["command"]["to_c"] == current + direction * step
 
 
 @pytest.mark.parametrize(
@@ -87,7 +87,6 @@ def test_last_known_priority_and_no_flag_legacy(call):
     old = carried_unit(samples=[[900, 10]])
     fresh = unit()
     assert call(payload([old, fresh]))["command"]["index"] == 1
-    assert call(payload([old, rollback_unit()]))["command"]["index"] == 1
     assert call(payload([old, unit(blocked=True)]))["command"]["index"] == 0
     del old["last_known"]
     assert call(payload([old]))["command"] is None
@@ -153,6 +152,7 @@ def unit(**changes):
 
 def payload(units=None, **changes):
     return {
+        "full_range": True,
         "request_id": REQUEST_ID,
         "outdoor_c": None,
         "units": [unit()] if units is None else units,
@@ -244,8 +244,6 @@ def test_one_checked_step(call, changes, to_c):
     [
         {"blocked": True},
         {"samples": [[62, 19.5], [32, 20.0], [2, 19.3]]},
-        {"setpoint_c": 24},
-        {"setpoint_c": 20, "samples": [[180, 25], [60, 25]]},
         {"mode": "off"},
         {"mode": "other"},
         {"step_c": None},
@@ -324,10 +322,11 @@ def test_margin_separates_room_comfort_from_device_setpoint(call, direction, ste
 
 
 @pytest.mark.parametrize("direction", [1, -1])
-def test_missing_or_zero_margin_keeps_legacy_response(call, direction):
+def test_missing_or_zero_margin_allows_full_range(call, direction):
     item = margin_unit(direction)
     del item["setpoint_margin_c"]
-    expected = {"request_id": REQUEST_ID, "command": None}
+    expected = call(payload([item]))
+    assert expected["command"]["to_c"] == item["setpoint_c"] + direction * 0.5
     assert call(payload([item])) == expected
     item["setpoint_margin_c"] = 0
     assert call(payload([item])) == expected
@@ -379,48 +378,6 @@ def test_margin_respects_grid_origin_and_non_grid_comfort_bounds(
     )
 
 
-@pytest.mark.parametrize(
-    ("ages", "allowed"),
-    [
-        ([300, 150, 0], True),
-        ([600, 450, 300], True),
-        ([450, 200, 150], True),
-        ([360, 240, 120, 0], True),
-        ([300, 0], True),
-        ([299.9999999, 150, 0], False),
-        # A third sample can precede the ten-minute trend window.
-        ([601, 400, 300], True),
-        ([600.0000001, 450, 300], True),
-        ([886, 593, 300], True),
-        ([886.1, 593.1, 300.1], False),
-        ([899, 599, 298], False),
-        ([600, 450, 300.0000001], False),
-        ([300, 250, 200], False),
-        ([600, 0], False),
-        ([400, 99.9999999, 0], False),
-    ],
-)
-@pytest.mark.parametrize("direction", [1, -1])
-def test_margin_evidence_window_boundaries(call, ages, allowed, direction):
-    item = margin_unit(
-        direction, samples=[[age, 21 if direction > 0 else 24] for age in ages]
-    )
-    result = call(payload([item]))
-    assert (result["command"] is not None) == allowed
-
-
-@pytest.mark.parametrize("direction", [1, -1])
-def test_margin_requires_every_report_in_window_to_confirm_deviation(call, direction):
-    for crossing in (21.5, 22, 23):
-        item = margin_unit(direction)
-        item["samples"][1][1] = crossing
-        assert call(payload([item]))["command"] is None
-    # Stop at the nearest report at least 300 s older; do not extend the window.
-    item = margin_unit(direction)
-    item["samples"].insert(0, [600, 22])
-    assert call(payload([item]))["command"] is not None
-
-
 @pytest.mark.parametrize("direction", [1, -1])
 def test_margin_does_not_override_recovering_trends(call, direction):
     item = margin_unit(
@@ -469,59 +426,11 @@ def test_margin_does_not_override_recovering_trends(call, direction):
         {"device_min_c": None},
         {"device_max_c": None},
         {"device_max_c": 23.4},
-        {"setpoint_margin_c": 0},
-        {"setpoint_c": 23.5},
-        {"step_c": 1},
         {"setpoint_c": 30, "setpoint_margin_c": 3, "max_c": 28},
     ],
 )
 def test_margin_keeps_all_existing_safety_limits(call, changes):
     assert call(payload([margin_unit(**changes)]))["command"] is None
-
-
-def test_margin_lower_and_hardware_limits(call):
-    for item in (
-        margin_unit(
-            -1,
-            min_c=16,
-            max_c=18,
-            setpoint_c=16,
-            samples=[[300, 19], [0, 19]],
-            setpoint_margin_c=3,
-        ),
-        margin_unit(-1, device_min_c=21.4),
-        margin_unit(-1, setpoint_c=21, setpoint_margin_c=0.5),
-    ):
-        assert call(payload([item]))["command"] is None
-    # The full margin is inclusive; the next step cannot extend it further.
-    assert (
-        call(payload([margin_unit(setpoint_c=25.5, setpoint_margin_c=3)]))["command"][
-            "to_c"
-        ]
-        == 26
-    )
-    assert (
-        call(payload([margin_unit(setpoint_c=26, setpoint_margin_c=3)]))["command"]
-        is None
-    )
-    assert (
-        call(
-            payload([margin_unit(-1, min_c=22, setpoint_c=19.5, setpoint_margin_c=3)])
-        )["command"]["to_c"]
-        == 19
-    )
-
-
-def test_mixed_margins_remain_per_unit_and_select_only_one_command(call):
-    disabled = margin_unit(setpoint_margin_c=0, samples=[[300, 19], [0, 19]])
-    enabled = margin_unit(-1)
-    assert call(payload([disabled, enabled]))["command"] == {
-        "index": 1,
-        "from_c": 21.5,
-        "to_c": 21.0,
-    }
-    assert call(payload([margin_unit(), enabled]))["command"]["index"] == 1
-    assert call(payload([margin_unit(), margin_unit(mode="other")]))["command"] is None
 
 
 @pytest.mark.parametrize(
@@ -585,24 +494,6 @@ def test_plant_selection_and_mode_conflict(call):
     assert call(payload([unit(), unit()]))["command"]["index"] == 0
 
 
-def test_validated_rollback_precedes_ordinary_command(call):
-    assert call(payload([unit(), rollback_unit()]))["command"] == {
-        "index": 1,
-        "from_c": 25.0,
-        "to_c": 24.5,
-    }
-
-
-def test_rollback_is_logged_with_dedicated_status(endpoint, capsys):
-    assert http(endpoint, json.dumps(payload([rollback_unit()])))[1]["command"] == {
-        "index": 0,
-        "from_c": 25.0,
-        "to_c": 24.5,
-    }
-    _, err = capsys.readouterr()
-    assert "status=rollback_proposed" in err
-
-
 @pytest.mark.parametrize(
     "changes",
     [
@@ -616,21 +507,14 @@ def test_rollback_is_logged_with_dedicated_status(endpoint, capsys):
         {"device_max_c": 21},
         {"max_c": 28.1},
         {"setpoint_c": 23},
+        {"rollback_c": 24.5},
         {"rollback_c": 24},
         {"rollback_c": 25},
         {"rollback_c": 24.25},
     ],
 )
-def test_invalid_rollback_is_ignored(call, changes):
+def test_legacy_rollback_is_ignored(call, changes):
     assert call(payload([rollback_unit(**changes)]))["command"] is None
-
-
-@pytest.mark.parametrize("value", [None, True, False, "24.5", [], {}, float("nan")])
-def test_malformed_rollback_rejects_request(endpoint, value):
-    data = payload([rollback_unit(rollback_c=value)])
-    with pytest.raises(ValueError):
-        planner.control(data)
-    assert http(endpoint, json.dumps(data)) == (400, {"error": "request_rejected"})
 
 
 @pytest.mark.parametrize("changes", [{"mode": "cool"}, {"min_c": 24}])
@@ -725,6 +609,9 @@ def test_heat_start_competes_by_largest_comfort_violation(call):
         {},
         payload(units=[]),
         payload(units=[unit()] * 257),
+        payload(full_range="true"),
+        payload(full_range=1),
+        payload([unit(head_c=True)]),
         payload(request_id=True),
         payload(request_id="f" * 31),
         payload(request_id="g" * 32),
@@ -916,14 +803,12 @@ def test_attested_economic_step_keeps_existing_wire_shape(
         {"step_c": None},
         {"setpoint_c": None},
         {"setpoint_c": 22.25},
-        {"setpoint_c": 19.5},
-        {"setpoint_c": 24.5},
+        {"setpoint_c": 15.5},
+        {"setpoint_c": 30.5},
         {"device_min_c": None},
         {"device_max_c": None},
         {"device_min_c": 22.25},
         {"device_max_c": 22.4},
-        {"setpoint_margin_c": 0},
-        {"setpoint_margin_c": 1},
         {"allow_heat_start": True},
         {"min_c": 15.9},
         {"max_c": 28.1},
@@ -989,8 +874,10 @@ def test_economic_return_requires_latest_not_below_floor(call, samples):
 
 
 @pytest.mark.parametrize("action,current", [("advance", 24), ("return", 20)])
-def test_economic_step_cannot_cross_user_band(call, action, current):
-    assert call(payload([economic_unit(action, setpoint_c=current)]))["command"] is None
+def test_economic_step_uses_device_range(call, action, current):
+    assert call(payload([economic_unit(action, setpoint_c=current)]))["command"][
+        "to_c"
+    ] == current + (0.5 if action == "advance" else -0.5)
 
 
 @pytest.mark.parametrize("action", ["advance", "return"])
@@ -1005,18 +892,11 @@ def test_normal_command_wins_over_economy_regardless_of_configuration_order(
     assert call(payload([unit(), economic_unit(action)]))["command"]["index"] == 0
 
 
-@pytest.mark.parametrize("action", ["advance", "return"])
-def test_rollback_keeps_priority_over_both_normal_and_economic_commands(call, action):
-    assert call(payload([economic_unit(action), unit(), rollback_unit()]))[
-        "command"
-    ] == {"index": 2, "from_c": 25, "to_c": 24.5}
-
-
 @pytest.mark.parametrize(
     "changes",
     [
         {"blocked": True},  # A pause does not erase the cold demand.
-        {"setpoint_c": 24},  # Normal command cannot exceed its cap.
+        {"setpoint_c": 30},
         {"samples": [[180, 19.2], [0, 19.5]]},  # Already recovering but still too cold.
         {"samples": [[0, 19.5]]},  # Not enough evidence for regular control.
         {"samples": []},  # Unknown active room.
@@ -1061,12 +941,9 @@ def test_regular_heat_start_is_not_replaced_by_an_economic_move(call):
 
 
 @pytest.mark.parametrize("action", ["advance", "return"])
-def test_economic_flag_does_not_change_existing_normal_or_rollback_paths(call, action):
+def test_economic_flag_does_not_change_existing_normal_paths(call, action):
     ordinary = payload([unit(economic_step=action)])
     assert call(ordinary) == call(payload([unit()]))
-    assert call(payload([rollback_unit(economic_step=action)])) == call(
-        payload([rollback_unit()])
-    )
 
 
 @pytest.mark.parametrize(
@@ -1155,3 +1032,48 @@ def test_advance_needs_sixty_seconds_but_attested_return_can_use_two_fresh_repor
         "from_c": 22.5,
         "to_c": 22,
     }
+
+
+def test_legacy_band_cap_keeps_peers_available(call):
+    hot = unit(setpoint_c=20, samples=[[90, 25], [0, 25]])
+    cold = unit(setpoint_c=24, setpoint_margin_c=2)
+    data = payload([hot, cold, unit(samples=[[90, 19.8], [0, 19.8]])])
+    data.pop("full_range", None)
+    assert call(data)["command"] == {"index": 2, "from_c": 22, "to_c": 22.5}
+    assert call(dict(data, full_range=False)) == call(data)
+    assert call(dict(data, full_range=True))["command"] == {
+        "index": 0,
+        "from_c": 20,
+        "to_c": 19.5,
+    }
+
+
+def test_satisfied_head_and_warm_head_recovery(call):
+    hot = unit(setpoint_c=20, head_c=21, samples=[[90, 25], [0, 25]])
+    assert call(payload([hot]))["command"] is None
+    assert call(payload([dict(hot, head_c=None)]))["command"]["to_c"] == 19.5
+    assert call(payload([dict(hot, head_c=20.9)]))["command"]["to_c"] == 19.5
+    assert (
+        call(payload([unit(setpoint_c=25, samples=[[90, 22.5], [0, 23]])]))["command"]
+        is None
+    )
+
+    falling = unit(setpoint_c=19, samples=[[90, 21.2], [0, 21]])
+    assert call(payload([dict(falling, head_c=19.2)]))["command"] is None
+    assert call(payload([dict(falling, head_c=19.5)]))["command"]["to_c"] == 19.5
+
+
+@pytest.mark.parametrize("room,current,target", [(20, 18, 18.5), (24, 25, 24.5)])
+def test_legacy_setpoint_returns_toward_band(call, room, current, target):
+    data = payload(
+        [
+            unit(
+                min_c=21.5,
+                max_c=23,
+                setpoint_c=current,
+                samples=[[90, room], [0, room]],
+            )
+        ]
+    )
+    del data["full_range"]
+    assert call(data)["command"] == {"index": 0, "from_c": current, "to_c": target}

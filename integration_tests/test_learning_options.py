@@ -19,7 +19,7 @@ INPUTS = {
     "pv_tomorrow_entity": "sensor.pv_tomorrow",
     "surplus_entity": "sensor.surplus",
 }
-OPTIONS = {**INPUTS, "optional_max_age_s": 900, "adaptive_range": True}
+OPTIONS = {**INPUTS, "optional_max_age_s": 900}
 ECONOMIC_OPTIONS = {
     "economic_control": True,
     "base_load_kw": 4.5,
@@ -120,9 +120,8 @@ async def test_defaults_selectors_and_no_implicit_opt_in(hass, learning_plant):
         ]
     assert schema["pv_entity"].config == schema["pv_tomorrow_entity"].config
     age = next(key for key in schema if key == "optional_max_age_s")
-    adaptive = next(key for key in schema if key == "adaptive_range")
     assert age.default() == 600
-    assert adaptive.default() is False
+    assert "adaptive_range" not in schema
     economic_control = next(key for key in schema if key == "economic_control")
     assert economic_control.default() is False
     assert schema["base_load_kw"].config["min"] == 0
@@ -143,7 +142,6 @@ async def test_defaults_selectors_and_no_implicit_opt_in(hass, learning_plant):
     assert dict(entry.data) == {
         **before,
         "optional_max_age_s": 600,
-        "adaptive_range": False,
     }
     assert writes == []
 
@@ -157,7 +155,6 @@ async def test_fan_options_are_independent_and_preserve_normal_configuration(
     assert dict(entry.data) == {
         **before,
         "optional_max_age_s": 600,
-        "adaptive_range": False,
         **FAN_OPTIONS,
     }
     assert entry.data["native_control"] is True
@@ -223,7 +220,6 @@ async def test_economic_options_save_and_clear_without_changing_permissions(
     assert dict(entry.data) == {
         **before,
         "optional_max_age_s": 600,
-        "adaptive_range": False,
         **ECONOMIC_OPTIONS,
     }
     assert entry.data["native_control"] is True
@@ -328,9 +324,7 @@ async def test_learning_changes_do_not_rearm_manual_pause(
     assert writes == []
 
 
-async def test_clear_sources_and_restore_age_and_adaptive_defaults(
-    hass, learning_plant
-):
+async def test_clear_sources_and_restore_age_default(hass, learning_plant):
     entry, result, _ = learning_plant
     before = deepcopy(dict(entry.data))
     await save(hass, await open_learning(hass, result), OPTIONS)
@@ -339,7 +333,6 @@ async def test_clear_sources_and_restore_age_and_adaptive_defaults(
     assert dict(entry.data) == {
         **before,
         "optional_max_age_s": 600,
-        "adaptive_range": False,
     }
     assert not set(INPUTS).intersection(entry.data)
 

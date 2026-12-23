@@ -43,7 +43,6 @@ INTEGRATION = (
     "learning.py",
     "thermal_store.py",
     "quality.py",
-    "learned_range.py",
     "energy_plan.py",
     "economic_slots.py",
     "economic.py",

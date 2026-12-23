@@ -1,4 +1,4 @@
-"""Cross-check history loading and rollback against the HA device adapter."""
+"""Cross-check history loading and sensor silence against the HA device adapter."""
 
 from datetime import timedelta
 import json
@@ -79,7 +79,9 @@ async def test_wrong_seed_never_installed(hass, plant, tmp_path):
 @pytest.mark.parametrize(
     "action", ["expire", "manual", "recovered", "lost_gate", "frozen", "unavailable"]
 )
-async def test_confirmed_boost_only_unwinds_on_failure(hass, plant, freezer, action):
+async def test_sensor_failure_leaves_confirmed_step_unchanged(
+    hass, plant, freezer, action
+):
     entry, writes, requests = plant
     for _ in range(10):
         freezer.tick(timedelta(minutes=2))
@@ -91,15 +93,12 @@ async def test_confirmed_boost_only_unwinds_on_failure(hass, plant, freezer, act
     hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23.5})
     await hass.async_block_till_done()
     controller = entry.runtime_data.native
-    assert CLIMATE in controller.boosts
     if action == "unavailable":
         hass.states.async_set(CLIMATE, "unavailable")
         await hass.async_block_till_done()
-        assert CLIMATE not in controller.boosts
     if action == "manual":
         hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 24})
         await hass.async_block_till_done()
-        assert CLIMATE not in controller.boosts
     freezer.tick(timedelta(minutes=10))
     if action == "frozen":
         entry.runtime_data.suspect.add(CLIMATE)
@@ -116,16 +115,7 @@ async def test_confirmed_boost_only_unwinds_on_failure(hass, plant, freezer, act
             await refresh(hass, entry)
     else:
         await refresh(hass, entry)
-    if action in ("expire", "frozen"):
-        assert writes[-1] == {"entity_id": CLIMATE, "temperature": 23}
-        assert requests[-1]["units"][0]["rollback_c"] == 23
-        hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23})
-        await hass.async_block_till_done()
-        freezer.tick(timedelta(minutes=20))
-        await refresh(hass, entry)
-        assert len(writes) == 2
-    else:
-        assert len(writes) == 1
+    assert len(writes) == 1
 
 
 async def test_learning_breaks_windows_on_conflicts(hass, plant):
@@ -149,7 +139,6 @@ async def test_learning_breaks_windows_on_conflicts(hass, plant):
             {"mode": "heat", "setpoint_c": 23, "step_c": 1, **flags},
         )
     assert [row[2] for row in learner.rows[CLIMATE]] == ["heat"] + [None] * 5
-    assert learner.steps[CLIMATE] == 1
     learner.writable = True
     with patch.object(learner.storage, "async_save", side_effect=OSError):
         await learner.save(force=True)
@@ -194,7 +183,7 @@ async def test_silent_channel_last_known_without_inventing_reports(
     assert not writes
 
 
-async def confirm_boost(hass, plant, freezer):
+async def confirm_raise(hass, plant, freezer):
     entry, writes, _ = plant
     for _ in range(10):
         freezer.tick(timedelta(minutes=2))
@@ -205,17 +194,14 @@ async def confirm_boost(hass, plant, freezer):
     assert writes[-1]["temperature"] == 23.5
     hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23.5})
     await hass.async_block_till_done()
-    assert CLIMATE in entry.runtime_data.native.boosts
 
 
 @pytest.mark.parametrize(
     "plant", [{"min_c": 21.5, "max_c": 22.5, "setpoint_margin_c": 2}], indirect=True
 )
-async def test_grace_defers_failure_rollback_only_until_30_minutes(
-    hass, plant, freezer
-):
+async def test_expired_report_does_not_undo_step(hass, plant, freezer):
     entry, writes, requests = plant
-    await confirm_boost(hass, plant, freezer)
+    await confirm_raise(hass, plant, freezer)
     for _ in range(10):
         freezer.tick(timedelta(minutes=3))
         await refresh(hass, entry)
@@ -225,8 +211,8 @@ async def test_grace_defers_failure_rollback_only_until_30_minutes(
     )
     freezer.tick(timedelta(seconds=1))
     await refresh(hass, entry)
-    assert writes[-1]["temperature"] == 23
-    assert requests[-1]["units"][0]["rollback_c"] == 23
+    assert len(writes) == 1
+    assert "rollback_c" not in requests[-1]["units"][0]
 
 
 HUMIDITY = "sensor.native_humidity"
@@ -298,10 +284,10 @@ async def humidity_report(hass, plant, freezer, value, *, seconds=300):
     indirect=True,
 )
 @pytest.mark.parametrize("flag", [None, "restored", "assumed_state"])
-async def test_boost_rollback_after_sibling_hold(hass, plant, freezer, flag):
+async def test_no_rollback_after_sibling_hold(hass, plant, freezer, flag):
     entry, writes, requests = plant
     await start_silent_sibling(hass, plant)
-    await confirm_boost(hass, plant, freezer)
+    await confirm_raise(hass, plant, freezer)
     for index in range(1, 10):
         await humidity_report(hass, plant, freezer, 40 + index)
     assert entry.runtime_data.room_quality[CLIMATE]["status"] == "holding"
@@ -316,23 +302,16 @@ async def test_boost_rollback_after_sibling_hold(hass, plant, freezer, flag):
     await humidity_report(hass, plant, freezer, 50, seconds=1)
     assert entry.runtime_data.room_quality[CLIMATE]["status"] == "stale"
     unit = requests[-1]["units"][0]
-    if flag:
-        assert "rollback_c" not in unit
-        assert len(writes) == 1
-    else:
-        assert unit["rollback_c"] == 23
-        assert writes[1:] == [{"entity_id": CLIMATE, "temperature": 23}]
+    assert "rollback_c" not in unit and len(writes) == 1
 
 
 @pytest.mark.parametrize(
     "plant", [{"min_c": 21.5, "max_c": 22.5, "setpoint_margin_c": 2}], indirect=True
 )
 @pytest.mark.parametrize("target", [23.5, 24])
-async def test_live_target_cannot_restore_lost_boost_ownership(
-    hass, plant, freezer, target
-):
+async def test_live_target_after_restored_echo(hass, plant, freezer, target):
     entry, writes, _ = plant
-    await confirm_boost(hass, plant, freezer)
+    await confirm_raise(hass, plant, freezer)
     controller = entry.runtime_data.native
     hass.states.async_set(
         CLIMATE, "heat", {**ATTRS, "temperature": 23.5, "restored": True}
@@ -340,7 +319,6 @@ async def test_live_target_cannot_restore_lost_boost_ownership(
     await hass.async_block_till_done()
     hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": target})
     await hass.async_block_till_done()
-    assert CLIMATE not in controller.boosts
     assert (CLIMATE in controller.data["paused"]) == (target != 23.5)
     assert len(writes) == 1
 
@@ -588,23 +566,6 @@ async def test_last_known_rejects_economy_even_with_favorable_validated_plan(
     assert requests[-1]["units"][0]["last_known"] is True
     assert "economic_step" not in requests[-1]["units"][0]
     assert writes == []
-
-
-async def test_range_with_poll_jitter_and_manual_refresh(hass, plant):
-    entry, _, _ = plant
-    model = Learning(hass, entry, {CLIMATE: ThermalModel()})
-    start = dt_util.utcnow().timestamp() // 300 * 300 - 3 * 86400
-    for day in range(3):
-        polls = [30.05 * i + 12 for i in range(120)]
-        for offset in sorted([*polls, 1201]):
-            at = start + day * 86400 + offset
-            model.record(
-                CLIMATE,
-                at,
-                22,
-                {"mode": "heat", "setpoint_c": 25, "room_reported_at": at - 1},
-            )
-    assert model.suggestions[CLIMATE]["status"] == "supported_observation"
 
 
 @pytest.mark.parametrize("mismatch", [{"schema": 2}, {"entry_id": "other"}])

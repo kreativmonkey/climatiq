@@ -93,7 +93,7 @@ async def heat_plant(hass, enable_custom_integrations, request):
 
     async def backend(hass, url, path, payload=None, *, headers=None):
         if path == "health":
-            return {"service": "climatiq", "api": 1, "setpoint_margin": True}
+            return {"service": "climatiq", "api": 1, "full_range": True}
         if path == "assess":
             return {"comfort": ["below"] * len(units), "defrost_per_hour": None}
         assert path == "control"
@@ -831,6 +831,7 @@ async def test_pending_selected_stop_remains_owned_after_reload(
             "fan_start_hour": 0,
             "fan_end_hour": 24,
             "initial_mode": "heat",
+            "attrs": {"min_temp": 20},
         }
     ],
     indirect=True,
@@ -869,11 +870,28 @@ async def test_selected_restart_prepares_then_switches(hass, heat_plant, freezer
 @pytest.mark.parametrize(
     ("heat_plant", "veto"),
     [
-        ({"initial_mode": "heat"}, "disabled"),
-        ({"initial_mode": "heat", "selection": True}, "peak"),
-        ({"initial_mode": "heat", "selection": True}, "manual"),
-        ({"initial_mode": "heat", "selection": True}, "quality"),
-        ({"initial_mode": "heat", "selection": True, "other_mode": "off"}, "cold_peer"),
+        ({"initial_mode": "heat", "attrs": {"min_temp": 20}}, "disabled"),
+        (
+            {"initial_mode": "heat", "attrs": {"min_temp": 20}, "selection": True},
+            "peak",
+        ),
+        (
+            {"initial_mode": "heat", "attrs": {"min_temp": 20}, "selection": True},
+            "manual",
+        ),
+        (
+            {"initial_mode": "heat", "attrs": {"min_temp": 20}, "selection": True},
+            "quality",
+        ),
+        (
+            {
+                "initial_mode": "heat",
+                "attrs": {"min_temp": 20},
+                "selection": True,
+                "other_mode": "off",
+            },
+            "cold_peer",
+        ),
     ],
     indirect=["heat_plant"],
 )
@@ -1013,15 +1031,9 @@ async def test_device_reduction_before_stop_preserves_room_band(
 ):
     entry, writes, requests, *_ = heat_plant
     freezer.tick(timedelta(minutes=31))
-    await set_feedback_room(
-        hass, entry, "23.5"
-    )  # Re-establish eligibility after the gap.
-    for minute in range(16):
-        if minute:
-            freezer.tick(timedelta(minutes=1))
-        await set_feedback_room(hass, entry, "23.5")
-        if minute < 15:
-            assert writes == []
+    await set_feedback_room(hass, entry, "23.5")
+    freezer.tick(timedelta(minutes=1))
+    await set_feedback_room(hass, entry, "23.5")
     assert writes == [temperature_write(21)]
     assert requests[-1]["units"][0]["min_c"] == 21.5
     hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 21})
@@ -1032,7 +1044,7 @@ async def test_device_reduction_before_stop_preserves_room_band(
     assert len(writes) == 1
     freezer.tick(timedelta(minutes=2))
     await set_feedback_room(hass, entry, "23.5")
-    assert writes[1:] == [("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})]
+    assert writes[1:] == [temperature_write(20.5)]
 
 
 @pytest.mark.parametrize(
@@ -1046,12 +1058,12 @@ async def test_device_reduction_before_stop_preserves_room_band(
     ],
     indirect=True,
 )
-async def test_reduction_grant_does_not_authorize_boost(hass, heat_plant, freezer):
+async def test_stored_reduction_does_not_limit_raise(hass, heat_plant, freezer):
     entry, writes, requests, *_ = heat_plant
     for _ in range(20):
         freezer.tick(timedelta(minutes=1))
         await set_feedback_room(hass, entry, "20")
-    assert not writes
+    assert writes == [temperature_write(23.5)]
     assert "setpoint_margin_c" not in requests[-1]["units"][0]
 
 
@@ -1170,19 +1182,13 @@ async def test_last_head_thermal_trial_at_normal_target_with_mpc(
     ],
     indirect=True,
 )
-async def test_no_stop_to_bypass_missing_reduction_evidence(hass, heat_plant, freezer):
+async def test_adaptive_range_does_not_block_reduction(hass, heat_plant, freezer):
     entry, writes, *_ = heat_plant
     freezer.tick(timedelta(minutes=31))
     for _ in range(8):
         freezer.tick(timedelta(minutes=3))
         await set_feedback_room(hass, entry, "23.5")
-    assert entry.runtime_data.data[0]["effective_setpoint_margin_c"] == 0
-    assert not writes
-    # A missing recommendation should not strand a continuously hot room.
-    for _ in range(4):
-        freezer.tick(timedelta(minutes=3))
-        await set_feedback_room(hass, entry, "23.5")
-    assert writes == [("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})]
+    assert writes == [temperature_write(21)]
 
 
 @pytest.mark.parametrize(
@@ -1455,10 +1461,11 @@ async def test_stop_timeout_while_still_heating(hass, heat_plant, freezer, delay
 @pytest.mark.parametrize(
     "heat_plant",
     [
-        {"selection": True, "initial_mode": "heat"},
+        {"selection": True, "initial_mode": "heat", "attrs": {"min_temp": 20}},
         {
             "selection": True,
             "initial_mode": "heat",
+            "attrs": {"min_temp": 20},
             "fan_start_hour": 0,
             "fan_end_hour": 24,
         },
@@ -1511,7 +1518,9 @@ async def test_off_after_stop_deadline(
 
 
 @pytest.mark.parametrize(
-    "heat_plant", [{"selection": True, "initial_mode": "heat"}], indirect=True
+    "heat_plant",
+    [{"selection": True, "initial_mode": "heat", "attrs": {"min_temp": 20}}],
+    indirect=True,
 )
 @pytest.mark.parametrize("fan_after", [None, 30, 120])
 async def test_ignored_overheat_stops_back_off_and_retry(
@@ -1547,7 +1556,9 @@ async def test_ignored_overheat_stops_back_off_and_retry(
                 await hot_after(91)
             freezer.tick(timedelta(seconds=fan_after - (91 if fan_after > 90 else 0)))
             fan = "high" if count % 2 else "low"
-            hass.states.async_set(CLIMATE, "heat", {**ATTRS, "fan_mode": fan})
+            hass.states.async_set(
+                CLIMATE, "heat", {**ATTRS, "min_temp": 20, "fan_mode": fan}
+            )
             await hass.async_block_till_done()
             assert controller.status(CLIMATE)[0] == "paused"
         assert CLIMATE not in controller.data.get("auto_stopped", {})

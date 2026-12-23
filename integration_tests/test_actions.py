@@ -142,7 +142,7 @@ async def test_old_planner_retries_comfort_without_economic_step(
 
     units = [{"blocked": False, "economic_step": offer}, {"blocked": False}]
     if carried:
-        units.append({"blocked": False, "last_known": True, "setpoint_margin_c": 1})
+        units.append({"blocked": False, "last_known": True, "head_c": 22})
     payload = {"request_id": "a" * 32, "units": units}
     health = (
         {"service": "climatiq", "api": 1, "heat_start": True}

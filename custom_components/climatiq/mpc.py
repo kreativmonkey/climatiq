@@ -119,7 +119,7 @@ def _options(native, i, p, u, now, command):
         or (command and "hvac_mode" in command)
     ):
         return {}
-    low, high, room = u["min_c"], u["max_c"], u["room_c"]
+    room = u["room_c"]
     target, step = u["setpoint_c"], p["step_c"]
     if (
         step not in (0.5, 1)
@@ -130,30 +130,24 @@ def _options(native, i, p, u, now, command):
     # Use two real reports before adding any discretion beyond the normal relay.
     if not any(60 <= age - p["samples"][-1][0] <= 900 for age, _ in p["samples"]):
         return {}
+    head = p.get("head_c")
+    can_lower = head is None or target > head - 1
     if command and command["index"] == i:
-        u["options"].append({"setpoint_c": command["to_c"]})
-    if low <= room <= high:
-        # Only the guard's narrowed raise limit can compensate a warm head.
-        # Economic preheating at the comfort target stays inside the band.
+        if command["to_c"] >= target or can_lower:
+            u["options"].append({"setpoint_c": command["to_c"]})
+    else:
         middle = u["target_c"]
-        margin = p.get("mpc_raise_margin_c")
         if (
-            type(margin) not in (int, float)
-            or not 0 < margin <= 3
-            or margin % 0.5
-            or room >= middle
-        ):
-            margin = 0
-        if (
-            room >= middle
+            can_lower
+            and room >= middle
             and room + u["trend"] >= middle
-            and target - step >= max(low, p["device_min_c"])
+            and target - step >= max(16, p["device_min_c"])
         ):
             u["options"].append({"setpoint_c": target - step})
         if (
             room < middle
             or (room == middle and native.entry.data.get("economic_control") is True)
-        ) and target + step <= min(high + margin, p["device_max_c"], 30):
+        ) and target + step <= min(p["device_max_c"], 30):
             u["options"].append({"setpoint_c": target + step})
     if "quiet" in u:
         option = native.fan.quiet_option(i, p, u["target_c"], now)

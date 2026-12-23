@@ -6,6 +6,8 @@
 
 Set a comfort range for each room. See how warm it is by the sofa, adjust the indoor unit and tell ClimatIQ when the room feels cold or the fan sounds too loud.
 
+ClimatIQ trusts the external room sensor. It can raise or lower the setpoint across the full device range within 16–30 °C. It follows the device’s step size. After 30 minutes without a valid report, native control opens a Home Assistant Repairs issue. The next valid report clears it.
+
 - **One view per outdoor unit.** Group indoor units and see which rooms are outside their comfort range.
 - **You're in control.** Manual setpoint and fan changes pause heating control for 30 minutes. Switching a unit off manually prevents automatic restarts until you return control.
 - **Local by design.** The app plans and checks heating commands. The integration keeps device IDs and Home Assistant permissions local to Home Assistant.
