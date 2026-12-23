@@ -215,7 +215,7 @@ def _close(left, right):
     return math.isclose(left, right, rel_tol=1e-8, abs_tol=1e-7)
 
 
-def store(hass, entry_id) -> Store:
+def store(hass, entry_id, *, rejected=False) -> Store:
     """Separate atomic private storage: climatiq.<entry_id>.thermal, version 1."""
     _require(
         type(entry_id) is str
@@ -224,7 +224,7 @@ def store(hass, entry_id) -> Store:
     return Store(
         hass,
         FORMAT_VERSION,
-        f"{DOMAIN}.{entry_id}.thermal",
+        f"{DOMAIN}.{entry_id}.thermal" + (".rejected" if rejected else ""),
         private=True,
         atomic_writes=True,
         serialize_in_event_loop=False,

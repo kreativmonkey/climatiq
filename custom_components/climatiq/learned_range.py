@@ -5,7 +5,7 @@ Call learned_range separately for each indoor unit, using sorted fresh rows
 objects, storage, clock, dependencies or control writes are used.
 
 After 15 minutes at unchanged reported settings, require >=30 minutes and
-seven readings, gaps <=5 minutes, room span <=0.3 K and drift <=0.2 K/hour.
+seven readings, gaps <=360 seconds, room span <=0.3 K and drift <=0.2 K/hour.
 Every temperature must be within 0.25 K of the user band. Each direction gets
 one representative window per UTC day, >=6 hours apart, with >=3 days needed.
 These are separated observations, not a causal proof of useful heat delivery.
@@ -32,7 +32,7 @@ from statistics import linear_regression, median
 
 SETTLE_S = 900
 WINDOW_S = 1800
-MAX_GAP_S = 300
+MAX_GAP_S = 360  # Allow a missed poll and jitter between five-minute bins.
 MIN_DAYS = 3
 SEPARATION_S = 21600
 
@@ -202,7 +202,7 @@ def learned_range(rows, min_c, max_c, step_c):
         signature = (data["setpoint_c"], data.get("fan_mode"))
         if (
             not _number(source_at)
-            or not 0 <= at - source_at <= MAX_GAP_S
+            or not 0 <= at - source_at <= 300
             or (report_at is not None and source_at < report_at)
         ):
             rejected["stale_or_repeated_room_report"] += 1

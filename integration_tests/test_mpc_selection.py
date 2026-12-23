@@ -34,6 +34,11 @@ def test_actuation_guards_and_rising_room():
     rooms = [room(now_c=21.2, rate=-0.6)]
     assert choose(rooms, 0, {}, explore=True) is None
     rooms = [room(now_c=20.9, rate=0.1, can_restart=True)]
+    assert choose(rooms, 0, {}, explore=True) == (0, "restart")
+    # Reaching the lower limit in exactly 30 minutes is fast enough to wait.
+    rooms = [room(now_c=20.9, rate=0.2, can_restart=True)]
+    assert choose(rooms, 0, {}, explore=True) is None
+    rooms = [room(now_c=20.9, rate=0.6, can_restart=True)]
     assert choose(rooms, 0, {}, explore=True) is None
 
 

@@ -22,6 +22,7 @@ from .api import BackendError, control
 from .economic import economic_step_valid
 from .fan_control import FanControl
 from .selection import DeviceSelection
+from .core.selection import needs_recovery
 from .selection_repairs import update_selection_issues
 from .quality import LAST_KNOWN_MAX_AGE_S
 from .mpc import PredictiveControl
@@ -31,6 +32,7 @@ _LOGGER = logging.getLogger(__name__)
 INTERVAL = timedelta(minutes=15)
 HANDOVER = timedelta(minutes=30)
 READBACK = timedelta(seconds=90)
+LATE_STOP_GRACE = timedelta(minutes=5)
 RESTORE_SETTLE = timedelta(seconds=60)
 
 
@@ -162,6 +164,18 @@ def _valid_restored(data):
         or (result["observed_c"] is not None and not _finite(result["observed_c"]))
         or result["result"] not in ("confirmed", "timeout", "changed")
         or _timestamp(result["at"]) is None
+        or ("stop_expires" in result and _timestamp(result["stop_expires"]) is None)
+        or ("priority_after" in result and _timestamp(result["priority_after"]) is None)
+        or (
+            "awaiting_mode" in result
+            and (
+                result["awaiting_mode"] is not True
+                or result.get("requested_mode") != "off"
+                or "stop_expires" not in result
+                or result.get("observed_mode") not in (None, "heat")
+                or result["result"] != "timeout"
+            )
+        )
         for entity, result in readback.items()
     ):
         return False
@@ -178,11 +192,28 @@ def _valid_restored(data):
         for entity, reason in attention.items()
     ):
         return False
+    cycles = data.get("overheat_cycles", {})
+    if not isinstance(cycles, dict) or any(
+        not _climate_id(entity)
+        or not isinstance(cycle, dict)
+        or _timestamp(cycle.get("stop")) is None
+        or cycle.get("hours") not in (2, 4, 8)
+        or ("restart" in cycle and _timestamp(cycle["restart"]) is None)
+        for entity, cycle in cycles.items()
+    ):
+        return False
     stopped = data.get("auto_stopped", {})
     if not isinstance(stopped, dict) or any(
         not _climate_id(entity)
         or _timestamp(at) is None
-        or data["observed"].get(entity, [None])[0] != "off"
+        or (
+            data["observed"].get(entity, [None])[0] != "off"
+            and not (
+                data["observed"].get(entity, [None])[0] == "heat"
+                and readback.get(entity, {}).get("awaiting_mode")
+                and attention.get(entity) == "unconfirmed_stop"
+            )
+        )
         for entity, at in stopped.items()
     ):
         return False
@@ -255,7 +286,12 @@ def _verified_device(device):
 
 
 def _settings(device):
-    if not _verified_device(device):
+    return _reported_settings(device) if _verified_device(device) else None
+
+
+def _reported_settings(device):
+    """Read displayed settings. Only verified devices may authorize control."""
+    if device is None or device.state in ("unknown", "unavailable"):
         return None
     attrs = device.attributes
     target = attrs.get("temperature")
@@ -337,7 +373,7 @@ def _last_known_demand(profile, direction):
     )
 
 
-def _extended_evidence(profile, direction):
+def _extended_evidence(profile, direction, *, owned=False):
     """Recheck a continuous, non-recovering deviation at the HA boundary."""
     if profile.get("last_known") is True:
         return _last_known_demand(profile, direction)
@@ -345,7 +381,7 @@ def _extended_evidence(profile, direction):
     if len(samples) < 2 or not 0 <= samples[-1][0] <= 300:
         return False
     latest, value = samples[-1]
-    if direction * (value - samples[-2][1]) > 0:
+    if not owned and direction * (value - samples[-2][1]) > 0:
         return False
     bound = profile["min_c"] if direction > 0 else profile["max_c"]
     previous = None
@@ -366,15 +402,15 @@ def _extended_evidence(profile, direction):
             times.append(-age)
             values.append(temp)
         previous = age
-    return (
-        covered
-        and len(times) >= 2
-        and times[0] - times[-1] >= 60
-        and direction * linear_regression(times, values).slope <= 0
-    )
+    if not covered or len(times) < 2 or times[0] - times[-1] < 60:
+        return False
+    slope = linear_regression(times, values).slope
+    if owned:
+        return needs_recovery(value, bound, slope * 3600)
+    return direction * slope <= 0
 
 
-def _safe_step(profile, command, *, predictive_start=False):
+def _safe_step(profile, command, *, predictive_start=False, owned=False):
     before, after = command["from_c"], command["to_c"]
     low, high, step = (
         profile["device_min_c"],
@@ -403,7 +439,7 @@ def _safe_step(profile, command, *, predictive_start=False):
             max(16, low, midpoint) <= after <= min(30, high, profile["max_c"])
             and (after - low) % step == 0
             and after - step < midpoint
-            and (predictive_start or _extended_evidence(profile, 1))
+            and (predictive_start or _extended_evidence(profile, 1, owned=owned))
         )
     if (
         profile["blocked"]
@@ -705,8 +741,11 @@ class NativeControl:
             pending.get("stop")
             or pending["entity"] in self.data.get("auto_stopped", {})
         ):
-            # A matching mode after downtime cannot identify who stopped it.
-            pending["expires"] = dt_util.utcnow().isoformat()
+            # Keep the original deadline. A reload cannot verify the handoff,
+            # but an observed off state still needs a path back to heat.
+            self.data.setdefault("selection_attention", {})[pending["entity"]] = (
+                "unconfirmed_stop" if pending.get("stop") else "unconfirmed_restart"
+            )
         if pending and pending["entity"] not in self.devices:
             self.data["pending"] = None
         owned = self.data.get("fan_owned")
@@ -795,11 +834,15 @@ class NativeControl:
         async with self.lock:
             if not self.running:
                 return
-            if self._observe(entity, device, dt_util.utcnow()):
+            changed = self._observe(entity, device, dt_util.utcnow())
+            if changed:
                 await self._save()
-                for sensor in self.hass.data[DOMAIN]:
-                    if sensor.coordinator.config_entry is self.entry:
-                        sensor.async_write_ha_state()
+            # Verification can change without altering persisted settings.
+            for sensor in self.hass.data[DOMAIN]:
+                if sensor.coordinator.config_entry is self.entry and (
+                    changed or sensor.climate == entity
+                ):
+                    sensor.async_write_ha_state()
 
     def _observe(self, entity, device, now):
         settings = _settings(device)
@@ -841,7 +884,14 @@ class NativeControl:
         if not expired and (
             settings is None
             or (
-                (stopping or entity in self.data.get("auto_stopped", {}))
+                (
+                    stopping
+                    or (
+                        old
+                        and old[0] == "off"
+                        and entity in self.data.get("auto_stopped", {})
+                    )
+                )
                 and settings[0] == "off"
                 and settings[1] is None
                 and (not stopping or settings[2] in (None, pending["settings"][2]))
@@ -886,6 +936,7 @@ class NativeControl:
             if stopping:
                 self.data["readback"][entity].update(
                     requested_mode="off",
+                    stop_expires=pending["expires"],
                     observed_mode=settings[0] if settings else None,
                     reason=pending.get("reason"),
                 )
@@ -895,7 +946,7 @@ class NativeControl:
                 ]
             if not confirmed:
                 _LOGGER.warning(
-                    "Heating step unconfirmed for %s (requested %s, observed %s). Pausing control",
+                    "Heating step unconfirmed for %s (requested %s, observed %s)",
                     entity,
                     pending["settings"][1],
                     settings[1] if settings else None,
@@ -914,6 +965,90 @@ class NativeControl:
                     **{k: record[k] for k in ("result", "requested_c", "observed_c")},
                 }
             )
+        if (
+            (stopping or restarting)
+            and not acknowledged
+            and (expired or (settings and settings != old))
+        ):
+            self.data.setdefault("selection_attention", {})[entity] = (
+                "unconfirmed_stop" if stopping else "unconfirmed_restart"
+            )
+            if restarting:
+                # Yield the next slot to a peer. Measure from dispatch so
+                # polling jitter cannot cost the cold room a second slot.
+                record["priority_after"] = (
+                    _timestamp(pending["expires"]) - READBACK + 2 * INTERVAL
+                ).isoformat()
+            if (
+                settings is None
+                or (
+                    settings[0] == "off"
+                    and (
+                        not stopping
+                        or now <= _timestamp(pending["expires"]) + LATE_STOP_GRACE
+                    )
+                )
+                or (stopping and settings == old)
+            ):
+                # Incomplete off feedback is not a manual handover. Retain the
+                # stop and require fresh demand before retrying a restart.
+                if stopping and (settings is None or settings == old):
+                    record["awaiting_mode"] = True
+                    self.data.setdefault("auto_stopped", {})[entity] = now.isoformat()
+                elif settings:
+                    self.data["observed"][entity] = settings
+                    if stopping:
+                        self.selection.stopped(entity, now, pending.get("reason"))
+                self.data["pending"] = None
+                self.boosts.pop(entity, None)
+                self.prepared = None
+                return True
+            if stopping and settings[0] == "heat":
+                # A handover during readback still counts as a failed stop.
+                self.selection.record_stop_attempt(entity, now, pending.get("reason"))
+        if not expected and settings:
+            readback = self.data.get("readback", {}).get(entity, {})
+            if readback.get("awaiting_mode"):
+                # A late off has a shorter grace period than the control slot.
+                # A later manual off must still reach the handover below.
+                deadline = _timestamp(readback["stop_expires"])
+                if settings == old and now < deadline + INTERVAL - READBACK:
+                    return False
+                del readback["awaiting_mode"]
+                if settings[0] == "off" and now <= deadline + LATE_STOP_GRACE:
+                    self.selection.stopped(entity, now, readback.get("reason"))
+                    self.data["observed"][entity] = settings
+                    return True
+                self.data.get("auto_stopped", {}).pop(entity, None)
+                if settings[0] == "heat":
+                    self.selection.record_stop_attempt(
+                        entity, now, readback.get("reason")
+                    )
+                if settings == old:
+                    return True
+            if (
+                entity in self.data.get("auto_stopped", {})
+                and settings[0] == "off"
+                and settings != old
+                and (
+                    old[1] is None
+                    or old[1] == settings[1]
+                    or (
+                        "stop_expires" in readback
+                        and now < _timestamp(readback["stop_expires"])
+                    )
+                    or (
+                        self.data.get("selection_attention", {}).get(entity)
+                        == "unconfirmed_restart"
+                        and settings[1] == readback.get("requested_c")
+                        and old[1] != settings[1]
+                    )
+                )
+            ):
+                # Off fan reports never establish a handover. A late target
+                # may complete a partial report or our own preparation.
+                self.data["observed"][entity] = settings
+                return True
         if acknowledged:
             # Only unwind acknowledged increases made in this session. A
             # user's already elevated starting target is the immutable floor.
@@ -939,31 +1074,34 @@ class NativeControl:
                 self.boosts.pop(entity, None)
             # Some integrations ignore hvac_mode on set_temperature. Only
             # prepare a second call after the setpoint is echoed while off.
-            if stopping and self.running:
-                self.data.setdefault("auto_stopped", {})[entity] = now.isoformat()
-                self.data["last_selection_stop"] = now.isoformat()
+            if stopping:
+                self.selection.stopped(entity, now, pending.get("reason"))
             elif settings[0] == "heat":
+                cycle = self.data.get("overheat_cycles", {}).get(entity)
+                if restarting and cycle and "restart" not in cycle:
+                    cycle["restart"] = now.isoformat()
                 self.data.get("selection_attention", {}).pop(entity, None)
                 self.data.get("auto_stopped", {}).pop(entity, None)
             elif settings[0] == "off" and self.running:
                 self.prepared = (entity, settings, now + READBACK)
             self.data["pending"] = None
         elif expired or (old is not None and settings != old):
-            if stopping or restarting:
-                self.data.setdefault("selection_attention", {})[entity] = (
-                    "unconfirmed_stop" if stopping else "unconfirmed_restart"
-                )
-            elif (
+            if (
                 entity in self.data.get("auto_stopped", {})
                 and settings
                 and settings[0] == "off"
             ):
-                # A changed target or fan can be a handover. Never infer
+                # A changed target can be a handover. Never infer
                 # permission to restart from it, but surface the lost recovery.
                 self.data.setdefault("selection_attention", {})[entity] = (
                     "changed_while_stopped"
                 )
-            elif settings and settings[0] == "heat" and settings[1] is not None:
+            elif (
+                not (stopping or restarting)
+                and settings
+                and settings[0] == "heat"
+                and settings[1] is not None
+            ):
                 self.data.get("selection_attention", {}).pop(entity, None)
             self.cancel_heat(entity)
             self.data.get("auto_stopped", {}).pop(entity, None)
@@ -973,7 +1111,7 @@ class NativeControl:
             self.data["paused"][entity] = (now + HANDOVER).isoformat()
             if entity in self.entry.data.get("automatic_heat", []):
                 if (settings and settings[0] == "off") or (
-                    expected and old and (old[0] == "off" or stopping)
+                    expected and old and old[0] == "off" and not restarting
                 ):
                     # The timestamp identifies this pause for compare-and-resume.
                     # Manual off or an unconfirmed start never expires on a timer.
@@ -1018,15 +1156,30 @@ class NativeControl:
             else None
         )
 
+    def unverified_device(self, entity):
+        state = self.hass.states.get(entity)
+        return bool(
+            state
+            and (
+                state.attributes.get("assumed_state")
+                or state.attributes.get("restored")
+            )
+        )
+
     def status(self, entity):
         if not self.running or not self.online or not self._compatible():
             return "disconnected", None
+        until = self._paused(entity)
+        if until:
+            return "paused", until
+        if self.unverified_device(entity):
+            return "blocked", None
+        state = self.hass.states.get(entity)
         if (
             entity in self.holding
             and entity not in self.restoring
             and not self.data["pending"]
         ):
-            state = self.hass.states.get(entity)
             if (
                 state
                 and (
@@ -1041,12 +1194,10 @@ class NativeControl:
                     for e in self.devices
                 )
             ):
-                until = self._paused(entity)
-                return ("paused", until) if until else ("holding", None)
+                return "holding", None
         if entity not in self.allowed or self.data["pending"]:
             return "blocked", None
-        until = self._paused(entity)
-        return ("paused", until) if until else ("active", None)
+        return "active", None
 
     def cancel_heat(self, entity, record_id=None):
         request = self.heat_requests.get(entity)
@@ -1122,8 +1273,9 @@ class NativeControl:
             if (
                 not self._compatible()
                 or self.status(entity) != ("paused", until)
+                or entity not in self.data["observed"]
                 or self.data["observed"].get(entity)
-                != _settings(self.hass.states.get(entity))
+                != _reported_settings(self.hass.states.get(entity))
             ):
                 raise ServiceValidationError(
                     "Manual pause changed or device unavailable"
@@ -1335,10 +1487,12 @@ class NativeControl:
             _permit_starts(self.hass, self.entry.data, profiles)
             if self.selection.observe(profiles, outdoor, now):
                 await self._save()
+            readbacks = self.data.get("readback", {})
             self.allowed = {
                 entity
                 for i, entity in enumerate(self.devices)
                 if entity not in self.restoring
+                and not readbacks.get(entity, {}).get("awaiting_mode")
                 and (
                     self._can_use(i, profiles[i])
                     or (entity in self.last_known and profiles[i]["mode"] == "off")
@@ -1465,7 +1619,11 @@ class NativeControl:
                 ) or (
                     not rollback
                     and not economic
-                    and not _safe_step(units[index], command)
+                    and not _safe_step(
+                        units[index],
+                        command,
+                        owned=self.devices[index] in self.data.get("auto_stopped", {}),
+                    )
                 ):
                     self.online = False
                     _LOGGER.warning(
@@ -1479,8 +1637,19 @@ class NativeControl:
                 index = command["index"]
                 rollback = economic = False
             device_offer = None
+            cold_owned = {
+                i
+                for i, unit in enumerate(units)
+                if self.devices[i] in self.data.get("auto_stopped", {})
+                and unit["samples"]
+                and unit["samples"][-1][1] < unit["min_c"]
+                and not (
+                    (after := readbacks.get(self.devices[i], {}).get("priority_after"))
+                    and now < _timestamp(after)
+                )
+            }
             if (
-                command is None
+                (command is None or (cold_owned and "hvac_mode" not in command))
                 and not rollbacks
                 and not self.heat_requests
                 and (not waiting or continuation)
@@ -1490,6 +1659,16 @@ class NativeControl:
                 and not any(u.get("economic_step") for u in units)
             ):
                 device_offer = self.selection.choose(units, dt_util.utcnow())
+                # Only a cold, owned restart outranks a normal correction.
+                if (
+                    command
+                    and device_offer
+                    and (
+                        device_offer["index"] not in cold_owned
+                        or device_offer.get("hvac_mode") != "heat"
+                    )
+                ):
+                    device_offer = None
                 if device_offer:
                     index = device_offer["index"]
                     entity = self.devices[index]
@@ -1513,6 +1692,8 @@ class NativeControl:
                     ):
                         self.selection.diagnostics[entity] = "blocked"
                         device_offer = None
+                        if command:
+                            index = command["index"]
                     else:
                         command = device_offer
                         rollback = economic = False

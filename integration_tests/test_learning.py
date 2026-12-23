@@ -11,6 +11,7 @@ from homeassistant.util import dt as dt_util
 from scripts.prepare_history import prepare
 from custom_components.climatiq.learning import Learning
 from custom_components.climatiq.thermal import ThermalModel
+from custom_components.climatiq.thermal_store import store
 from integration_tests.test_native import ATTRS, CLIMATE, ROOM, plant as plant, refresh
 
 
@@ -587,3 +588,75 @@ async def test_last_known_rejects_economy_even_with_favorable_validated_plan(
     assert requests[-1]["units"][0]["last_known"] is True
     assert "economic_step" not in requests[-1]["units"][0]
     assert writes == []
+
+
+async def test_range_with_poll_jitter_and_manual_refresh(hass, plant):
+    entry, _, _ = plant
+    model = Learning(hass, entry, {CLIMATE: ThermalModel()})
+    start = dt_util.utcnow().timestamp() // 300 * 300 - 3 * 86400
+    for day in range(3):
+        polls = [30.05 * i + 12 for i in range(120)]
+        for offset in sorted([*polls, 1201]):
+            at = start + day * 86400 + offset
+            model.record(
+                CLIMATE,
+                at,
+                22,
+                {"mode": "heat", "setpoint_c": 25, "room_reported_at": at - 1},
+            )
+    assert model.suggestions[CLIMATE]["status"] == "supported_observation"
+
+
+@pytest.mark.parametrize("mismatch", [{"schema": 2}, {"entry_id": "other"}])
+async def test_mismatched_checkpoint_is_preserved_and_replaced(hass, plant, mismatch):
+    entry, _, _ = plant
+    model = Learning(hass, entry, {CLIMATE: ThermalModel()})
+    bad = {"schema": 1, "entry_id": entry.entry_id, "rooms": {}, **mismatch}
+    await model.storage.async_save(bad)
+    await model.load()
+    assert model.writable
+    assert model.diagnostics(CLIMATE, None)["thermal_history"] == "checkpoint_mismatch"
+    model.record(
+        CLIMATE, dt_util.utcnow().timestamp(), 22, {"mode": "heat", "setpoint_c": 23}
+    )
+    await model.save(force=True)
+    assert await store(hass, entry.entry_id, rejected=True).async_load() == bad
+    restored = Learning(hass, entry, {CLIMATE: ThermalModel()})
+    await restored.load()
+    assert restored.sources[CLIMATE] == "restored"
+    assert len(restored.rows[CLIMATE]) == 1
+
+
+@pytest.mark.parametrize("plant", [{"humidity": "sensor.room_humidity"}], indirect=True)
+@pytest.mark.parametrize("scenario", ["re_report", "on_change", "rise_before_room"])
+async def test_heater_rise_veto_with_sparse_updates(hass, plant, freezer, scenario):
+    entry, _, _ = plant
+    attrs = {**ATTRS, "temperature": 23, "current_temperature": 22}
+    hass.states.async_set(CLIMATE, "heat", attrs)
+    with patch(
+        "custom_components.climatiq.coordinator._shared_device", return_value="shared"
+    ):
+        await refresh(hass, entry)
+        if scenario == "rise_before_room":
+            freezer.tick(timedelta(seconds=10))
+            attrs = {**attrs, "current_temperature": 24}
+            hass.states.async_set(CLIMATE, "heat", attrs)
+        freezer.tick(timedelta(seconds=420 if scenario == "on_change" else 15))
+        hass.states.async_set(ROOM, "22", {"unit_of_measurement": "°C"})
+        freezer.tick(timedelta(seconds=5))
+        if scenario != "on_change":
+            hass.states.async_set(CLIMATE, "heat", attrs)
+        if scenario == "on_change":
+            await refresh(hass, entry)
+        freezer.tick(timedelta(seconds=10))
+        hass.states.async_set(CLIMATE, "heat", {**attrs, "current_temperature": 24})
+        await refresh(hass, entry)
+        for tick in range(8):
+            freezer.tick(timedelta(seconds=240))
+            hass.states.async_set(
+                "sensor.room_humidity", str(51 + tick), {"unit_of_measurement": "%"}
+            )
+            await refresh(hass, entry)
+        assert entry.runtime_data.room_quality[CLIMATE]["status"] == (
+            "holding" if scenario == "rise_before_room" else "stale"
+        )

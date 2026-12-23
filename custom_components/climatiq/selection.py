@@ -9,6 +9,7 @@ from statistics import linear_regression
 from homeassistant.util import dt as dt_util
 
 from .core import selection
+from .fan_control import _window
 from .core.selection_history import History
 
 MIN_HEAT = timedelta(minutes=30)
@@ -187,6 +188,36 @@ class DeviceSelection:
             return True
         return False
 
+    def stopped(self, entity, now, reason):
+        self.control.data.setdefault("auto_stopped", {})[entity] = now.isoformat()
+        self.record_stop_attempt(entity, now, reason)
+
+    def record_stop_attempt(self, entity, now, reason):
+        """Throttle both observed stops and ignored requests without claiming ownership."""
+        data = self.control.data
+        data["last_selection_stop"] = now.isoformat()
+        if reason == "overheat":
+            cycles = data.setdefault("overheat_cycles", {})
+            previous = cycles.get(entity)
+            hours = 2
+            if previous and now - dt_util.parse_datetime(previous["stop"]) < timedelta(
+                days=1
+            ):
+                hours = min(8, previous["hours"] * 2)
+            cycles[entity] = {"stop": now.isoformat(), "hours": hours}
+
+    def _overheat_allowed(self, entity, now, excess):
+        config = self.control.entry.data
+        if excess <= 1 and not _window(config, now):
+            return False
+        cycle = self.control.data.get("overheat_cycles", {}).get(entity)
+        return (
+            not cycle
+            or now - dt_util.parse_datetime(cycle["stop"]) >= timedelta(days=1)
+            or now - dt_util.parse_datetime(cycle.get("restart", cycle["stop"]))
+            >= timedelta(hours=cycle["hours"])
+        )
+
     def _room(self, i, profile, now):
         c = self.control
         entity = c.devices[i]
@@ -223,6 +254,7 @@ class DeviceSelection:
                         current <= upper
                         or (
                             minimum > upper
+                            and self._overheat_allowed(entity, now, current - upper)
                             and current + rate * selection.HORIZON_HOURS > upper
                             and target - step
                             < max(lower - self.reduction_limits.get(entity, 0), low, 16)
