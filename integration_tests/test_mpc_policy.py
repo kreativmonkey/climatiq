@@ -584,3 +584,36 @@ def test_mpc_compensates_warm_head(offset):
 def test_offset_without_margin_stops_at_band_limit(margin):
     trace = offset_loop(2, margin, setpoint=23)
     assert max(sp for _, sp in trace) == trace[-1][1] == 23
+
+
+@pytest.mark.parametrize(("start", "setting"), [(21.2, 21), (22.8, 23), (22.5, 22.5)])
+@pytest.mark.parametrize("offset", [0, 2])
+def test_eight_hour_target_convergence_without_cycling(start, setting, offset):
+    trace = offset_loop(offset, 3, start, setting + offset)
+    assert all(abs(t - 22) <= 0.25 for t, _ in trace[16:])
+    assert len({sp for _, sp in trace[16:]}) == 1
+    moves = [b - a for (_, a), (_, b) in zip(trace, trace[1:]) if b != a]
+    assert sum(a * b < 0 for a, b in zip(moves, moves[1:])) <= 1
+
+
+@pytest.mark.parametrize(("temp", "trend"), [(22.24, 0), (22.6, -0.09)])
+def test_no_extra_step_while_cooling_or_near_target(temp, trend):
+    current = frame(
+        room(
+            room_c=temp,
+            trend=trend,
+            target_c=22,
+            setpoint_c=22.5,
+            options=[{"setpoint_c": 22}],
+        )
+    )
+
+    def predictor(state, current, actions):
+        u = actions[0]
+        return {
+            "rooms_c": [u["room_c"] - 0.03 * (u["setpoint_c"] == 22)],
+            "power_w": 500,
+            "confidence": 1,
+        }
+
+    assert plan({}, current, [], None, predictor=predictor)["change"] == {}

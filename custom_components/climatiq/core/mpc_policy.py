@@ -237,6 +237,19 @@ def _immediate_comfort(candidate, baseline, initial):
     unit = initial[index]
     temp = unit["room_c"]
     predicted = candidate.rooms[0][index]
+    target = unit.get("target_c", (unit["min_c"] + unit["max_c"]) / 2)
+    # A typical half-degree step moves the room about 0.15 K per quarter.
+    # Leave 0.25 K of hysteresis and treat drift below 0.01 K as stationary.
+    # Offset one change and the small movement cost only for useful cooling.
+    if (
+        change.get("setpoint_c", unit["setpoint_c"]) < unit["setpoint_c"]
+        and target + 0.25 < temp <= unit["max_c"]
+        and unit["trend"] >= -0.01
+        and baseline.rooms[0][index] >= temp - 0.01
+        and target <= predicted < temp
+        and predicted < baseline.rooms[0][index]
+    ):
+        return 0.035
     # At the transition to holding, prefer the quieter step first. Require
     # headroom for another 30 minutes at the predicted cooling rate, and
     # don't delay a more effective correction of imminent overheating.
