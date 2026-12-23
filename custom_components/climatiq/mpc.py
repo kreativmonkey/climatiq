@@ -130,12 +130,16 @@ def _options(native, i, p, u, now, command):
     # Use two real reports before adding any discretion beyond the normal relay.
     if not any(60 <= age - p["samples"][-1][0] <= 900 for age, _ in p["samples"]):
         return {}
+    head = p.get("head_c")
+    can_lower = head is None or target > head - 1
     if command and command["index"] == i:
-        u["options"].append({"setpoint_c": command["to_c"]})
+        if command["to_c"] >= target or can_lower:
+            u["options"].append({"setpoint_c": command["to_c"]})
     else:
         middle = u["target_c"]
         if (
-            room >= middle
+            can_lower
+            and room >= middle
             and room + u["trend"] >= middle
             and target - step >= max(16, p["device_min_c"])
         ):

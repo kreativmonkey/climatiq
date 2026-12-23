@@ -561,6 +561,7 @@ def offset_loop(offset, temperature=21.2, setpoint=22):
         command = control(
             {
                 "request_id": "a" * 32,
+                "full_range": True,
                 "outdoor_c": 0,
                 "units": [dict(p, min_c=21, max_c=23, setpoint_c=setpoint)],
             }
@@ -664,3 +665,9 @@ def test_full_range_hot_option():
     )
     _options(native, 0, p, u, None, None)
     assert {"setpoint_c": 20.5} in u["options"]
+    p["head_c"] = 22
+    u["options"].clear()
+    _options(native, 0, p, u, None, None)
+    assert {"setpoint_c": 20.5} not in u["options"]
+    _options(native, 0, p, u, None, {"index": 0, "to_c": 20.5})
+    assert {"setpoint_c": 20.5} not in u["options"]

@@ -459,6 +459,9 @@ def _safe_step(profile, command, *, predictive_start=False, owned=False):
         or not samples
     ):
         return False
+    head = profile.get("head_c")
+    if after < before and head is not None and before <= head - 1:
+        return False
     direction = 1 if after > before else -1
     if profile.get("last_known") is True:
         return _last_known_demand(profile, direction)
@@ -470,9 +473,9 @@ def _safe_step(profile, command, *, predictive_start=False, owned=False):
     if direction * (latest - samples[-2][1]) > 0:
         return False
     bound = low if direction > 0 else high
-    # A falling room below midpoint can recover from a low device setting,
-    # and a rising room above midpoint from a high setting.
-    if direction * (before - bound) < 0 and latest != samples[-2][1]:
+    if direction > 0 and before < low <= latest and latest < samples[-2][1]:
+        if head is not None and after > head:
+            return False
         bound = midpoint
     for age, value in reversed(samples):
         if age > 600 or direction * (value - bound) >= 0:
@@ -575,7 +578,12 @@ async def shadow_assessment(hass, config, profiles, outdoor, snapshot):
         command = await control(
             hass,
             config["url"],
-            {"units": units, "outdoor_c": outdoor, "request_id": uuid4().hex},
+            {
+                "units": units,
+                "outdoor_c": outdoor,
+                "request_id": uuid4().hex,
+                "full_range": True,
+            },
             mode="shadow",
         )
         if snapshot != input_snapshot(hass, config["units"]):
@@ -1476,7 +1484,12 @@ class NativeControl:
                 command = await control(
                     self.hass,
                     self.entry.data["url"],
-                    {"units": units, "outdoor_c": outdoor, "request_id": uuid4().hex},
+                    {
+                        "units": units,
+                        "outdoor_c": outdoor,
+                        "request_id": uuid4().hex,
+                        "full_range": True,
+                    },
                     mode="native",
                     readback=self.readback_event,
                 )

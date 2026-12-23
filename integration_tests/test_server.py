@@ -529,6 +529,7 @@ def test_preview_standalone_import(tmp_path):
 
 def control_payload(units=None):
     return {
+        "full_range": True,
         "request_id": "abcdef0123456789abcdef0123456789",
         "outdoor_c": 5,
         "units": units if units is not None else [dict(preview_unit(), blocked=False)],

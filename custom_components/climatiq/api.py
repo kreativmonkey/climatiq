@@ -107,18 +107,18 @@ async def control(hass, url, payload, *, mode, readback=None):
                 health = {}
             strip_economy = health.get("economic_step") is not True
         for i, unit in enumerate(units):
+            unit.pop("head_c", None)
             if strip_economy:
                 unit.pop("economic_step", None)
             if unit.get("last_known"):
                 excluded.add(i)
                 unit["blocked"] = True
                 unit.pop("last_known")
-                unit.pop("setpoint_margin_c", None)
-        if not excluded and not strip_economy:
+        if not excluded and not strip_economy and not payload.get("full_range"):
             raise
-        data = await _request(
-            hass, url, "control", dict(payload, units=units), headers=headers
-        )
+        retry = dict(payload, units=units)
+        retry.pop("full_range", None)
+        data = await _request(hass, url, "control", retry, headers=headers)
     if (
         set(data) != {"request_id", "command"}
         or data["request_id"] != payload["request_id"]

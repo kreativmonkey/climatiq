@@ -307,6 +307,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             "device_max_c": temperature("max_temp"),
             "step_c": step,
             "setpoint_c": temperature("temperature"),
+            "head_c": temperature("current_temperature"),
             "samples": [
                 [round((now - stamp).total_seconds(), 6), value]
                 for stamp, value in samples
@@ -915,7 +916,11 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     {
                         "outdoor_c": payload["outdoor_c"],
                         "units": [
-                            {k: v for k, v in profile.items() if k != "last_known"}
+                            {
+                                k: v
+                                for k, v in profile.items()
+                                if k not in ("last_known", "head_c")
+                            }
                             for profile in profiles
                         ],
                     },

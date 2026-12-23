@@ -977,8 +977,9 @@ async def test_last_known_expires_during_intent_save(hass, plant, freezer):
 async def test_older_planner_only_gets_fresh_peers_after_rejection(hass, index):
     payload = {
         "request_id": "f" * 32,
+        "full_range": True,
         "units": [
-            {"last_known": True, "setpoint_margin_c": 2, "blocked": False},
+            {"last_known": True, "head_c": 22, "blocked": False},
             {"blocked": False},
         ],
     }
@@ -995,6 +996,7 @@ async def test_older_planner_only_gets_fresh_peers_after_rejection(hass, index):
         else:
             with pytest.raises(api.BackendError):
                 await api.control(hass, "http://backend", payload, mode="native")
+    assert "full_range" not in request.call_args.args[3]
     assert request.call_args.args[3]["units"] == [{"blocked": True}, {"blocked": False}]
     assert payload["units"][0]["last_known"]
 
@@ -1211,7 +1213,7 @@ async def test_unverified_echo_waits_for_real_readback(hass, plant, flag, freeze
 @pytest.mark.parametrize(
     "plant,room,limit",
     [
-        ({"min_c": 23, "max_c": 24}, 24.6, 16),
+        ({"min_c": 23, "max_c": 24}, 24.6, 18),
         ({"min_c": 21.5, "max_c": 23}, 20.9, 30),
         (
             {
@@ -1221,7 +1223,7 @@ async def test_unverified_echo_waits_for_real_readback(hass, plant, flag, freeze
                 "setpoint_reduction_c": 1,
             },
             24.6,
-            16,
+            18,
         ),
     ],
     indirect=["plant"],
@@ -1252,12 +1254,14 @@ async def test_full_range(hass, plant, freezer, room, limit):
         hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": current})
         await hass.async_block_till_done()
     assert current == limit
-    if limit == 16:
+    assert requests[-1]["full_range"] is True
+    assert requests[-1]["units"][0]["head_c"] == 19
+    if limit == 18:
         for value in (23.4, 23.2):
             freezer.tick(timedelta(minutes=2))
             report(value)
             await refresh(hass, entry)
-        assert writes[-1]["temperature"] == 16.5
+        assert writes[-1]["temperature"] == 18.5
 
 
 async def test_sensor_silence_repairs(hass, plant, freezer):
@@ -1287,3 +1291,26 @@ async def test_sensor_silence_repairs(hass, plant, freezer):
     await refresh(hass, entry)
     assert not issues()
     assert not writes
+
+
+def test_relay_rejects_satisfied_head_and_in_band_reduction():
+    from custom_components.climatiq.native import _safe_step
+
+    profile = dict(
+        mode="heat",
+        blocked=False,
+        min_c=21.5,
+        max_c=23,
+        device_min_c=16,
+        device_max_c=30,
+        step_c=0.5,
+        setpoint_c=21.5,
+        samples=[[90, 23.6], [0, 23.6]],
+    )
+    down = dict(from_c=21.5, to_c=21)
+    assert _safe_step(profile, down)
+    assert not _safe_step(dict(profile, head_c=22.5), down)
+    assert not _safe_step(
+        dict(profile, setpoint_c=24, samples=[[90, 22.5], [0, 22.8]]),
+        dict(from_c=24, to_c=23.5),
+    )

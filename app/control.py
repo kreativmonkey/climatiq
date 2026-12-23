@@ -44,22 +44,16 @@ def _direction(unit):
         return 1
     if min(values) > unit["max_c"] and last >= before and slope >= 0:
         return -1
-    midpoint = (unit["min_c"] + unit["max_c"]) / 2
-    if unit["mode"] == "heat" and unit["setpoint_c"] is not None:
-        if (
-            unit["setpoint_c"] < unit["min_c"]
-            and max(values) < midpoint
-            and last < before
-            and slope < 0
-        ):
-            return 1
-        if (
-            unit["setpoint_c"] > unit["max_c"]
-            and min(values) > midpoint
-            and last > before
-            and slope > 0
-        ):
-            return -1
+    if (
+        unit.get("full_range")
+        and unit["mode"] == "heat"
+        and unit["setpoint_c"] is not None
+        and unit["setpoint_c"] < unit["min_c"] <= last
+        and max(values) < (unit["min_c"] + unit["max_c"]) / 2
+        and last < before
+        and slope < 0
+    ):
+        return 1
     return 0
 
 
@@ -85,6 +79,21 @@ def _persistent_deviation(unit, direction):
     )
 
 
+def _allowed_target(unit, target):
+    current = unit["setpoint_c"]
+    head = unit.get("head_c")
+    if not unit.get("full_range"):
+        return unit["min_c"] <= target <= unit["max_c"]
+    if head is None:
+        return True
+    if target < current:
+        return current > head - 1
+    # In-band recovery should stop once the head can maintain its temperature.
+    if current < unit["min_c"] <= unit["samples"][-1][1]:
+        return target <= head
+    return True
+
+
 def _command(index, unit, direction):
     """Check the local plan against permitted evidence, device grid and bounds."""
     if unit["blocked"] or unit["mode"] != "heat" or direction not in (-1, 1):
@@ -103,6 +112,8 @@ def _command(index, unit, direction):
         return None
     proposed = current + direction * step
     if not max(Decimal(16), low) <= proposed <= min(Decimal(30), Decimal(str(high))):
+        return None
+    if not _allowed_target(unit, float(proposed)):
         return None
     return {"index": index, "from_c": float(current), "to_c": float(proposed)}
 
@@ -200,6 +211,8 @@ def _economic_command(index, unit):
             or slope > 0
         ):
             return None
+    if not _allowed_target(unit, float(target)):
+        return None
     return {"index": index, "from_c": float(current), "to_c": float(target)}
 
 
@@ -217,7 +230,11 @@ def control(data):
     a single heat setpoint step without inferring trend or persistence. HA
     owns report consumption; fresh commands win first.
     """
-    if type(data) is not dict or set(data) != {"request_id", "outdoor_c", "units"}:
+    if (
+        type(data) is not dict
+        or set(data) - {"full_range"} != {"request_id", "outdoor_c", "units"}
+        or type(data.get("full_range", False)) is not bool
+    ):
         raise ValueError
     request_id = data["request_id"]
     if (
@@ -272,6 +289,7 @@ def control(data):
                     if key
                     not in (
                         "blocked",
+                        "head_c",
                         "setpoint_margin_c",
                         "allow_heat_start",
                         "rollback_c",
@@ -280,6 +298,8 @@ def control(data):
                     )
                 }
             )
+            unit["head_c"] = _temperature(raw.get("head_c"), True)
+            unit["full_range"] = data.get("full_range", False)
         except OverflowError as exc:
             raise ValueError from exc
         units.append(
@@ -322,7 +342,7 @@ def control(data):
         elif (
             unit["mode"] == "heat"
             and unit["setpoint_c"] is not None
-            and not unit["min_c"] <= unit["setpoint_c"] <= unit["max_c"]
+            and unit["setpoint_c"] < unit["min_c"]
             and (direction := _direction(unit))
         ):
             candidates.append((0, index, direction))

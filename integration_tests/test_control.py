@@ -152,6 +152,7 @@ def unit(**changes):
 
 def payload(units=None, **changes):
     return {
+        "full_range": True,
         "request_id": REQUEST_ID,
         "outdoor_c": None,
         "units": [unit()] if units is None else units,
@@ -608,6 +609,9 @@ def test_heat_start_competes_by_largest_comfort_violation(call):
         {},
         payload(units=[]),
         payload(units=[unit()] * 257),
+        payload(full_range="true"),
+        payload(full_range=1),
+        payload([unit(head_c=True)]),
         payload(request_id=True),
         payload(request_id="f" * 31),
         payload(request_id="g" * 32),
@@ -1028,3 +1032,32 @@ def test_advance_needs_sixty_seconds_but_attested_return_can_use_two_fresh_repor
         "from_c": 22.5,
         "to_c": 22,
     }
+
+
+def test_legacy_band_cap_keeps_peers_available(call):
+    hot = unit(setpoint_c=20, samples=[[90, 25], [0, 25]])
+    cold = unit(setpoint_c=24, setpoint_margin_c=2)
+    data = payload([hot, cold, unit(samples=[[90, 19.8], [0, 19.8]])])
+    data.pop("full_range", None)
+    assert call(data)["command"] == {"index": 2, "from_c": 22, "to_c": 22.5}
+    assert call(dict(data, full_range=False)) == call(data)
+    assert call(dict(data, full_range=True))["command"] == {
+        "index": 0,
+        "from_c": 20,
+        "to_c": 19.5,
+    }
+
+
+def test_satisfied_head_and_warm_head_recovery(call):
+    hot = unit(setpoint_c=20, head_c=21, samples=[[90, 25], [0, 25]])
+    assert call(payload([hot]))["command"] is None
+    assert call(payload([dict(hot, head_c=None)]))["command"]["to_c"] == 19.5
+    assert call(payload([dict(hot, head_c=20.9)]))["command"]["to_c"] == 19.5
+    assert (
+        call(payload([unit(setpoint_c=25, samples=[[90, 22.5], [0, 23]])]))["command"]
+        is None
+    )
+
+    falling = unit(setpoint_c=19, samples=[[90, 21.2], [0, 21]])
+    assert call(payload([dict(falling, head_c=19.2)]))["command"] is None
+    assert call(payload([dict(falling, head_c=19.5)]))["command"]["to_c"] == 19.5

@@ -188,7 +188,12 @@ def economic_step_valid(profile, step):
         return False
     latest = samples[-1][1]
     if step == "return":
-        return before - 0.5 >= max(floor, 16) and latest >= low
+        head = profile.get("head_c")
+        return (
+            (head is None or before > head - 1)
+            and before - 0.5 >= max(floor, 16)
+            and latest >= low
+        )
     return (
         before + 0.5 <= min(30, ceiling)
         and all(low <= value <= high for _, value in samples)

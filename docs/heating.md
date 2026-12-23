@@ -47,7 +47,11 @@ Changing mode, target or fan speed manually pauses control for 30 minutes. Missi
 
 The **room comfort range** describes how warm you want the room to feel. The **device setpoint** is the target the indoor unit uses with its own sensor. The two sensors can read different temperatures.
 
-ClimatIQ trusts the external room sensor. It can raise or lower the setpoint across the full device range within 16–30 °C. Each adjustment uses one device step. For example, a room at 23.6 °C is too warm for a 21.5–23 °C band. A unit set to 21.5 °C can step down to 21 °C. If the room later falls below the midpoint and keeps cooling, the controller can raise the setpoint again.
+ClimatIQ trusts the external room sensor. It can raise or lower the setpoint across the full device range within 16–30 °C. Each adjustment uses one device step. For example, a room at 23.6 °C is too warm for a 21.5–23 °C band. A unit set to 21.5 °C can step down to 21 °C.
+
+Once the setpoint is at least 1 K below the indoor unit’s own reading, ClimatIQ stops lowering it. A lower setting would delay the next heating cycle. This check also applies to MPC. It does not depend on the unit’s reported heating activity. If the unit reports no temperature, the device limits still apply.
+
+When the room is back in range but cooling below the midpoint, conventional control can raise a low setpoint again. It stops before the next step would exceed the indoor unit’s reading. Below the comfort range, normal heating demand takes priority. A high device setpoint alone does not trigger a reduction while the room is comfortable.
 
 ### What happens on restart?
 
