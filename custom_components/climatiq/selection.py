@@ -8,6 +8,7 @@ from statistics import linear_regression
 
 from homeassistant.util import dt as dt_util
 
+from . import quiet
 from .core import selection
 from .fan_control import _window
 from .core.selection_history import History
@@ -149,6 +150,14 @@ class DeviceSelection:
         ):
             self.history.reset()
             return False
+        quiet_states = {
+            u["climate"]: quiet.read(c.hass, u)
+            for u in c.units
+            if u.get("quiet_control")
+        }
+        if None in quiet_states.values():
+            self.history.reset()
+            return False
         # A mask has meaning only within this ordered device/sensor mapping.
         mapping = [
             (
@@ -157,6 +166,7 @@ class DeviceSelection:
                 p["min_c"],
                 p["max_c"],
                 *c.data["observed"][u["climate"]][1:],
+                *([quiet_states[u["climate"]]] if u["climate"] in quiet_states else []),
             )
             for u, p in zip(c.units, profiles, strict=True)
         ]

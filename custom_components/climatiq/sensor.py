@@ -14,7 +14,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from . import DOMAIN
+from . import DOMAIN, quiet
 from .actions import history
 from .comfort import load_records, suggestion
 from .comfort_metrics import ComfortMetrics
@@ -442,12 +442,39 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
     def extra_state_attributes(self):
         result = self.coordinator.data[self._index].copy()
         result.pop("comfort")
+        control = self.unit.get("quiet_control", {"kind": "none"})
+        current = quiet.read(self.coordinator.hass, self.unit)
+        info = result.get("fan_decision", {})
+        decision = None
+        if control["kind"] != "none" and "quiet" in info:
+            decision = "quiet_on" if info["quiet"] else "quiet_off"
+        result["quiet_control"] = {
+            **control,
+            "state": current,
+            "last_decision": decision,
+        }
         if self.coordinator.native:
             if self.climate in self.coordinator.config_entry.data.get(
                 "automatic_heat", []
             ):
                 result["automatic_heat"] = True
             native = self.coordinator.native
+            if control["kind"] != "none":
+                echo = native.data.get("fan_readback", {}).get(self.climate, {})
+                pending = native.data.get("pending") or {}
+                if pending.get("entity") == self.climate and "quiet" in pending.get(
+                    "fan", {}
+                ):
+                    decision = "requested_" + pending["fan"]["action"]
+                elif echo.get("action") in ("quiet_on", "quiet_off"):
+                    decision = echo["action"] + "_" + echo["result"]
+                result["quiet_control"]["last_decision"] = decision
+                if info:
+                    result["fan_decision"] = {
+                        **info,
+                        "quiet": current,
+                        "readback": echo or None,
+                    }
             if self.climate in self.coordinator.config_entry.data.get(
                 "automatic_selection", []
             ):

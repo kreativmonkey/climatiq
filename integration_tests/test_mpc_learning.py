@@ -249,3 +249,21 @@ def test_year_of_mixed_excitation_preserves_symmetry(monkeypatch):
                     )
                     < 1e-9
                 )
+
+
+def test_device_quiet_upgrade_and_missing():
+    entities = ["climate.a", "climate.b"]
+    state = model._new(entities)
+    state["schema"] = 1
+    state["weights"] = [[0.2] * 37 for _ in range(3)]
+    state["covariance"] = [row[:37] for row in state["covariance"][:37]]
+    model.migrate(state, entities)
+    assert model.valid_state(state, entities)
+    assert state["weights"][0] == [0.2] * 37 + [0, 0]
+    for ts in range(0, 901, 300):
+        model.observe(state, frame(ts, quiet=None))
+    assert state["samples"] == 0
+    for ts in range(1200, 2101, 300):
+        model.observe(state, frame(ts, quiet=True))
+    assert state["samples"] == 1
+    assert all(row[-2] and not row[-1] for row in state["weights"])

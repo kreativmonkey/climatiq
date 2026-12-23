@@ -41,6 +41,8 @@ def _valid_change(unit, change):
         return change["mode"] in ("off", "heat")
     if unit["mode"] != "heat":
         return False
+    if "quiet" in change:
+        return type(unit.get("quiet")) is bool and type(change["quiet"]) is bool
     if "fan" in change:
         return unit["fan"] > 0 and _number(change["fan"], 1, 100)
     if "setpoint_c" in change:
@@ -51,6 +53,8 @@ def _valid_change(unit, change):
 
 
 def _direction(key, target, unit):
+    if key == "quiet":
+        return -1 if target else 1
     if key == "mode":
         return 1 if target == "heat" else -1
     return 1 if target > unit[key] else -1
@@ -172,7 +176,13 @@ def _advance(path, move, predict, state, slot, export, terminal, secondary=0):
     if change:
         # Keep a reversible quiet fan reduction cheaper than a temperature
         # change. Mode transitions also incur a compressor cycling penalty.
-        score += 0.05 if "mode" in change else 0.005 if "fan" in change else 0.015
+        score += (
+            0.05
+            if "mode" in change
+            else 0.005
+            if "fan" in change or "quiet" in change
+            else 0.015
+        )
         score += 0.008 * (1 - confidence)
 
     units = []
@@ -215,7 +225,7 @@ def _advance(path, move, predict, state, slot, export, terminal, secondary=0):
             u, t, confidence, preceding, target
         )
         score += 0.04 * abs(delta)
-        if u["mode"] == "heat":
+        if u["mode"] == "heat" and not u.get("quiet"):
             score += STEP_HOURS * 0.18 * (u["fan"] / 100) ** 2
         # No forecast of the next ventilation stage. Use the measured impulse once.
         units.append({**u, "room_c": t, "trend": delta, "air_k_h": 0})
@@ -261,7 +271,7 @@ def _immediate_comfort(candidate, baseline, initial):
     # headroom for another 30 minutes at the predicted cooling rate, and
     # don't delay a more effective correction of imminent overheating.
     if (
-        change.get("fan", unit["fan"]) < unit["fan"]
+        (change.get("quiet") is True or change.get("fan", unit["fan"]) < unit["fan"])
         and unit["min_c"] <= temp <= unit["max_c"] + 0.3
         and predicted <= unit["max_c"]
         and all(u["room_c"] >= u["min_c"] or not u["options"] for u in initial)
@@ -369,7 +379,11 @@ def plan(state, frame, slots, export_eur_kwh, *, predictor=None):
         key, target = next(iter(change.items()))
         increasing = _direction(key, target, initial[index]) > 0
         reason = (
-            "more_heat" if increasing else "quieter" if key == "fan" else "less_heat"
+            "more_heat"
+            if increasing
+            else "quieter"
+            if key in ("fan", "quiet")
+            else "less_heat"
         )
     return {
         "index": index,

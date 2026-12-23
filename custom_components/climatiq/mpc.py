@@ -10,11 +10,11 @@ from statistics import mean
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from . import DOMAIN, fan_trials, mpc_forecast
+from . import DOMAIN, fan_trials, mpc_forecast, quiet
 from .comfort import BUCKET_HOURS
 from .core import mpc_learning, mpc_policy, response_score
 from .economic_slots import slots
-from .fan_control import _modes
+from .fan_control import _modes, _trend
 from .fan_levels import _percent
 from .learning import _read_seed
 
@@ -73,14 +73,6 @@ def _verified(state):
     return state and not any(
         state.attributes.get(k) for k in ("restored", "assumed_state")
     )
-
-
-def _trend(samples):
-    age, value = samples[-1]
-    for earlier, before in samples:
-        if 60 <= earlier - age <= 900:
-            return max(-1.5, min(1.5, (value - before) * 900 / (earlier - age)))
-    return 0.0
 
 
 def _level(label):
@@ -163,6 +155,12 @@ def _options(native, i, p, u, now, command):
             or (room == middle and native.entry.data.get("economic_control") is True)
         ) and target + step <= min(high + margin, p["device_max_c"], 30):
             u["options"].append({"setpoint_c": target + step})
+    if "quiet" in u:
+        option = native.fan.quiet_option(i, p, u["target_c"], now)
+        if option is not None:
+            u["options"].append({"quiet": option})
+        if u["quiet"] is not False:
+            return {}
     labels = _fan_choices(native, i, p, u, now)
     u["options"].extend({"fan": v} for v in labels)
     return labels
@@ -193,7 +191,11 @@ def _room_plans(frame, plan):
             trace = traces[unit["entity"]]
             trace["room_c"].append(temp)
             trace["setpoint_c"].append(unit["setpoint_c"])
-            trace["fan_percent"].append(unit["fan"] or None)
+            trace["fan_percent"].append(
+                None if unit.get("quiet") else unit["fan"] or None
+            )
+            if "quiet" in unit:
+                trace.setdefault("quiet", []).append(unit["quiet"])
             trace["mode"].append(unit["mode"])
     return traces
 
@@ -255,6 +257,7 @@ class PredictiveControl:
                         "ClimatIQ MPC sensor mapping changed, starting a new model"
                     )
                 else:
+                    mpc_learning.migrate(saved.get("model"), self.native.devices)
                     if not mpc_learning.valid_state(
                         saved.get("model"), self.native.devices
                     ):
@@ -432,7 +435,14 @@ class PredictiveControl:
                     "max_c": p["max_c"],
                     "target_c": mpc_policy.comfort_target(p, preference),
                     "setpoint_c": p["setpoint_c"],
-                    "fan": _level(device.attributes.get("fan_mode")),
+                    "fan": _level(
+                        quiet.fan_label(device, self.native.units[i], self.config)
+                    ),
+                    **(
+                        {"quiet": quiet.read(self.hass, self.native.units[i])}
+                        if self.native.units[i].get("quiet_control")
+                        else {}
+                    ),
                     "trend": _trend(samples),
                     "reported_ts": sensor.last_reported.timestamp(),
                     "fresh": samples[-1][0] <= 300,
@@ -571,8 +581,10 @@ class PredictiveControl:
                         and 0 <= i < len(units)
                         and change in frame["units"][i]["options"]
                         and all(
-                            type(v) in (float, int) and isfinite(v)
-                            for v in change.values()
+                            type(v) is bool
+                            if k == "quiet"
+                            else type(v) in (float, int) and isfinite(v)
+                            for k, v in change.items()
                         )
                     )
                 ):

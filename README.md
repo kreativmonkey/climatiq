@@ -65,6 +65,14 @@ To generate a new dashboard, paste the [dashboard template](custom_components/cl
 
 Before enabling Native, disable other automations that control these units and review the [heating requirements](docs/heating.md#enable-native-heating). Switching back to Shadow leaves devices at their current settings, including units that are off.
 
+## Fan control and quiet mode
+
+Choose **Quiet control** for each indoor unit. Check the suggested switch, preset or fan mode. You can pick another switch or type the exact mode name. Select **None** to clear it. Existing rooms start with **None**.
+
+Enable fan assistance in **Reconfigure → Edit learning options only**. Quiet is one step below the lowest allowed fan speed. A warm room can enter quiet at night. Outside fan hours, the unit can leave quiet only below the room minimum. Noise or draft feedback blocks increases for 24 hours. Defrost also blocks increases.
+
+Shadow shows proposals only. Native checks each change. A manual toggle pauses control for 30 minutes. Check `quiet_control` on the room sensor for the current state and last decision.
+
 ## Documentation
 
 | Task | Guide |

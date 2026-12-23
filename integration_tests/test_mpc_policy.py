@@ -631,3 +631,10 @@ def test_home_target_replaces_away_target_at_resume(learned):
     for target in [20, learned or 22, learned or 22]:
         path = _advance(path, (None, {}), steady, {}, slots(0.3)[0], None, False)
         assert path.frame["units"][0]["target_c"] == target
+
+
+def test_device_quiet_preferred():
+    current = frame(room(quiet=False, fan=20, options=[{"quiet": True}]))
+    result = plan({}, current, [], None, predictor=steady)
+    assert result["change"] == {"quiet": True}
+    assert result["reason"] == "quieter"

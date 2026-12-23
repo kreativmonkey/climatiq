@@ -18,6 +18,7 @@ from integration_tests.test_fan_native import (
     assisted,
     echo,
     fan_plant as fan_plant,
+    quiet_plant,
     observe,
     refresh,
 )
@@ -962,3 +963,32 @@ async def test_mpc_preference_cache_tracks_feedback_bands_and_time(
         freezer.tick(3 * 3600 + 5)
         assert target() == 22.2
         assert read.call_count == 5
+
+
+@pytest.mark.parametrize(
+    "fan_plant",
+    [
+        {
+            **quiet_plant("fan_mode"),
+            "attrs": {**quiet_plant("fan_mode")["attrs"], "temperature": 22},
+            "config": {**quiet_plant("fan_mode")["config"], **CONFIG},
+        }
+    ],
+    indirect=True,
+)
+async def test_device_quiet_mpc_live(hass, fan_plant, freezer):
+    from custom_components.climatiq.mpc import sources
+
+    entry, writes, _, _ = fan_plant
+    original = dict(entry.data["units"][0])
+    del original["quiet_control"]
+    assert sources(entry.data) == sources({**entry.data, "units": [original]})
+    meters(hass)
+    hass.states.async_set(ROOM, "22.1", ROOM_ATTRS)
+    await refresh(hass, entry)
+    await observe(hass, entry, freezer, 240, "22.1")
+    native = entry.runtime_data.native
+    assert native.mpc.diagnostics["change"] == {"quiet": True}
+    assert writes == [("set_fan_mode", {"entity_id": CLIMATE, "fan_mode": "silent"})]
+    await echo(hass, entry, "silent")
+    assert native.data["fan_readback"][CLIMATE]["result"] == "confirmed"

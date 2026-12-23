@@ -22,6 +22,9 @@ from homeassistant.util.unit_conversion import (
 from homeassistant.util import dt as dt_util
 
 from . import DOMAIN
+from .core.mpc_policy import comfort_target
+from .fan_control import quiet_step
+from .fan_levels import quiet_feedback
 from .api import BackendError, assess, check_backend, preview
 from .inference import PlantEstimator
 from .economic import compare
@@ -881,6 +884,10 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 )
             if config.get("fan_control") is True:
                 fan = self.native.fan
+                fan.targets = {
+                    u["climate"]: comfort_target(p, preferences.get(u["climate"], {}))
+                    for u, p in zip(config["units"], profiles, strict=True)
+                }
                 current = dt_util.utcnow()
                 fan.watts = _thermal_reading(
                     self.hass, config.get("power_sensor"), current, "power", 75
@@ -896,8 +903,43 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             decisions = await shadow_assessment(
                 self.hass, config, profiles, payload["outdoor_c"], snapshot
             )
-            for result, decision in zip(results, decisions, strict=True):
+            for unit, profile, result, decision in zip(
+                config["units"], profiles, results, decisions, strict=True
+            ):
                 result.update(decision)
+                if (
+                    unit.get("quiet_control")
+                    and decision["shadow_state"] == "hold"
+                    and self.activity.get("defrost_state") not in ("possible", "active")
+                    and self.activity.get("compressor_state") != "idle"
+                ):
+                    entity = unit["climate"]
+                    sensor = next(
+                        (
+                            s
+                            for s in self.hass.data.get(DOMAIN, ())
+                            if s.coordinator is self and s.climate == entity
+                        ),
+                        None,
+                    )
+                    records = (
+                        sensor.comfort_records
+                        if sensor and sensor.comfort_storage_valid
+                        else None
+                    )
+                    proposal = quiet_step(
+                        self.hass,
+                        config,
+                        unit,
+                        profile,
+                        comfort_target(
+                            profile, sensor.comfort_preference() if sensor else {}
+                        ),
+                        now,
+                        quiet_feedback(self.config_entry, entity, now, records=records),
+                    )
+                    if proposal is not None:
+                        result["fan_decision"] = {"reason": "shadow", "quiet": proposal}
         elif config.get("enable_preview"):
             try:
                 decisions = await preview(

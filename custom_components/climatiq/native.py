@@ -17,7 +17,7 @@ from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from . import DOMAIN
+from . import DOMAIN, quiet
 from .api import BackendError, control
 from .economic import economic_step_valid
 from .fan_control import FanControl
@@ -237,7 +237,17 @@ def _valid_restored(data):
     if isinstance(pending, dict) and "fan" in pending:
         step = pending["fan"]
         settings = pending.get("settings")
-        if step == {"action": "return"}:
+        if isinstance(step, dict) and "quiet" in step:
+            if (
+                owned
+                or type(step["quiet"]) is not bool
+                or step.get("action") != ("quiet_on" if step["quiet"] else "quiet_off")
+                or not _valid_settings(settings)
+                or settings[0] != "heat"
+                or settings[:2] != data["observed"].get(pending.get("entity"), [])[:2]
+            ):
+                return False
+        elif step == {"action": "return"}:
             if (
                 not owned
                 or owned["entity"] != pending.get("entity")
@@ -488,7 +498,11 @@ def input_snapshot(hass, units):
     return tuple(
         (state, state.last_reported) if (state := hass.states.get(entity)) else None
         for unit in units
-        for entity in (unit["climate"], unit["temperature"])
+        for entity in (
+            unit["climate"],
+            unit["temperature"],
+            unit.get("quiet_control", {}).get("entity"),
+        )
         if entity
     )
 
@@ -687,6 +701,11 @@ class NativeControl:
         self.entry = entry
         self.units = entry.data["units"]
         self.devices = [unit["climate"] for unit in self.units]
+        self.quiet_switches = {
+            u["quiet_control"]["entity"]: u["climate"]
+            for u in self.units
+            if u.get("quiet_control", {}).get("kind") == "switch"
+        }
         self.store = controller_store(hass, entry.entry_id)
         self.lock = asyncio.Lock()
         self.running = False
@@ -785,7 +804,9 @@ class NativeControl:
     def start(self):
         self.running = True
         self.entry.async_on_unload(
-            async_track_state_change_event(self.hass, self.devices, self._changed)
+            async_track_state_change_event(
+                self.hass, [*self.devices, *self.quiet_switches], self._changed
+            )
         )
 
     def snapshot(self):
@@ -817,24 +838,40 @@ class NativeControl:
 
     @callback
     def _changed(self, event):
-        if not self.running or _settings(event.data["old_state"]) == _settings(
-            event.data["new_state"]
+        if not self.running:
+            return
+        source = event.data["entity_id"]
+        entity = self.quiet_switches.get(source, source)
+        old, new = event.data["old_state"], event.data["new_state"]
+        if (
+            source == entity
+            and _settings(old) == _settings(new)
+            and (
+                not self.units[self.devices.index(entity)].get("quiet_control")
+                or (
+                    old
+                    and new
+                    and old.attributes.get("preset_mode")
+                    == new.attributes.get("preset_mode")
+                )
+            )
         ):
             return
+        device = new if entity == source else self.hass.states.get(entity)
         self.revision += 1
-        if _settings(event.data["new_state"]) is None:
-            self.boosts.pop(event.data["entity_id"], None)
+        if _settings(device) is None:
+            self.boosts.pop(entity, None)
         self.entry.async_create_task(
             self.hass,
-            self._observe_event(event.data["entity_id"], event.data["new_state"]),
+            self._observe_event(entity, device, new if source != entity else None),
             "ClimatIQ device readback",
         )
 
-    async def _observe_event(self, entity, device):
+    async def _observe_event(self, entity, device, switch=None):
         async with self.lock:
             if not self.running:
                 return
-            changed = self._observe(entity, device, dt_util.utcnow())
+            changed = self._observe(entity, device, dt_util.utcnow(), switch)
             if changed:
                 await self._save()
             # Verification can change without altering persisted settings.
@@ -844,7 +881,7 @@ class NativeControl:
                 ):
                     sensor.async_write_ha_state()
 
-    def _observe(self, entity, device, now):
+    def _observe(self, entity, device, now, switch=None):
         settings = _settings(device)
         old = self.data["observed"].get(entity)
         pending = self.data["pending"]
@@ -899,9 +936,36 @@ class NativeControl:
         ):
             self.boosts.pop(entity, None)
             return False
+        unit = self.units[self.devices.index(entity)]
+        active = quiet.read(self.hass, unit, device, switch)
+        previous = self.data.get("quiet_observed", {}).get(entity, {})
+        changed_quiet = False
+        if active is not None:
+            changed_quiet = (
+                previous.get("control") == unit["quiet_control"]
+                and previous.get("state") is not active
+            )
+            self.data.setdefault("quiet_observed", {})[entity] = {
+                "control": unit["quiet_control"],
+                "state": active,
+            }
         fan_command = expected and "fan" in pending
+        quiet_command = fan_command and "quiet" in pending["fan"]
         acknowledged = (
             expected
+            and (
+                active is pending["fan"]["quiet"]
+                and (
+                    "preset_mode" not in pending["fan"]
+                    or (
+                        device
+                        and device.attributes.get("preset_mode")
+                        == pending["fan"]["preset_mode"]
+                    )
+                )
+                if quiet_command
+                else not changed_quiet
+            )
             and not expired
             and (
                 settings == pending["settings"]
@@ -913,14 +977,24 @@ class NativeControl:
                 )
             )
         )
-        if expired or acknowledged or (settings is not None and settings != old):
+        if (
+            expired
+            or acknowledged
+            or changed_quiet
+            or (settings is not None and settings != old)
+        ):
             self.fan.observe(
                 entity, settings, pending if expected else None, acknowledged, now
             )
         if (
             expected
             and not fan_command
-            and (expired or settings != old or settings == pending["settings"])
+            and (
+                expired
+                or changed_quiet
+                or settings != old
+                or settings == pending["settings"]
+            )
         ):
             confirmed = acknowledged
             self.data.setdefault("readback", {})[entity] = {
@@ -1085,7 +1159,7 @@ class NativeControl:
             elif settings[0] == "off" and self.running:
                 self.prepared = (entity, settings, now + READBACK)
             self.data["pending"] = None
-        elif expired or (old is not None and settings != old):
+        elif expired or changed_quiet or (old is not None and settings != old):
             if (
                 entity in self.data.get("auto_stopped", {})
                 and settings
@@ -1121,7 +1195,9 @@ class NativeControl:
             if expected:
                 self.data["pending"] = None
         elif old == settings:
-            return False
+            return (
+                active is not None and previous.get("control") != unit["quiet_control"]
+            )
         if settings is not None:
             self.data["observed"][entity] = settings
         return True
@@ -1751,6 +1827,16 @@ class NativeControl:
                     return
                 entity = self.devices[index]
                 if waiting or self._paused(entity) or not self._fresh(index):
+                    return
+                if "quiet" in change:
+                    await self.fan.issue_quiet(
+                        index,
+                        change["quiet"],
+                        profiles[index],
+                        self.mpc.reference_frame["units"][index]["target_c"],
+                        now,
+                        snapshot,
+                    )
                     return
                 if label is not None:
                     before = self.data["observed"][entity][2]
