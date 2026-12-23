@@ -1061,3 +1061,19 @@ def test_satisfied_head_and_warm_head_recovery(call):
     falling = unit(setpoint_c=19, samples=[[90, 21.2], [0, 21]])
     assert call(payload([dict(falling, head_c=19.2)]))["command"] is None
     assert call(payload([dict(falling, head_c=19.5)]))["command"]["to_c"] == 19.5
+
+
+@pytest.mark.parametrize("room,current,target", [(20, 18, 18.5), (24, 25, 24.5)])
+def test_legacy_setpoint_returns_toward_band(call, room, current, target):
+    data = payload(
+        [
+            unit(
+                min_c=21.5,
+                max_c=23,
+                setpoint_c=current,
+                samples=[[90, room], [0, room]],
+            )
+        ]
+    )
+    del data["full_range"]
+    assert call(data)["command"] == {"index": 0, "from_c": current, "to_c": target}

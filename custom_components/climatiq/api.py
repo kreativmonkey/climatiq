@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import re
+from time import monotonic
 
 from aiohttp import ClientError
 from yarl import URL
@@ -84,19 +85,47 @@ async def check_backend(hass, url, *, require_heat_start=False):
         raise BackendError
     if require_heat_start and data.get("heat_start") is not True:
         raise BackendError
+    return data.get("full_range") is True
+
+
+async def _supports_full_range(hass, url):
+    """Refresh per app so upgrades take effect without an integration reload."""
+    key = f"climatiq.full_range.{url}"
+    expires, supported = hass.data.get(key, (0, False))
+    if monotonic() >= expires:
+        try:
+            supported = await check_backend(hass, url)
+        except BackendError:
+            return False
+        hass.data[key] = (monotonic() + 300, supported)
+    return supported
+
+
+def _legacy_range(payload):
+    legacy = payload.copy()
+    legacy.pop("full_range", None)
+    legacy["units"] = [
+        {k: v for k, v in unit.items() if k != "head_c"} for unit in payload["units"]
+    ]
+    return legacy
 
 
 async def control(hass, url, payload, *, mode, readback=None):
     headers = {"X-ClimatIQ-Mode": mode}
     if readback:
         headers["X-ClimatIQ-Readback"] = json.dumps([readback], allow_nan=False)
+    if payload.get("full_range") and not await _supports_full_range(hass, url):
+        payload = _legacy_range(payload)
     excluded = set()
     try:
         data = await _request(hass, url, "control", payload, headers=headers)
     except _UnsupportedRequest:
         # Older v1 planners reject unknown fields. Preserve fresh peers and
         # unit indices, but exclude the carried rooms from the fallback plan.
-        units = [unit.copy() for unit in payload["units"]]
+        if payload.get("full_range"):
+            hass.data.pop(f"climatiq.full_range.{url}", None)
+        retry = _legacy_range(payload)
+        units = retry["units"]
         strip_economy = False
         if any("economic_step" in unit for unit in units):
             # Probe only after rejection. A missing health response must not
@@ -107,7 +136,6 @@ async def control(hass, url, payload, *, mode, readback=None):
                 health = {}
             strip_economy = health.get("economic_step") is not True
         for i, unit in enumerate(units):
-            unit.pop("head_c", None)
             if strip_economy:
                 unit.pop("economic_step", None)
             if unit.get("last_known"):
@@ -116,8 +144,6 @@ async def control(hass, url, payload, *, mode, readback=None):
                 unit.pop("last_known")
         if not excluded and not strip_economy and not payload.get("full_range"):
             raise
-        retry = dict(payload, units=units)
-        retry.pop("full_range", None)
         data = await _request(hass, url, "control", retry, headers=headers)
     if (
         set(data) != {"request_id", "command"}

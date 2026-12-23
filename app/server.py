@@ -337,6 +337,7 @@ class Handler(BaseHTTPRequestHandler):
                     "api": 1,
                     "heat_start": True,
                     "economic_step": True,
+                    "full_range": True,
                 },
             )
 

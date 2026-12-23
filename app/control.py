@@ -83,7 +83,7 @@ def _allowed_target(unit, target):
     current = unit["setpoint_c"]
     head = unit.get("head_c")
     if not unit.get("full_range"):
-        return unit["min_c"] <= target <= unit["max_c"]
+        return target <= unit["max_c"] if target > current else target >= unit["min_c"]
     if head is None:
         return True
     if target < current:

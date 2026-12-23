@@ -190,7 +190,7 @@ async def takeover(hass, enable_custom_integrations, freezer, request):
         assert url == "http://acceptance-backend"
         wire.append((path, copy.deepcopy(payload)))
         if path == "health":
-            return {"service": "climatiq", "api": 1, "setpoint_margin": True}
+            return {"service": "climatiq", "api": 1, "full_range": True}
         # Round-trip JSON like the HTTP transport; use the real public App functions.
         body = json.loads(json.dumps(payload, allow_nan=False))
         assert "climate." not in json.dumps(body) and "sensor." not in json.dumps(body)

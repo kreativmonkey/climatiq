@@ -58,6 +58,7 @@ def test_health(endpoint):
         {
             "service": "climatiq",
             "api": 1,
+            "full_range": True,
             "heat_start": True,
             "economic_step": True,
         },

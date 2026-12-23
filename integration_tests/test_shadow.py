@@ -78,6 +78,7 @@ async def shadow_plant(hass, enable_custom_integrations, request):
             return {
                 "service": "climatiq",
                 "api": 1,
+                "full_range": True,
                 "setpoint_margin": options.get("supported", True),
             }
         if path == "assess":

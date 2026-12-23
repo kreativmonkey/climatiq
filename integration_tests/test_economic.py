@@ -131,6 +131,8 @@ async def test_live_economy_path(hass, plant, freezer, case):
     calls = []
 
     async def transport(hass, url, path, payload=None, **kwargs):
+        if path == "health":
+            return {"service": "climatiq", "api": 1, "full_range": True}
         if path == "assess":
             return {"comfort": ["within"], "defrost_per_hour": None}
         if path == "economy":

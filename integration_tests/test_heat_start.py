@@ -93,7 +93,7 @@ async def heat_plant(hass, enable_custom_integrations, request):
 
     async def backend(hass, url, path, payload=None, *, headers=None):
         if path == "health":
-            return {"service": "climatiq", "api": 1, "setpoint_margin": True}
+            return {"service": "climatiq", "api": 1, "full_range": True}
         if path == "assess":
             return {"comfort": ["below"] * len(units), "defrost_per_hour": None}
         assert path == "control"

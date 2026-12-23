@@ -64,7 +64,7 @@ async def plant(hass, enable_custom_integrations, request):
 
     async def backend(hass, url, path, payload=None, *, headers=None):
         if path == "health":
-            return {"service": "climatiq", "api": 1, "setpoint_margin": True}
+            return {"service": "climatiq", "api": 1, "full_range": True}
         if path == "assess":
             return {"comfort": ["below"], "defrost_per_hour": None}
         assert path == "control"
@@ -986,7 +986,13 @@ async def test_older_planner_only_gets_fresh_peers_after_rejection(hass, index):
     command = {"index": index, "from_c": 22, "to_c": 22.5}
     response = {"request_id": payload["request_id"], "command": command}
     with patch.object(
-        api, "_request", side_effect=[api._UnsupportedRequest(), response]
+        api,
+        "_request",
+        side_effect=[
+            {"service": "climatiq", "api": 1, "full_range": True},
+            api._UnsupportedRequest(),
+            response,
+        ],
     ) as request:
         if index:
             assert (
@@ -1314,3 +1320,52 @@ def test_relay_rejects_satisfied_head_and_in_band_reduction():
         dict(profile, setpoint_c=24, samples=[[90, 22.5], [0, 22.8]]),
         dict(from_c=24, to_c=23.5),
     )
+
+
+@pytest.mark.parametrize("advertised", [True, False])
+async def test_control_negotiates_full_range(hass, advertised, freezer):
+    health = {"service": "climatiq", "api": 1}
+    if advertised:
+        health["full_range"] = True
+    payload = {
+        "request_id": "a" * 32,
+        "outdoor_c": 0,
+        "full_range": True,
+        "units": [
+            dict(
+                blocked=False,
+                mode="heat",
+                min_c=21.5,
+                max_c=23,
+                device_min_c=16,
+                device_max_c=30,
+                setpoint_c=21.5,
+                step_c=0.5,
+                samples=[[90, 23.6], [0, 23.6]],
+                head_c=21,
+            )
+        ],
+    }
+    paths = []
+
+    async def backend(hass, url, path, data=None, *, headers=None):
+        paths.append(path)
+        if path == "health":
+            return health
+        assert ("full_range" in data) is advertised
+        assert ("head_c" in data["units"][0]) is advertised
+        return control(data)
+
+    with patch.object(api, "_request", side_effect=backend):
+        for mode in ("native", "shadow"):
+            result = await api.control(hass, "http://backend", payload, mode=mode)
+            assert result == (
+                {"index": 0, "from_c": 21.5, "to_c": 21} if advertised else None
+            )
+        assert paths == ["health", "control", "control"]
+        freezer.tick(timedelta(minutes=5))
+        advertised = not advertised
+        health["full_range"] = advertised
+        await api.control(hass, "http://backend", payload, mode="native")
+        assert paths[3:] == ["health", "control"]
+    assert payload["full_range"] and payload["units"][0]["head_c"] == 21
