@@ -1478,3 +1478,68 @@ async def test_default_and_all_day_stop_hours(hass, heat_plant, freezer):
         assert writes == [("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})]
     else:
         assert writes == []
+
+
+@pytest.mark.parametrize(
+    "heat_plant", [{"selection": True, "initial_mode": "heat"}], indirect=True
+)
+@pytest.mark.parametrize("minutes", [4, 5, 6])
+@pytest.mark.parametrize("poll_at_timeout", [True, False])
+async def test_off_after_stop_deadline(
+    hass, heat_plant, freezer, minutes, poll_at_timeout
+):
+    entry, writes, _, _, override = heat_plant
+    controller = entry.runtime_data.native
+    offer = {"index": 0, "from_c": 20, "to_c": 20, "hvac_mode": "off"}
+    override["command"] = None
+    with patch.object(controller.selection, "choose", return_value=offer):
+        await refresh(hass, entry)
+    freezer.tick(timedelta(seconds=90))
+    if poll_at_timeout:
+        await refresh(hass, entry)
+    freezer.tick(timedelta(minutes=minutes))
+    hass.states.async_set(CLIMATE, "off", ATTRS)
+    await hass.async_block_till_done()
+    if minutes <= 5:
+        assert CLIMATE in controller.data["auto_stopped"]
+        assert not controller.data.get("held")
+    else:
+        assert CLIMATE not in controller.data.get("auto_stopped", {})
+        assert controller.data["held"][CLIMATE]
+        assert controller.status(CLIMATE)[0] == "paused"
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize(
+    "heat_plant", [{"selection": True, "initial_mode": "heat"}], indirect=True
+)
+async def test_ignored_overheat_stops_back_off_and_retry(hass, heat_plant, freezer):
+    from homeassistant.helpers import issue_registry as ir
+
+    entry, writes, _, _, override = heat_plant
+    controller = entry.runtime_data.native
+    override["command"] = None
+
+    async def hot_after(seconds):
+        freezer.tick(timedelta(seconds=seconds))
+        hass.states.async_set(ROOM, "24.6", ROOM_ATTRS)
+        seed_cold(entry, [(age, 24.6) for age in (360, 180, 0)])
+        await refresh(hass, entry)
+
+    await hot_after(1900)
+    stop = ("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})
+    assert writes == [stop]
+    for count, hours in enumerate((2, 4, 8, 8), start=1):
+        await hot_after(91)
+        await hot_after(809)
+        assert CLIMATE not in controller.data["auto_stopped"]
+        assert controller.status(CLIMATE) == ("active", None)
+        assert controller.data["selection_attention"][CLIMATE] == "unconfirmed_stop"
+        assert ir.async_get(hass).async_get_issue(
+            "climatiq", f"device_selection_{entry.entry_id}"
+        )
+        await hot_after(900)
+        await hot_after(hours * 3600 - 1800)
+        assert writes == [stop] * count
+        await hot_after(900)
+        assert writes == [stop] * (count + 1)

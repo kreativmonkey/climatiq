@@ -189,8 +189,12 @@ class DeviceSelection:
         return False
 
     def stopped(self, entity, now, reason):
+        self.control.data.setdefault("auto_stopped", {})[entity] = now.isoformat()
+        self.record_stop_attempt(entity, now, reason)
+
+    def record_stop_attempt(self, entity, now, reason):
+        """Throttle both observed stops and ignored requests without claiming ownership."""
         data = self.control.data
-        data.setdefault("auto_stopped", {})[entity] = now.isoformat()
         data["last_selection_stop"] = now.isoformat()
         if reason == "overheat":
             cycles = data.setdefault("overheat_cycles", {})
@@ -244,8 +248,6 @@ class DeviceSelection:
                 # Prefer reducing the target. An off action must be reversible.
                 stop = (
                     profile["mode"] == "heat"
-                    and c.data.get("selection_attention", {}).get(entity)
-                    != "unconfirmed_stop"
                     and now - device.last_changed >= MIN_HEAT
                     and rate is not None
                     and (

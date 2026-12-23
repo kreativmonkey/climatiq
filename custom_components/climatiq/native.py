@@ -32,6 +32,7 @@ _LOGGER = logging.getLogger(__name__)
 INTERVAL = timedelta(minutes=15)
 HANDOVER = timedelta(minutes=30)
 READBACK = timedelta(seconds=90)
+LATE_STOP_GRACE = timedelta(minutes=5)
 RESTORE_SETTLE = timedelta(seconds=60)
 
 
@@ -883,7 +884,14 @@ class NativeControl:
         if not expired and (
             settings is None
             or (
-                (stopping or entity in self.data.get("auto_stopped", {}))
+                (
+                    stopping
+                    or (
+                        old
+                        and old[0] == "off"
+                        and entity in self.data.get("auto_stopped", {})
+                    )
+                )
                 and settings[0] == "off"
                 and settings[1] is None
                 and (not stopping or settings[2] in (None, pending["settings"][2]))
@@ -973,7 +981,13 @@ class NativeControl:
                 ).isoformat()
             if (
                 settings is None
-                or settings[0] == "off"
+                or (
+                    settings[0] == "off"
+                    and (
+                        not stopping
+                        or now <= _timestamp(pending["expires"]) + LATE_STOP_GRACE
+                    )
+                )
                 or (stopping and settings == old)
             ):
                 # Incomplete off feedback is not a manual handover. Retain the
@@ -992,20 +1006,21 @@ class NativeControl:
         if not expected and settings:
             readback = self.data.get("readback", {}).get(entity, {})
             if readback.get("awaiting_mode"):
-                # Give a slow stop until the next control slot. If the device
-                # stays in heat, release it without inventing a manual pause.
-                if (
-                    settings == old
-                    and now < _timestamp(readback["stop_expires"]) + INTERVAL - READBACK
-                ):
+                # A late off has a shorter grace period than the control slot.
+                # A later manual off must still reach the handover below.
+                deadline = _timestamp(readback["stop_expires"])
+                if settings == old and now < deadline + INTERVAL - READBACK:
                     return False
                 del readback["awaiting_mode"]
-                if settings[0] == "off":
+                if settings[0] == "off" and now <= deadline + LATE_STOP_GRACE:
                     self.selection.stopped(entity, now, readback.get("reason"))
                     self.data["observed"][entity] = settings
                     return True
                 self.data.get("auto_stopped", {}).pop(entity, None)
                 if settings == old:
+                    self.selection.record_stop_attempt(
+                        entity, now, readback.get("reason")
+                    )
                     return True
             if (
                 entity in self.data.get("auto_stopped", {})
