@@ -886,6 +886,7 @@
       const forecastRows = [
         ["setpoint", text("Sollwert ±0,5 K","Setpoint ±0.5 K"),"K"],
         ["fan", text("Lüfterwechsel","Fan change"),"K"],
+        ["heating", text("Heizung an","Heating on"),"K"],
         ["cooling", text("Heizung aus","Heating off"),"K"],
         ["energy", text("Stromverbrauch","Electricity"),"kWh"],
         ["recovery", text("Aufheizzeit","Recovery time"),"min"],

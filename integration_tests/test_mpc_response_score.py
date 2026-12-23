@@ -31,6 +31,8 @@ def test_score_and_shared_probe():
     state = {}
     score.record(state, result, 900)
     out = score.summary(json.loads(json.dumps(state)))
+    assert out["heating"]["samples"] == out["heating"]["energy"]["samples"] == 1
+    assert out["heating"]["zones"].keys() == {"shared"}
     assert out["setpoint"]["samples"] == 1
     assert abs(out["setpoint"]["mae"] - 0.1) < 1e-10
     assert out["energy"]["actual_change"] == 0.125
@@ -83,6 +85,7 @@ def test_stable_fan_window_prospective_and_off_probes_share_one_meter():
     assert report["fan"]["directions"]["down"]["samples"] == 1
     assert report["fan"]["directions"]["up"]["samples"] == 0
     assert report["fan"]["zones"].keys() == {"climate.a"}
+    assert report["heating"]["samples"] == 1
     assert report["cooling"]["samples"] == 2
     assert report["cooling"]["energy"]["samples"] == 1
     assert report["energy"]["persistence_mae"] == 0
@@ -108,3 +111,29 @@ def test_cooling_requires_all_heads_off_and_fan_requires_numeric_speed():
     state = {}
     score.record(state, result, 900)
     assert not any(m["samples"] for m in score.summary(state).values())
+
+
+def test_heating_quarters_count_once_across_rooms():
+    units = [
+        dict(entity=key, room_c=20, mode="heat", setpoint_c=21, fan=40)
+        for key in ("a", "b")
+    ]
+    state = {}
+    for q in range(95):
+        result = dict(
+            origin=dict(ts=q * 900, units=units, power_w=500),
+            actions=units,
+            deltas=[0.1, 0.2],
+            prediction=dict(rooms_c=[20.1, 20.2], power_w=600),
+            power_w=600,
+        )
+        score.record(state, result, (q + 1) * 900)
+    metrics = score.summary(state)["heating"]
+    assert metrics["samples"] == 190
+    assert metrics["energy"]["samples"] == 95
+    assert (
+        score.day_accuracy(state, 95 * 900)["day_horizon_reason"]
+        == "insufficient_history"
+    )
+    score.expire(state, 95 * 900 + 8 * 86400)
+    assert state["heating"] == []

@@ -20,20 +20,22 @@ from integration_tests.test_fan_native import fan_plant as fan_plant, refresh
 from integration_tests.test_mpc_live import PLANT, meters
 
 
-def _responses(now=1000, count=12):
-    """Stable measured quarters following a single heating adjustment."""
+def _responses(now=1000, count=96):
+    """Stable settings, 0.1 K quantisation and unbiased prediction noise."""
     state = {}
     unit = room()
     for i in range(count):
         end = now - (count - 1 - i) * 900
+        sign = 1 if i % 2 else -1
+        measured = round(22 + sign * 0.06, 1)
         response_score.record(
             state,
             dict(
                 origin={**frame(unit), "ts": end - 900},
-                actions=[{**unit, "setpoint_c": 22.5}],
-                deltas=[0.1],
-                prediction=dict(rooms_c=[22.11], power_w=540),
-                power_w=500,
+                actions=[unit],
+                deltas=[measured - 22],
+                prediction=dict(rooms_c=[22 + sign * 0.06], power_w=500 + sign * 100),
+                power_w=500 + sign * 160,
             ),
             end,
         )
@@ -65,10 +67,9 @@ def test_day_benchmark(dynamic):
         if dynamic
         else []
     )
+    responses = _responses(current["ts"])
     start = perf_counter()
-    result = policy.plan(
-        model, current, window, None, responses=_responses(current["ts"])
-    )
+    result = policy.plan(model, current, window, None, responses=responses)
     elapsed = perf_counter() - start
     print("Five rooms", dynamic, elapsed, result["evaluations"])
     assert len(result["steps"]) == len(result["rooms_c"]) == 30
@@ -521,14 +522,14 @@ def test_cheap_block_changes_first_move_across_speeds(monkeypatch):
         )
 
     cheap = window(True)
-    short = solve(cheap, 2)
+    evidence = _responses()
+    short = solve(cheap, 2, responses=evidence)
     assert (
         short["change"]
         == solve(cheap)["change"]
         == solve(window(False))["change"]
         == {}
     )
-    evidence = _responses()
     day = solve(cheap, responses=evidence)
     assert day["day_horizon"] == "control"
     assert day["change"] == {"setpoint_c": 22.5}
@@ -565,7 +566,13 @@ def test_flat_ranking_ignores_tariff_order():
 
 
 @pytest.mark.parametrize(
-    "error,reason", [("room", "temperature_error"), ("meter", "energy_error")]
+    "error,reason",
+    [
+        ("room", "temperature_bias"),
+        ("meter", "energy_bias"),
+        ("room_skill", "temperature_skill"),
+        ("meter_skill", "energy_skill"),
+    ],
 )
 def test_day_gate_tracks_recent_measured_accuracy(error, reason):
     solve = _slow_room(21.95, 0.04, 0.02, 100)
@@ -580,11 +587,11 @@ def test_day_gate_tracks_recent_measured_accuracy(error, reason):
     ]
     short = solve(cold, 2)
     unpaired = _responses()
-    unpaired["setpoint"][-1]["energy"] = None
+    unpaired["heating"][-1]["energy"] = None
     for history in (
         None,
         unpaired,
-        _responses(count=11),
+        _responses(count=95),
         _responses(now=1000 - 8 * 86400),
     ):
         day = solve(cold, responses=history)
@@ -594,16 +601,31 @@ def test_day_gate_tracks_recent_measured_accuracy(error, reason):
         assert day["steps"][:8] == short["steps"]
         assert day["rooms_c"][:8] == short["rooms_c"]
         assert len(day["steps"]) == 30 and len(day["power_w"]) == 96
-    history = _responses(count=13)
-    assert solve(cold, responses=history)["change"] == {"setpoint_c": 22.5}
-    latest = history["setpoint"][-1]
-    if error == "room":
-        latest["values"]["climate.living"][1] += 0.5
-    else:
-        latest["energy"][1] += 0.4
+    history = _responses()
+    metrics = response_score.summary(history)
+    assert metrics["heating"]["mae"] == pytest.approx(0.04)
+    assert metrics["setpoint"]["samples"] == metrics["fan"]["samples"] == 0
+    active = solve(cold, responses=history)
+    assert active["change"] == {"setpoint_c": 22.5}
+    assert active["day_horizon"] == "control"
+    assert active["day_horizon_samples"] == 96
+    assert active["day_temperature_bias_k"] == pytest.approx(0)
+    assert active["day_energy_bias_kwh"] == pytest.approx(0)
+    for row in history["heating"]:
+        temp = row["values"]["climate.living"]
+        if error == "room":
+            temp[1] -= 0.04
+        elif error == "meter":
+            row["energy"][1] += 0.011
+        elif error == "room_skill":
+            temp[1] *= -1
+        else:
+            row["energy"][1] = 2 * row["energy"][2] - row["energy"][1]
     day = solve(cold, responses=history)
     assert day["day_horizon"] == "forecast_only"
     assert day["day_horizon_reason"] == reason
+    if error == "room":
+        assert day["day_temperature_bias_k"] == pytest.approx(-0.04)
     assert day["change"] == short["change"]
     assert solve(cold, responses=history) == day
 
@@ -615,11 +637,11 @@ async def test_live_day_gate_uses_latest_interval(hass, fan_plant, freezer):
     await refresh(hass, entry)
     controller = entry.runtime_data.native.mpc
     now = dt_util.utcnow().timestamp()
-    controller.responses = _responses(now - 900, count=11)
+    controller.responses = _responses(now - 900, count=95)
     unit = room()
     measured = dict(
         origin={**frame(unit), "ts": now - 900},
-        actions=[{**unit, "fan": 20}],
+        actions=[unit],
         deltas=[0.1],
         prediction=dict(rooms_c=[22.11], power_w=540),
         power_w=500,
@@ -632,9 +654,35 @@ async def test_live_day_gate_uses_latest_interval(hass, fan_plant, freezer):
         freezer.tick(900)
         meters(hass)
         measured["origin"]["ts"] += 900
-        measured["prediction"]["power_w"] = 2200
+        measured["prediction"]["power_w"] = 5000
         await refresh(hass, entry)
         decision = entry.runtime_data.data[0]["mpc_decision"]
         assert decision["day_horizon"] == "forecast_only"
-        assert decision["day_horizon_reason"] == "energy_error"
+        assert decision["day_horizon_reason"] == "energy_bias"
+        assert decision["day_horizon_samples"] == 97
+        assert decision["day_energy_bias_kwh"] > 0.01
+        assert abs(decision["day_temperature_bias_k"]) < 0.015
         assert entry.runtime_data.mpc_forecast["sources"][:96] == ["mpc"] * 96
+
+
+def test_heating_gate_inclusive_thresholds_and_expiry():
+    history = _responses(count=97)
+    for row in history["heating"]:
+        temp = row["values"]["climate.living"]
+        temp[1] = temp[0] + 0.015
+        row["energy"][1] = row["energy"][0] - 0.01
+    report = response_score.day_accuracy(history, 1000)
+    assert report["day_horizon_samples"] == 97
+    assert report["day_horizon_reason"] == "validated"
+    for row in history["heating"]:
+        temp = row["values"]["climate.living"]
+        temp[1] = temp[2]
+        row["energy"][1] = row["energy"][2]
+    history["heating"].pop(0)
+    assert (
+        response_score.day_accuracy(history, 1000)["day_horizon_reason"] == "validated"
+    )
+    assert (
+        response_score.day_accuracy(history, 1000 + 7 * 86400)["day_horizon_reason"]
+        == "insufficient_history"
+    )

@@ -2031,7 +2031,7 @@ def test_forecast_quality_sparse(page, language, title, empty):
     page.evaluate(
         """language => {
       hass.locale={language};
-      for (const [kind,state,samples,skill] of [['setpoint','0.4',12,25],['fan','unknown',0,null]]) {
+      for (const [kind,state,samples,skill] of [['setpoint','0.4',12,25],['fan','unknown',0,null],['heating','0.04',96,10]]) {
         const id='sensor.forecast_'+kind;
         hass.states[id]={entity_id:id,state,attributes:{climatiq_plant:'abc',climatiq_metric:'forecast_'+kind,samples,skill_pct:skill}};
       }
@@ -2043,7 +2043,8 @@ def test_forecast_quality_sparse(page, language, title, empty):
     assert section.is_visible()
     assert section.locator("h3").inner_text() == title
     rows = section.locator("#forecastQualityRows > div")
-    assert rows.count() == 2
+    assert rows.count() == 3
+    assert "96" in rows.nth(2).inner_text()
     assert "12" in rows.nth(0).inner_text()
     assert "25" in rows.nth(0).inner_text()
     assert empty in rows.nth(1).inner_text()

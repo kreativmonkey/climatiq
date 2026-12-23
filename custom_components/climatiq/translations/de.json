@@ -358,6 +358,9 @@
       "forecast_fan": {
         "name": "Prognosefehler bei Lüfterwechsel"
       },
+      "forecast_heating": {
+        "name": "Prognosefehler beim Heizen"
+      },
       "forecast_cooling": {
         "name": "Prognosefehler beim Auskühlen"
       },

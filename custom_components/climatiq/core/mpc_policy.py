@@ -461,7 +461,8 @@ def plan(
         state, frame, window, predictor, export, fine_secondary
     )
     best = paths[0]
-    day_reason = response_score.day_reason(responses or {}, frame["ts"])
+    accuracy = response_score.day_accuracy(responses or {}, frame["ts"])
+    day_reason = accuracy.pop("day_horizon_reason")
     if day_reason != "validated":
         # Extend the actual short plan so the published settings and the
         # 30-minute emergency check agree with the command we can execute.
@@ -582,6 +583,7 @@ def plan(
         "evaluations": evaluations,
         "weather_fallback": any(missing_weather[:count]),
         "horizon_hours": count // 4,
+        **accuracy,
         "day_horizon": "control" if day_reason == "validated" else "forecast_only",
         "day_horizon_reason": day_reason,
         **({"horizon_fallback": fallback_reason} if fallback_reason else {}),

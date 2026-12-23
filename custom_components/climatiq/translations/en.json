@@ -358,6 +358,9 @@
       "forecast_fan": {
         "name": "Forecast error after a fan change"
       },
+      "forecast_heating": {
+        "name": "Forecast error with heating on"
+      },
       "forecast_cooling": {
         "name": "Forecast error with heating off"
       },

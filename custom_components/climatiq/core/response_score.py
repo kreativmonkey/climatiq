@@ -2,9 +2,11 @@
 
 from math import isfinite
 
-CATEGORIES = ("setpoint", "fan", "cooling", "energy")
+CATEGORIES = ("setpoint", "fan", "heating", "cooling", "energy")
 WINDOW = 30 * 86400
 MAX_INTERVALS = 96
+HEATING_WINDOW = 7 * 86400
+MIN_HEATING_QUARTERS = 96
 
 
 def _metrics(rows):
@@ -37,8 +39,9 @@ def expire(state, now):
     changed = False
     for kind in CATEGORIES:
         rows = state.get(kind, [])
-        if rows and (rows[0]["end"] < now - WINDOW or rows[-1]["end"] > now):
-            state[kind] = [r for r in rows if now - WINDOW <= r["end"] <= now]
+        start = now - (HEATING_WINDOW if kind == "heating" else WINDOW)
+        if rows and (rows[0]["end"] < start or rows[-1]["end"] > now):
+            state[kind] = [r for r in rows if start <= r["end"] <= now]
             changed = True
     return changed
 
@@ -90,18 +93,19 @@ def record(state, result, ts):
         if rows and rows[-1]["end"] >= ts:
             return
         rows.append(dict(end=ts, values=values, direction=direction, energy=energy))
-        del rows[:-MAX_INTERVALS]
+        limit = HEATING_WINDOW // 900 if kind == "heating" else MAX_INTERVALS
+        del rows[:-limit]
 
     if energy is not None:
         append("energy", {})
     probes = [u.get("temperature") or u["entity"] for u in before]
-    heating = {
+    heated_probes = {
         probe
         for probe, action in zip(probes, actions, strict=True)
-        if action["mode"] != "off"
+        if action["mode"] == "heat"
     }
     changes = _change(before, actions)
-    cooling = {}
+    heating, cooling = {}, {}
     for i, probe in enumerate(probes):
         actual = result["deltas"][i]
         predicted = result["prediction"]["rooms_c"][i] - before[i]["room_c"]
@@ -110,10 +114,14 @@ def record(state, result, ts):
         ):
             continue
         values = [actual, predicted, 0.0]
-        if probe not in heating:
+        if probe in heated_probes:
+            heating[probe] = values
+        else:
             cooling[probe] = values
         if changes and changes[0] == i:
             append(changes[1], {probe: values}, changes[2])
+    if heating and energy is not None:
+        append("heating", heating)
     if cooling:
         append("cooling", cooling)
 
@@ -148,29 +156,42 @@ def summary(state):
     return output
 
 
-def day_reason(state, now):
-    """Check paired, pre-update room and meter errors for heating changes."""
-    # The joint model scores quarters. A persistent 0.03 K error per step
-    # consumes almost 0.25 K in two hours. 0.025 kWh is 100 W average.
+def day_accuracy(state, now):
+    """Count paired quarters once per plant and score each distinct thermometer."""
+    report = dict(
+        day_horizon_samples=0, day_temperature_bias_k=None, day_energy_bias_kwh=None
+    )
     try:
-        rows = sorted(
-            (
-                row
-                for kind in ("setpoint", "fan")
-                for row in state.get(kind, ())
-                if now - 7 * 86400 <= row["end"] <= now and row["energy"] is not None
-            ),
-            key=lambda row: row["end"],
-        )[-12:]
-        if len({r["end"] for r in rows}) < 12:
-            return "insufficient_history"
-        # Each isolated change scores exactly one thermometer.
-        room = _metrics([next(iter(r["values"].values())) for r in rows])
-        energy = _metrics([r["energy"] for r in rows])
-        if not room["mae"] < 0.03:
-            return "temperature_error"
-        if not energy["mae"] < 0.025:
-            return "energy_error"
-        return "validated"
-    except (AttributeError, IndexError, KeyError, StopIteration, TypeError, ValueError):
-        return "invalid_history"
+        rows = [
+            row
+            for row in state.get("heating", ())
+            if now - HEATING_WINDOW <= row["end"] <= now
+            and row["energy"] is not None
+            and row["values"]
+        ]
+        room = _metrics([v for row in rows for v in row["values"].values()])
+        energy = _metrics([row["energy"] for row in rows])
+        if rows:
+            # Remove floating point noise at the inclusive bias limits.
+            report.update(
+                day_horizon_samples=len(rows),
+                day_temperature_bias_k=round(room["bias"], 12),
+                day_energy_bias_kwh=round(energy["bias"], 12),
+            )
+        if len(rows) < MIN_HEATING_QUARTERS:
+            reason = "insufficient_history"
+        elif not abs(report["day_temperature_bias_k"]) <= 0.015:
+            reason = "temperature_bias"
+        elif not abs(report["day_energy_bias_kwh"]) <= 0.01:
+            reason = "energy_bias"
+        # Comparing MAEs also handles a perfect persistence baseline: only
+        # an equally perfect forecast can tie it.
+        elif room["mae"] > room["persistence_mae"]:
+            reason = "temperature_skill"
+        elif energy["mae"] > energy["persistence_mae"]:
+            reason = "energy_skill"
+        else:
+            reason = "validated"
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+        reason = "invalid_history"
+    return {**report, "day_horizon_reason": reason}

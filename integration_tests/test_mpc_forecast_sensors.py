@@ -29,7 +29,7 @@ def diagnostics(hass):
 async def test_live_forecast_meters_and_restore(hass, fan_plant, freezer):
     entry, writes, *_ = fan_plant
     before = diagnostics(hass)
-    assert len(before) == 5
+    assert len(before) == 6
     assert all(s.state == "unknown" for s in before.values())
     freezer.tick(timedelta(seconds=30))
     meters(hass)
@@ -43,6 +43,9 @@ async def test_live_forecast_meters_and_restore(hass, fan_plant, freezer):
             meters(hass)
             await observe(hass, entry, freezer, 0, "22.0")
         energy = diagnostics(hass)["forecast_energy"]
+        heating = diagnostics(hass)["forecast_heating"]
+        assert heating.attributes["samples"] == 1
+        assert heating.attributes["energy"]["samples"] == 1
         assert energy.attributes["samples"] == 1
         assert energy.attributes["unit_of_measurement"] == "kWh"
         assert float(energy.state) == pytest.approx(abs(forecast - 370) / 4000)
