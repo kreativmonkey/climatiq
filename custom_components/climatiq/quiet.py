@@ -1,5 +1,7 @@
 """Per-head quiet capabilities. Only explicit, reversible transitions are offered."""
 
+import re
+
 from homeassistant.helpers import entity_registry as er
 
 from .fan_levels import _percent, lowest_level
@@ -19,6 +21,17 @@ def labels(device, kind):
     ]
 
 
+def _normal_preset(device, label):
+    return next(
+        (
+            m
+            for m in labels(device, "preset")
+            if m.casefold() in ("none", "normal", "off") and m != label
+        ),
+        None,
+    )
+
+
 def valid(hass, climate, control):
     kind = control["kind"]
     if kind == "switch":
@@ -31,6 +44,10 @@ def valid(hass, climate, control):
         kind in ATTR
         and label in labels(hass.states.get(climate), kind)
         and (kind != "fan_mode" or _percent(label) is None)
+        and (
+            kind != "preset"
+            or _normal_preset(hass.states.get(climate), label) is not None
+        )
     )
 
 
@@ -47,25 +64,50 @@ def suggest(hass, climate):
             for word in ("quiet", "silent", "sleep", "leise", "flüster")
         )
 
-    ranked = []
+    def words(value):
+        return re.findall(r"[^\W_]+", value.casefold())
+
+    def same_room(source, candidate):
+        # Remove only control words. "Wohnzimmer Oben" must never match
+        # "Wohnzimmer", even if the upstairs switch is the only one online.
+        return words(source) == [
+            w for w in words(candidate) if not matches(w) and w not in ("mode", "modus")
+        ]
+
+    object_id = climate.split(".", 1)[1]
+    ranked = {}
     for state in hass.states.async_all(list(DOMAINS)):
-        if not matches(state.entity_id + " " + state.name):
-            continue
         item = registry.async_get(state.entity_id)
+        key = item.translation_key if item and item.translation_key else ""
+        if not matches(state.entity_id + " " + state.name + " " + key):
+            continue
+        candidate = state.entity_id.split(".", 1)[1]
         if owner and owner.device_id and item and item.device_id == owner.device_id:
-            ranked.append((0, state.entity_id))
-        elif (
-            "_" + climate.split(".", 1)[1] + "_"
-            in "_" + state.entity_id.split(".", 1)[1] + "_"
-            or device.name.casefold() in state.name.casefold()
-        ):
-            ranked.append((1, state.entity_id))
+            mode = any(
+                w in ("mode", "modus") or w.endswith("modus")
+                for w in words(
+                    (state.attributes.get("friendly_name") or "") + " " + key
+                )
+            )
+            rank = (
+                0,
+                not candidate.startswith(object_id + "_"),
+                not same_room(object_id, candidate),
+                not mode,
+            )
+        elif same_room(object_id, candidate) or same_room(device.name, state.name):
+            rank = (1,)
+        else:
+            continue
+        ranked.setdefault(rank, []).append(state.entity_id)
     if ranked:
-        return {"kind": "switch", "entity": min(ranked)[1]}
+        best = ranked[min(ranked)]
+        return {"kind": "switch", "entity": best[0]} if len(best) == 1 else {}
     for kind in ATTR:
         for label in labels(device, kind):
-            if matches(label):
-                return {"kind": kind, "label": label}
+            control = {"kind": kind, "label": label}
+            if matches(label) and valid(hass, climate, control):
+                return control
     return {}
 
 
@@ -133,14 +175,7 @@ def service(hass, unit, config, on):
     if kind == "fan_mode":
         normal = _floor(device, config)
     else:
-        normal = next(
-            (
-                m
-                for m in labels(device, kind)
-                if m.casefold() in ("none", "normal", "off") and m != control["label"]
-            ),
-            None,
-        )
+        normal = _normal_preset(device, control["label"])
     attr = ATTR[kind]
     if normal is None or (on and device.attributes.get(attr) != normal):
         return None

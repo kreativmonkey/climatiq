@@ -52,7 +52,7 @@ def quiet_step(hass, config, unit, profile, target, now, blocked):
     room = samples[-1][1]
     on = room >= target
     if on:
-        if room + _trend(samples) < target:
+        if room < samples[-2][1] or room + _trend(samples) < target:
             return None
     elif blocked or (not _window(config, now, 900) and room >= profile["min_c"]):
         return None
@@ -163,6 +163,15 @@ class FanControl:
             or not self.parent._unused_report(index)
         ):
             return None
+        active = quiet.read(self.parent.hass, unit)
+        last = self.parent.data.get("fan_assists", {}).get(entity, {})
+        if last.get("retry_at", 0) > now.timestamp() and (
+            (not active and last.get("from") == "quiet")
+            or (active and _window(self.config, now, 900))
+        ):
+            return None
+        if active is False and not self._settled(entity, now):
+            return None
         return quiet_step(
             self.parent.hass,
             self.config,
@@ -221,6 +230,18 @@ class FanControl:
             data["fan_readback"][entity].update(
                 requested=step["quiet"], observed=quiet.read(self.parent.hass, unit)
             )
+            if confirmed:
+                if unit["quiet_control"]["kind"] in ("preset", "switch"):
+                    data["fan_readback"][entity]["fan_until"] = pending["expires"]
+                if "assist_room_c" in step:
+                    # Use the long cooldown until the measured result is known.
+                    data.setdefault("fan_assists", {})[entity] = {
+                        "from": "quiet",
+                        "to": settings[2],
+                        "at": now.isoformat(),
+                        "start_c": step["assist_room_c"],
+                        "retry_at": stamp + 21600,
+                    }
             return
         if not confirmed:
             if step["action"] == "explore":
@@ -246,6 +267,8 @@ class FanControl:
             return
         entity = self.parent.devices[index]
         step = {"action": "quiet_on" if on else "quiet_off", "quiet": on}
+        if not on and _window(self.config, now, 900):
+            step["assist_room_c"] = profile["samples"][-1][1]
         await self._issue(entity, None, step, now, snapshot, profile, comfort_target)
 
     async def _issue(
@@ -385,13 +408,15 @@ class FanControl:
         settings = parent.data["observed"][entity]
         if not active and not self._next(entity, settings[2]):
             return "no_adjacent_level"
+        return "observing" if self._settled(entity, now) else "stabilizing"
+
+    def _settled(self, entity, now):
+        settings = self.parent.data["observed"][entity]
         previous, start = self.stable.setdefault(entity, (settings, now))
         if previous != settings:
             self.stable[entity] = (settings, now)
-            return "stabilizing"
-        if now - start < DURATION:
-            return "stabilizing"
-        return "observing"
+            return False
+        return now - start >= DURATION
 
     async def _account(self, profiles, now, command, owned):
         """One heated head isolates the effect at the shared plant meter."""
@@ -492,18 +517,54 @@ class FanControl:
             info["reason"] = "return_blocked"
             return False
         if not explore:
-            gain = round(room - owned["room_c"], 3) if fresh else None
-            useful = gain is not None and gain >= 0.05
-            parent.data.setdefault("fan_assists", {})[entity] = {
-                "gain_c": gain,
-                "from": owned["before"],
-                "to": owned["settings"][2],
-                "duration_s": round(age),
-                "at": now.isoformat(),
-                "retry_at": now.timestamp() + (3600 if useful else 21600),
-            }
+            self._record_assist(
+                entity,
+                owned["before"],
+                owned["settings"][2],
+                owned["room_c"],
+                room,
+                age,
+                now,
+            )
         await self._issue(entity, owned["before"], {"action": "return"}, now, snapshot)
         return True
+
+    def _record_assist(self, entity, before, after, start_c, room, age, now):
+        gain = round(room - start_c, 3) if room is not None else None
+        useful = gain is not None and gain >= 0.05
+        self.parent.data.setdefault("fan_assists", {})[entity] = {
+            "gain_c": gain,
+            "from": before,
+            "to": after,
+            "duration_s": round(age),
+            "at": now.isoformat(),
+            "retry_at": now.timestamp() + (3600 if useful else 21600),
+        }
+
+    def finish_quiet_assists(self, profiles, now):
+        """Measure quiet exits without forcing quiet back on in a cold room."""
+        changed = False
+        for i, entity in enumerate(self.parent.devices):
+            last = self.parent.data.get("fan_assists", {}).get(entity, {})
+            if "start_c" not in last:
+                continue
+            p = profiles[i]
+            start = timestamp(last.get("at"))
+            age = (now - start).total_seconds() if start else 0
+            fresh = (
+                p["samples"]
+                and self.parent._fresh(i)
+                and not self.parent._paused(entity)
+                and p["mode"] == "heat"
+            )
+            room = p["samples"][-1][1] if fresh else None
+            if room is not None and room < p["min_c"] and 0 <= age < 900:
+                continue
+            self._record_assist(
+                entity, "quiet", last["to"], last["start_c"], room, age, now
+            )
+            changed = True
+        return changed
 
     async def cycle(
         self, profiles, now, snapshot, command, waiting, priority, *, explore_only=False
@@ -521,6 +582,9 @@ class FanControl:
                 "observing",
                 "holding",
                 "waiting_for_report",
+            ) and not (
+                parent.units[i].get("quiet_control")
+                and reason in ("quiet_hours", "quiet_feedback", "no_adjacent_level")
             ):
                 self.stable.pop(entity, None)
             self.diagnostics[entity] = {
@@ -568,6 +632,9 @@ class FanControl:
                 continue
             before = data["observed"][entity][2]
             if on is False:
+                if command and room < p["min_c"]:
+                    # Do not consume the shared slot ahead of a heating raise.
+                    return False
                 # The night exception protects the lower limit. During fan
                 # hours the app must approve a normal stalled-room assist.
                 if not _window(self.config, now, 900):

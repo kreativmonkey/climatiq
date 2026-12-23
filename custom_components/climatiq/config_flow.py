@@ -985,6 +985,37 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    def _offline_quiet(self, unit):
+        """Defer only an existing device's unchanged label during an outage."""
+        if (
+            not self._existing
+            or unit.get("quiet_control", {}).get("kind") not in quiet.ATTR
+        ):
+            return False
+        state = self.hass.states.get(unit["climate"])
+        if state and state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            return False
+        return any(
+            old["climate"] == unit["climate"]
+            and old.get("quiet_control") == unit["quiet_control"]
+            for old in self._existing.data["units"]
+        )
+
+    def _retain_offline_profile(self, unit):
+        """Do not enable control or accept a new grid while a head is offline."""
+        if not self._offline_quiet(unit):
+            return False
+        previous = self._existing.data
+        return all(
+            not self._data.get(key) or previous.get(key)
+            for key in ("native_control", "shadow_control")
+        ) and any(
+            old["climate"] == unit["climate"]
+            and old.get("step_override_c") == unit.get("step_override_c")
+            and old.get("temperature") == unit.get("temperature")
+            for old in previous["units"]
+        )
+
     async def async_step_room(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
@@ -1043,15 +1074,17 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 field = "entity" if kind == "switch" else "label"
                 value = user_input.get("quiet_" + field, previous_control.get(field))
                 control = {"kind": kind, field: value}
-                if not quiet.valid(self.hass, climate, control) or (
+                unit["quiet_control"] = control
+                if (
+                    not self._offline_quiet(unit)
+                    and not quiet.valid(self.hass, climate, control)
+                ) or (
                     kind == "switch"
                     and any(
                         other.get("quiet_control") == control for other in self._units
                     )
                 ):
                     errors["quiet_" + field] = "invalid_quiet"
-                else:
-                    unit["quiet_control"] = control
             # A local ventilator belongs to one probe, even with multiple heads.
             taken = {self._data.get(key) for key in _OBSERVATION_INPUTS}
             taken.update((temperature, self._data.get("outdoor_temperature")))
@@ -1189,10 +1222,8 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             elif (temperature := self._suggest_temperature(climate)) is not None:
                 suggestions["temperature"] = temperature
-            control = (
-                suggestions.pop("quiet_control", {})
-                if retained
-                else quiet.suggest(self.hass, climate)
+            control = suggestions.pop("quiet_control", {}) or quiet.suggest(
+                self.hass, climate
             )
             suggestions["quiet_kind"] = control.get("kind", "none")
             for key in ("entity", "label"):
@@ -1213,6 +1244,9 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders={
                 "climate": state.name if state is not None else climate,
                 "entity_id": climate,
+                "quiet_warning": f"⚠ {climate} offline. "
+                if self._offline_quiet(template)
+                else "",
                 "current": str(self._room_index + 1),
                 "total": str(len(self._climates)),
             },
@@ -1270,6 +1304,8 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def _valid_control_grid(self, unit: dict[str, Any]) -> bool:
         """Use a Celsius grid anchored at the device minimum, like the backend."""
+        if self._retain_offline_profile(unit):
+            return True
         climate = self.hass.states.get(unit["climate"])
         if climate is None:
             return False
@@ -1321,6 +1357,8 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except (ValueError, OverflowError):
                 errors["temperature"] = "native_external_temperature"
 
+        if self._retain_offline_profile(unit):
+            return errors
         climate = self.hass.states.get(unit["climate"])
         attrs = climate.attributes if climate else {}
         features = attrs.get("supported_features")
@@ -1433,6 +1471,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return self.async_abort(reason="invalid_control_grid")
         if self._data.get("native_control") and any(
             u.get("quiet_control")
+            and not self._offline_quiet(u)
             and not quiet.valid(self.hass, u["climate"], u["quiet_control"])
             for u in self._units
         ):

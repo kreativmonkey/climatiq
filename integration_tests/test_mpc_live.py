@@ -970,7 +970,7 @@ async def test_mpc_preference_cache_tracks_feedback_bands_and_time(
     [
         {
             **quiet_plant("fan_mode"),
-            "attrs": {**quiet_plant("fan_mode")["attrs"], "temperature": 22},
+            "attrs": {**quiet_plant("fan_mode")["attrs"], "temperature": 21.5},
             "config": {**quiet_plant("fan_mode")["config"], **CONFIG},
         }
     ],
@@ -986,7 +986,10 @@ async def test_device_quiet_mpc_live(hass, fan_plant, freezer):
     meters(hass)
     hass.states.async_set(ROOM, "22.1", ROOM_ATTRS)
     await refresh(hass, entry)
-    await observe(hass, entry, freezer, 240, "22.1")
+    for _ in range(5):
+        assert not writes
+        meters(hass)
+        await observe(hass, entry, freezer, 240, "22.1")
     native = entry.runtime_data.native
     assert native.mpc.diagnostics["change"] == {"quiet": True}
     assert writes == [("set_fan_mode", {"entity_id": CLIMATE, "fan_mode": "silent"})]

@@ -2410,7 +2410,7 @@ async def test_device_quiet_flow(
             )
         hass.states.async_set("switch.silent", "off")
     elif kind != "none":
-        attrs["preset_modes" if kind == "preset" else "fan_modes"] = ["Sleep"]
+        attrs["preset_modes" if kind == "preset" else "fan_modes"] = ["none", "Sleep"]
     hass.states.async_set("climate.one", "heat", attrs)
     hass.states.async_set("input_boolean.override", "off")
     aioclient_mock.get(URL + "/v1/health", json={"service": "climatiq", "api": 1})
@@ -2447,3 +2447,131 @@ async def test_device_quiet_flow(
     await configure(flow, {**LIMITS, "quiet_kind": "none"})
     await hass.async_block_till_done()
     assert "quiet_control" not in entry.data["units"][0]
+
+
+async def test_review_quiet_existing_rooms(
+    hass, enable_custom_integrations, aioclient_mock
+):
+    rooms = ["wohnzimmer", "wohnzimmer_oben"]
+    for room in rooms:
+        name = room.replace("_", " ").title()
+        hass.states.async_set("climate.ac_" + room, "heat", {"friendly_name": name})
+        hass.states.async_set(
+            f"switch.ac_{room}_quiet", "off", {"friendly_name": name + " Quiet"}
+        )
+    entry, result = await plant(
+        hass, aioclient_mock, [unit("climate.ac_" + room) for room in rooms]
+    )
+    flow = result["flow_id"]
+    configure = hass.config_entries.flow.async_configure
+    form = await configure(flow, {"url": URL, "name": "Original"})
+    for room in rooms:
+        assert suggested(form)["quiet_entity"] == f"switch.ac_{room}_quiet"
+        assert suggested(form)["quiet_kind"] == "switch"
+        assert all("quiet_control" not in u for u in entry.data["units"])
+        form = await configure(flow, {**LIMITS, "quiet_kind": "none"})
+    assert form["reason"] == "reconfigure_successful"
+    assert all("quiet_control" not in u for u in entry.data["units"])
+
+
+async def test_review_quiet_name_boundary(hass, enable_custom_integrations):
+    from custom_components.climatiq.quiet import suggest
+
+    hass.states.async_set("climate.ac", "heat", {"friendly_name": "Wohnzimmer"})
+    hass.states.async_set(
+        "switch.first", "off", {"friendly_name": "Wohnzimmer Oben Quiet"}
+    )
+    assert not suggest(hass, "climate.ac")
+    hass.states.async_set("switch.second", "off", {"friendly_name": "Wohnzimmer Leise"})
+    assert suggest(hass, "climate.ac")["entity"] == "switch.second"
+    hass.states.async_set("switch.third", "off", {"friendly_name": "Wohnzimmer Silent"})
+    assert not suggest(hass, "climate.ac")
+
+
+@pytest.mark.parametrize("hint", ["friendly", "translation", None])
+async def test_review_quiet_same_device(hass, enable_custom_integrations, hint):
+    from homeassistant.helpers import device_registry
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from custom_components.climatiq.quiet import suggest
+
+    owner = MockConfigEntry(domain="demo")
+    owner.add_to_hass(hass)
+    device = device_registry.async_get(hass).async_get_or_create(
+        config_entry_id=owner.entry_id, identifiers={("demo", "one")}
+    )
+    registry = entity_registry.async_get(hass)
+    for name in ("ac_room", "a_quiet", "ac_room_quiet", "ac_room_quiet_mode"):
+        domain = "climate" if name == "ac_room" else "switch"
+        mode = name.endswith("mode")
+        registry.async_get_or_create(
+            domain,
+            "demo",
+            name,
+            suggested_object_id=name,
+            device_id=device.id,
+            translation_key="quiet_mode" if mode and hint == "translation" else None,
+        )
+        hass.states.async_set(
+            domain + "." + name,
+            "off",
+            {"friendly_name": "Quiet mode" if mode and hint == "friendly" else "Quiet"},
+        )
+    found = suggest(hass, "climate.ac_room")
+    if hint is None:
+        hass.states.async_set("switch.ac_room_quiet_mode", "off", {})
+        assert not suggest(hass, "climate.ac_room")
+    assert found == (
+        {"kind": "switch", "entity": "switch.ac_room_quiet_mode"} if hint else {}
+    )
+
+
+@pytest.mark.parametrize("native", [False, True])
+async def test_review_quiet_offline(
+    hass, enable_custom_integrations, aioclient_mock, native
+):
+    native_states(hass)
+    control = {"kind": "preset", "label": "sleep"}
+    saved = unit("climate.one", temperature="sensor.room", quiet_control=control)
+    entry, result = await plant(hass, aioclient_mock, [saved], native_control=native)
+    hass.states.async_set("climate.one", "unavailable")
+    flow = result["flow_id"]
+    configure = hass.config_entries.flow.async_configure
+    form = await configure(
+        flow, {"url": URL, "name": "Original", "native_control": native}
+    )
+    assert form["description_placeholders"]["quiet_warning"]
+    with patch("custom_components.climatiq.async_setup_entry", return_value=True):
+        result = await configure(flow, {**LIMITS, "temperature": "sensor.room"})
+        if native:
+            assert result["step_id"] == "native_confirm"
+            result = await configure(flow, {"confirm_other_controllers_disabled": True})
+        await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data["units"][0]["quiet_control"] == control
+    native_states(hass, preset_modes=["none", "eco"])
+    result = await hass.config_entries.flow.async_init(
+        "climatiq",
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "entry_id": entry.entry_id,
+        },
+    )
+    flow = result["flow_id"]
+    await configure(flow, {"url": URL, "name": "Original", "native_control": native})
+    result = await configure(flow, {**LIMITS, "temperature": "sensor.room"})
+    assert result["errors"]["quiet_label"] == "invalid_quiet"
+
+
+async def test_review_quiet_no_return_preset(
+    hass, enable_custom_integrations, aioclient_mock
+):
+    native_states(hass, preset_modes=["eco", "sleep"], preset_mode="eco")
+    _, result = await plant(hass, aioclient_mock, [unit("climate.one")])
+    configure = hass.config_entries.flow.async_configure
+    flow = result["flow_id"]
+    form = await configure(flow, {"url": URL, "name": "Original"})
+    assert suggested(form)["quiet_kind"] == "none"
+    result = await configure(
+        flow, {**LIMITS, "quiet_kind": "preset", "quiet_label": "sleep"}
+    )
+    assert result["errors"]["quiet_label"] == "invalid_quiet"

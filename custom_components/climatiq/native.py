@@ -951,6 +951,35 @@ class NativeControl:
             }
         fan_command = expected and "fan" in pending
         quiet_command = fan_command and "quiet" in pending["fan"]
+        # A separate quiet control can change the physical fan before or
+        # after its own echo. Never extend the original command deadline.
+        if (
+            unit.get("quiet_control", {}).get("kind") in ("switch", "preset")
+            and settings
+            and old
+            and settings[:2] == old[:2]
+            and settings[2] != old[2]
+        ):
+            echo = self.data.get("fan_readback", {}).get(entity, {})
+            until = _timestamp(echo.get("fan_until"))
+            follows = (
+                not expected
+                and not changed_quiet
+                and until
+                and now < until
+                and active is echo.get("requested")
+                and active is not None
+            )
+            if (quiet_command and not expired) or follows:
+                if entity in self.boosts and self.boosts[entity][1] == old:
+                    self.boosts[entity] = (self.boosts[entity][0], settings.copy())
+                self.data["observed"][entity] = settings
+                self.fan.stable[entity] = (settings, now)
+                if follows:
+                    return True
+                pending["settings"][2] = settings[2]
+                if not changed_quiet and active is not pending["fan"]["quiet"]:
+                    return True
         acknowledged = (
             expected
             and (
@@ -1160,6 +1189,7 @@ class NativeControl:
                 self.prepared = (entity, settings, now + READBACK)
             self.data["pending"] = None
         elif expired or changed_quiet or (old is not None and settings != old):
+            self.data.get("fan_readback", {}).get(entity, {}).pop("fan_until", None)
             if (
                 entity in self.data.get("auto_stopped", {})
                 and settings
@@ -1200,6 +1230,8 @@ class NativeControl:
             )
         if settings is not None:
             self.data["observed"][entity] = settings
+            if unit.get("quiet_control"):
+                self.fan.stable[entity] = (settings, now)
         return True
 
     async def _save(self):
@@ -1558,7 +1590,7 @@ class NativeControl:
                 self._observe(entity, self.hass.states.get(entity), now)
                 for entity in self.devices
             ]
-            if any(changes):
+            if self.fan.finish_quiet_assists(profiles, now) or any(changes):
                 await self._save()
             _permit_starts(self.hass, self.entry.data, profiles)
             if self.selection.observe(profiles, outdoor, now):

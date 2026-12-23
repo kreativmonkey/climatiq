@@ -55,7 +55,7 @@
       },
       "room": {
         "title": "Innengerät {current} von {total}",
-        "description": "{climate} ({entity_id}) · Wähle einen externen Raumfühler und einen angenehmen Startbereich. Die native Regelung kann beide Grenzen je Tageszeit gemeinsam um bis zu 1,5 K anheben oder 1 K senken. Ohne Raumfühler ist nur die Anzeige verfügbar. Für die Regelung gelten Grenzen zwischen 16 und 28 °C. Auto nutzt die gemeldete Schrittweite. Wähle 1 K, wenn das Gerät halbe Grad rundet.",
+        "description": "{quiet_warning}{climate} ({entity_id}) · Wähle einen externen Raumfühler und einen angenehmen Startbereich. Die native Regelung kann beide Grenzen je Tageszeit gemeinsam um bis zu 1,5 K anheben oder 1 K senken. Ohne Raumfühler ist nur die Anzeige verfügbar. Für die Regelung gelten Grenzen zwischen 16 und 28 °C. Auto nutzt die gemeldete Schrittweite. Wähle 1 K, wenn das Gerät halbe Grad rundet.",
         "data": {
           "temperature": "Raumtemperatursensor (optional)",
           "min_c": "Untere Komforttemperatur (°C)",
@@ -76,7 +76,8 @@
         "data_description": {
           "setpoint_margin_c": "0 deaktiviert diese Option. Mit externem Raumfühler darf der Gerätesollwert eines bereits heizenden Geräts um diesen Betrag über der oberen oder unter der unteren Komfortgrenze liegen. Die Raum-Komfortgrenzen ändern sich nicht; Geräteraster und harte Grenzen von 16–30 °C gelten weiterhin. Benötigt ClimatIQ App ≥0.4.0.",
           "setpoint_reduction_c": "Mit externem Raumfühler darf ClimatIQ den Gerätesollwert bis zu diesem Betrag unter die untere Komfortgrenze senken. Für die Absenkung gilt der größere Wert aus den beiden Freigaben. Die Komfortgrenzen bleiben gleich. 0 deaktiviert diese zusätzliche Freigabe. Benötigt ClimatIQ App ≥0.4.0.",
-          "local_ventilation_flow": "Optional je Raumfühler einmal. Für ein dezentrales Gerät mit Zulufttemperatur. Ohne Abluftfühler dient die Raumtemperatur als Näherung."
+          "local_ventilation_flow": "Optional je Raumfühler einmal. Für ein dezentrales Gerät mit Zulufttemperatur. Ohne Abluftfühler dient die Raumtemperatur als Näherung.",
+          "quiet_label": "Bei einem Offline-Gerät bleibt die bisherige Einstellung erhalten. ClimatIQ prüft sie wieder, sobald das Gerät erreichbar ist."
         }
       },
       "reconfigure": {
