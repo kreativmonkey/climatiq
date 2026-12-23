@@ -318,10 +318,10 @@ async def exercise_control(hass, entry, backend, sensor_id):
         if s.attributes.get("scope") != "zone"
     }
     assert {"comfort_24h", "building_model_60m", "heated_area_m2"} <= metrics.keys()
-    for category in ("setpoint", "fan", "cooling", "energy", "recovery"):
+    for category in ("setpoint", "fan", "heating", "cooling", "energy", "recovery"):
         error = metrics["forecast_" + category]
         assert error.state == "unknown" and error.attributes["samples"] == 0, error
-    print("OK: five forecast diagnostics, no backfilled observations")
+    print("OK: six forecast diagnostics, no backfilled observations")
     reference = metrics["reference_status"]
     assert (
         reference.state == "no_data" and reference.attributes["tracking"] == "observing"

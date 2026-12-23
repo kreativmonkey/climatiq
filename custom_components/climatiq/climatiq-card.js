@@ -673,6 +673,7 @@
             </table>
             <small id="reference" hidden></small>
           </section>
+          <strong id="consumptionForecast" hidden></strong>
           <section class="metrics meta" id="forecastQuality" hidden><h3 id="forecastQualityTitle"></h3><div id="forecastQualityRows"></div><small id="forecastNote"></small></section>
           <section class="metrics meta" id="results" aria-labelledby="resultsTitle" hidden>
             <h3 id="resultsTitle"></h3>
@@ -739,6 +740,7 @@
       element("metrics").hidden = true;
       element("results").hidden = true;
       element("virtualReference").hidden = true;
+      element("consumptionForecast").hidden = true;
       element("forecastQuality").hidden = true;
       if (!available) {
         write("summary", de ? "Anlagendaten nicht verfügbar" : "System data unavailable");
@@ -875,9 +877,16 @@
           cell.title = valid ? "" : labels.missing;
         }
       }
+      const forecast = find("consumption_forecast");
+      if (this._config.show_metrics !== false && forecast?.attributes.unit_of_measurement === "W"
+          && forecast.state?.trim() && finite(Number(forecast.state))) {
+        element("consumptionForecast").hidden = false;
+        write("consumptionForecast", text("Verbrauchsprognose ", "Consumption forecast ") + fmt(Number(forecast.state), "W"));
+      }
       const forecastRows = [
         ["setpoint", text("Sollwert ±0,5 K","Setpoint ±0.5 K"),"K"],
         ["fan", text("Lüfterwechsel","Fan change"),"K"],
+        ["heating", text("Heizung an","Heating on"),"K"],
         ["cooling", text("Heizung aus","Heating off"),"K"],
         ["energy", text("Stromverbrauch","Electricity"),"kWh"],
         ["recovery", text("Aufheizzeit","Recovery time"),"min"],

@@ -119,10 +119,21 @@ async def test_mpc_down_readback_and_handback(hass, fan_plant, freezer):
     assert plan["generated_at"] == dt_util.utcnow().isoformat()
     assert plan["interval_minutes"] == 15
     assert plan["fan_percent"][0] == 20
-    assert len(plan["fan_percent"]) == len(plan["room_c"]) == 8
+    assert len(plan["fan_percent"]) == len(plan["room_c"]) == 30
     assert all(isinstance(temp, float) for temp in plan["room_c"])
     assert plan["setpoint_c"][0] == 24
-    assert plan["mode"] == ["heat"] * 8
+    assert plan["mode"] == ["heat"] * 30
+    assert state.attributes["mpc_decision"]["day_horizon"] == "forecast_only"
+    assert (
+        state.attributes["mpc_decision"]["day_horizon_reason"] == "insufficient_history"
+    )
+    forecast = next(
+        s
+        for s in hass.states.async_all("sensor")
+        if s.attributes.get("climatiq_metric") == "consumption_forecast"
+    )
+    assert forecast.attributes["sources"][:96] == ["mpc"] * 96
+    assert forecast.attributes["profile_seeded_quarters"] == 0
     await echo(hass, entry, "20%")
     native = entry.runtime_data.native
     assert native.data["fan_readback"][CLIMATE]["result"] == "confirmed"
@@ -298,7 +309,7 @@ async def test_change_interval_forecasts_hold(hass, fan_plant, freezer):
     await observe(hass, entry, freezer, 243, "22.3")
     mpc = entry.runtime_data.native.mpc
     assert mpc.diagnostics["reason"] == "hold"
-    assert mpc.room_plans()[CLIMATE]["setpoint_c"] == [24] * 8
+    assert mpc.room_plans()[CLIMATE]["setpoint_c"][:8] == [24] * 8
     assert writes == [DOWN]
 
 

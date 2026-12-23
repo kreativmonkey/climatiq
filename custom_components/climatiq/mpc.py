@@ -1,7 +1,9 @@
 """HA boundary for predictive heating. The native relay remains the sole writer."""
 
+import asyncio
 from copy import deepcopy
 from datetime import UTC, datetime
+from functools import partial
 import logging
 from math import isfinite
 from pathlib import Path
@@ -31,28 +33,29 @@ def _price_window(raw, config, now, meter):
     )
     enabled = config.get("economic_control") is True
     window = slots(
-        raw,
+        raw or {},
         {**config, "fixed_eur_kwh": fixed},
         now,
         ac_power_w=meter.get("power_w") if meter.get("power_fresh") else None,
-        allow_unpriced=enabled and variable and not config.get("price_entity"),
+        allow_unpriced=True,
+        horizon=mpc_policy.DAY,
+        interpolate_weather=True,
     )
-    if variable and not enabled:
-        # A single ranking price gives no incentive to shift load or chase PV.
-        price = mean(s["price"] for s in window) if window else fixed
-        if price is None:
-            return []
-        return [
-            {"price": price, "solar_kw": 0, "flat": True, "ranking_only": True}
-            for _ in range(mpc_policy.HORIZON)
-        ]
+    known = [s["price"] for s in window if s["price"] is not None]
+    fallback = (
+        mean(known)
+        if known
+        else fixed
+        if fixed is not None
+        else mpc_policy.NOMINAL_EUR_KWH
+    )
     for slot in window:
-        if not variable:
+        if not variable or not enabled:
             slot["flat"] = True
-        if not enabled:
-            slot["outdoor_c"] = None
-        if slot["price"] is None:
-            slot.update(price=mpc_policy.NOMINAL_EUR_KWH, ranking_only=True)
+        if variable and not enabled:
+            slot.update(price=fallback, solar_kw=0, ranking_only=True)
+        elif slot["price"] is None:
+            slot.update(price=fallback, ranking_only=True)
     return window
 
 
@@ -163,7 +166,7 @@ def _options(native, i, p, u, now, command):
 def _room_plans(frame, plan):
     """Replay the winning joint path. Each move precedes its temperature endpoint."""
     steps, endpoints = plan["steps"], plan["rooms_c"]
-    if len(steps) != mpc_policy.HORIZON or len(endpoints) != mpc_policy.HORIZON:
+    if len(steps) not in (mpc_policy.HORIZON, 30) or len(endpoints) != len(steps):
         return {}
     generated = datetime.fromtimestamp(frame["ts"], UTC).isoformat()
     settings = [unit.copy() for unit in frame["units"]]
@@ -171,6 +174,7 @@ def _room_plans(frame, plan):
         unit["entity"]: {
             "generated_at": generated,
             "interval_minutes": int(mpc_policy.STEP_HOURS * 60),
+            **({"durations_minutes": [15] * 8 + [60] * 22} if len(steps) == 30 else {}),
             "room_c": [],
             "setpoint_c": [],
             "fan_percent": [],
@@ -203,6 +207,8 @@ class PredictiveControl:
         self.config = native.entry.data
         self.store = mpc_store(self.hass, native.entry.entry_id)
         self.model, self.history = {}, {}
+        self.profile_seeded_quarters = 0
+        self._profile_lock = asyncio.Lock()
         self.responses = {}
         self.response_metrics = response_score.summary({})
         self.imported = 0
@@ -228,6 +234,8 @@ class PredictiveControl:
         _LOGGER.warning("Saved invalid MPC state to %s and reset the model", backup.key)
         self.model = {}
         self.imported = 0
+        self.responses = {}
+        self.response_metrics = response_score.summary({})
         self.model_reset = True
         self.diagnostics["model_reset"] = "model_reset_invalid_state"
         self.checkpoint = 0
@@ -256,7 +264,7 @@ class PredictiveControl:
                         saved.get("model"), self.native.devices
                     ):
                         await self._reset_invalid(saved)
-                        saved = {**saved, "model": {}, "imported": 0}
+                        saved = {**saved, "model": {}, "imported": 0, "responses": {}}
                     self.model = saved["model"]
                     self.imported = (
                         self.model.get("samples", 0)
@@ -336,7 +344,34 @@ class PredictiveControl:
             _LOGGER.exception("Could not display the MPC room plan")
             return {}
 
+    async def seed_profile(self, coordinator):
+        """Read history once in the Recorder executor during setup."""
+        from homeassistant.components.recorder import get_instance
+
+        try:
+            buckets = await get_instance(self.hass).async_add_executor_job(
+                mpc_forecast.recorder_quarters,
+                self.hass,
+                self.config["power_sensor"],
+                dt_util.utcnow().timestamp(),
+            )
+            async with self._profile_lock:
+                self.profile_seeded_quarters = mpc_forecast.merge_quarters(
+                    self.history, buckets
+                )
+                if self.profile_seeded_quarters and self.inputs:
+                    plan = self.rollout[1] if self.rollout else {}
+                    await self._publish(plan, [])
+                    coordinator.mpc_forecast = self.forecast
+                    coordinator.async_update_listeners()
+        except Exception:
+            _LOGGER.debug("Recorder profile unavailable", exc_info=True)
+
     async def publish(self, plan=None, window=None):
+        async with self._profile_lock:
+            await self._publish(plan, window)
+
+    async def _publish(self, plan, window):
         """Keep metering independent from command eligibility and model health."""
         try:
             history = deepcopy(self.history)
@@ -348,6 +383,8 @@ class PredictiveControl:
                 window or [],
             )
             self.history = history
+            if self.forecast:
+                self.forecast["profile_seeded_quarters"] = self.profile_seeded_quarters
         except Exception:
             self.forecast = {}
             self.history.pop("sample", None)
@@ -443,6 +480,11 @@ class PredictiveControl:
                     "air_k_h": self.air.get(entity, {}).get("adjustment_k_h", 0),
                     "air_source": self.air.get(entity, {}).get("source_id", ""),
                     "options": [],
+                    "step_c": p.get("step_c")
+                    if not p.get("blocked") and p["mode"] == "heat"
+                    else None,
+                    "device_min_c": p.get("device_min_c", 16),
+                    "device_max_c": p.get("device_max_c", 30),
                 }
             )
             if band := self.return_bands.get(entity):
@@ -468,18 +510,13 @@ class PredictiveControl:
             self.response_metrics = {}
             _LOGGER.exception("Discarding invalid response diagnostics")
 
-    def _compute(self, frame, window, eligible):
+    def _observe(self, frame):
         # Stop-time saves can read the last committed snapshot throughout.
         model = deepcopy(self.model)
         if not mpc_learning.valid_state(model, self.native.devices):
             raise mpc_learning.InvalidModel("Invalid MPC model")
         result = mpc_learning.observe(model, frame)
-        plan = (
-            mpc_policy.plan(model, frame, window, self.config.get("export_eur_kwh"))
-            if eligible
-            else {}
-        )
-        return model, result, plan
+        return model, result
 
     def _track_deviations(self, units, now):
         """Only observed recovery clears the original prediction deadline."""
@@ -532,7 +569,9 @@ class PredictiveControl:
             frame = self._frame(units)
             self.reference_frame = frame
             labels = {}
-            window = _price_window(raw, self.config, now, self.meter)
+            window = await self.hass.async_add_executor_job(
+                _price_window, raw, self.config, now, self.meter
+            )
             if not frame:
                 mpc_learning.reset_pending(self.model)
                 plan = {}
@@ -544,11 +583,8 @@ class PredictiveControl:
                     for i, (p, u) in enumerate(zip(units, frame["units"], strict=True)):
                         labels[i] = _options(self.native, i, p, u, now, command)
                 try:
-                    self.model, result, plan = await self.hass.async_add_executor_job(
-                        self._compute,
-                        frame,
-                        window,
-                        not priority and frame["power_w"] is not None,
+                    self.model, result = await self.hass.async_add_executor_job(
+                        self._observe, frame
                     )
                 except mpc_learning.InvalidModel:
                     await self._reset_invalid(
@@ -558,6 +594,15 @@ class PredictiveControl:
                     await self.publish()
                     return None
                 self._score(self.responses, result, frame["ts"])
+                plan = {}
+                if not priority and frame["power_w"] is not None:
+                    plan = await self.hass.async_add_executor_job(
+                        partial(mpc_policy.plan, responses=self.responses),
+                        self.model,
+                        frame,
+                        window,
+                        self.config.get("export_eur_kwh"),
+                    )
                 if priority:
                     self.diagnostics["reason"] = "native_priority"
                 elif frame["power_w"] is None:
@@ -630,8 +675,20 @@ class PredictiveControl:
                         "reason",
                         "change",
                         "confidence",
+                        "evaluations",
+                        "horizon_hours",
+                        "day_horizon",
+                        "day_horizon_reason",
+                        "day_horizon_samples",
+                        "day_temperature_bias_k",
+                        "day_worst_room",
+                        "day_worst_room_bias_k",
+                        "day_energy_bias_kwh",
+                        "horizon_fallback",
+                        "weather_fallback",
                         "energy_kwh",
                         "cost_eur",
+                        "cost_horizon_h",
                     )
                     if k in plan
                 },

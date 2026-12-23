@@ -29,7 +29,7 @@ def diagnostics(hass):
 async def test_live_forecast_meters_and_restore(hass, fan_plant, freezer):
     entry, writes, *_ = fan_plant
     before = diagnostics(hass)
-    assert len(before) == 5
+    assert len(before) == 6
     assert all(s.state == "unknown" for s in before.values())
     freezer.tick(timedelta(seconds=30))
     meters(hass)
@@ -43,6 +43,9 @@ async def test_live_forecast_meters_and_restore(hass, fan_plant, freezer):
             meters(hass)
             await observe(hass, entry, freezer, 0, "22.0")
         energy = diagnostics(hass)["forecast_energy"]
+        heating = diagnostics(hass)["forecast_heating"]
+        assert heating.attributes["samples"] == 1
+        assert heating.attributes["energy"]["samples"] == 1
         assert energy.attributes["samples"] == 1
         assert energy.attributes["unit_of_measurement"] == "kWh"
         assert float(energy.state) == pytest.approx(abs(forecast - 370) / 4000)
@@ -98,3 +101,29 @@ async def test_real_trip_scores_return_and_survives_reload(hass, fan_plant, free
         await hass.config_entries.async_reload(entry.entry_id)
         assert diagnostics(hass)["forecast_recovery"].state == metric.state
         assert not writes
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+@pytest.mark.parametrize("flag", ["possible", "active"])
+async def test_defrost_discards_interrupted_heating_quarter(
+    hass, fan_plant, freezer, flag
+):
+    entry, *_ = fan_plant
+    controller = entry.runtime_data.native.mpc
+    with patch("custom_components.climatiq.core.mpc_policy.plan", return_value={}):
+        for minute in range(24):
+            freezer.tick(60)
+            meters(hass)
+            if minute == 7:
+                assert controller.model.get("pending")
+                with patch.object(
+                    entry.runtime_data,
+                    "_observe_plant",
+                    return_value={"defrost_state": flag},
+                ):
+                    await observe(hass, entry, freezer, 0, "22.0")
+                assert not controller.model.get("pending")
+            else:
+                await observe(hass, entry, freezer, 0, "22.0")
+            for kind in ("heating", "energy"):
+                assert len(controller.responses.get(kind, [])) == int(minute == 23)
