@@ -749,6 +749,11 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     "setpoint_margin_c", 0
                 )
                 if isinstance(self.native, NativeControl):
+                    if (
+                        self.native.mpc
+                        and result["setpoint_margin_status"] == "within_band"
+                    ):
+                        profile["mpc_raise_margin_c"] = limit
                     # Reserve the gentler step even while its evidence accumulates.
                     self.native.selection.reserve_reduction(
                         entity,
@@ -886,7 +891,12 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                             {
                                 k: v
                                 for k, v in profile.items()
-                                if k not in ("setpoint_margin_c", "last_known")
+                                if k
+                                not in (
+                                    "setpoint_margin_c",
+                                    "last_known",
+                                    "mpc_raise_margin_c",
+                                )
                             }
                             for profile in profiles
                         ],

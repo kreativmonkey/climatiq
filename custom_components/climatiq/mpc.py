@@ -140,9 +140,17 @@ def _options(native, i, p, u, now, command):
     if command and command["index"] == i:
         u["options"].append({"setpoint_c": command["to_c"]})
     if low <= room <= high:
-        # Keep a comfort reserve. Never increase above the band or lower
-        # through it. A high heating target may unwind one step at a time.
+        # Only the guard's narrowed raise limit can compensate a warm head.
+        # Economic preheating at the comfort target stays inside the band.
         middle = u["target_c"]
+        margin = p.get("mpc_raise_margin_c")
+        if (
+            type(margin) not in (int, float)
+            or not 0 < margin <= 3
+            or margin % 0.5
+            or room >= middle
+        ):
+            margin = 0
         if (
             room >= middle
             and room + u["trend"] >= middle
@@ -152,7 +160,7 @@ def _options(native, i, p, u, now, command):
         if (
             room < middle
             or (room == middle and native.entry.data.get("economic_control") is True)
-        ) and target + step <= min(high, p["device_max_c"]):
+        ) and target + step <= min(high + margin, p["device_max_c"], 30):
             u["options"].append({"setpoint_c": target + step})
     labels = _fan_choices(native, i, p, u, now)
     u["options"].extend({"fan": v} for v in labels)

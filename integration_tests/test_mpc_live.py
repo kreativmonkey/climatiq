@@ -779,3 +779,117 @@ async def test_conventional_assist_returns_at_lower_limit(
         entry.runtime_data.native.data["fan_owned"]["mpc_target_c"] = invalid
     await observe(hass, entry, freezer, 127, "21.50")
     assert writes == [UP, DOWN]
+
+
+@pytest.mark.parametrize("mode", ["native", "shadow", "preview"])
+async def test_private_mpc_margin_stays_local(
+    hass, enable_custom_integrations, freezer, mode
+):
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from custom_components.climatiq import api
+    from integration_tests.test_fan_native import ATTRS
+    from app.control import control
+    from app.preview import preview
+    from app.economy import economy
+    from app.fan import plan as fan_plan
+
+    freezer.move_to(dt_util.utcnow().replace(hour=12, minute=0))
+    meters(hass)
+    hass.states.async_set(ROOM, "21.7", ROOM_ATTRS)
+    hass.states.async_set(CLIMATE, "heat", {**ATTRS, "temperature": 23})
+    entry = MockConfigEntry(
+        domain="climatiq",
+        title="Offset",
+        data={
+            **CONFIG,
+            "name": "Offset",
+            "url": "http://backend",
+            "outdoor_humidity": None,
+            "native_control": mode == "native",
+            "shadow_control": mode == "shadow",
+            "enable_preview": True,
+            "adaptive_range": True,
+            "fixed_eur_kwh": 0.3,
+            "fan_control": True,
+            "fan_start_hour": 0,
+            "fan_end_hour": 24,
+            "units": [
+                {
+                    "climate": CLIMATE,
+                    "temperature": ROOM,
+                    "min_c": 21.5,
+                    "max_c": 22.5,
+                    "setpoint_margin_c": 3,
+                }
+            ],
+        },
+    )
+    entry.add_to_hass(hass)
+    calls = []
+
+    async def backend(hass, url, path, payload=None, *, headers=None):
+        calls.append((path, deepcopy(payload)))
+        if path == "health":
+            return {
+                "service": "climatiq",
+                "api": 1,
+                "setpoint_margin": True,
+                "fan": True,
+            }
+        if path == "assess":
+            return {"comfort": ["within"], "defrost_per_hour": None}
+        return {
+            "preview": preview,
+            "control": control,
+            "economy": economy,
+            "fan": fan_plan,
+        }[path](payload)
+
+    with (
+        patch.object(api, "_request", side_effect=backend),
+        patch(
+            "custom_components.climatiq.core.mpc_policy.plan",
+            return_value=chosen(None, {}, [22]),
+        ),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        coordinator = entry.runtime_data
+        for seconds in (230, 223, 236, 227, 235, 242):
+            coordinator.learning.suggestions[CLIMATE] = {
+                "directional_margin_c": {"raise": 1.0}
+            }
+            meters(hass)
+            await observe(hass, entry, freezer, seconds, "21.7")
+        if mode == "native":
+            mpc = coordinator.native.mpc
+            assert coordinator.data[0]["setpoint_margin_status"] == "within_band"
+            assert {"setpoint_c": 23.5} in mpc.reference_frame["units"][0]["options"]
+            coordinator.learning.suggestions[CLIMATE] = {
+                "directional_margin_c": {"raise": 0.5}
+            }
+            meters(hass)
+            await observe(hass, entry, freezer, 65, "21.7")
+            assert {"setpoint_c": 23.5} not in mpc.reference_frame["units"][0][
+                "options"
+            ]
+            coordinator.learning.suggestions[CLIMATE] = {
+                "directional_margin_c": {"raise": 1.0}
+            }
+            with (
+                patch(
+                    "custom_components.climatiq.core.mpc_policy.plan", return_value={}
+                ),
+                patch(
+                    "custom_components.climatiq.fan_control._evidence",
+                    return_value=True,
+                ),
+            ):
+                await observe(hass, entry, freezer, 67, "21.7")
+            assert any(path == "fan" for path, _ in calls)
+    paths = {path for path, _ in calls}
+    assert "assess" in paths
+    if mode != "preview":
+        assert {"control", "economy"} <= paths
+    if mode != "shadow":
+        assert "preview" in paths
+    assert all("mpc_raise_margin_c" not in repr(payload) for _, payload in calls)

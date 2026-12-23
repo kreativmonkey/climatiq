@@ -516,3 +516,71 @@ def test_dip_requires_cheaper_preheat(enabled):
         assert 21.5 <= min(temps[2:]) < 21.75
     else:
         assert min(temps) >= 21.75
+
+
+def offset_loop(offset, margin, temperature=21.2, setpoint=22):
+    """Eight hours with a warm head sensor and a first-order room response."""
+    from types import SimpleNamespace
+    from custom_components.climatiq.mpc import _options
+
+    native = SimpleNamespace(
+        _fresh=lambda i: True,
+        _unused_report=lambda i: True,
+        entry=SimpleNamespace(data={}),
+        fan=SimpleNamespace(config={}),
+    )
+
+    def predict(state, current, actions):
+        u = actions[0]
+        gap = u["setpoint_c"] - offset - u["room_c"]
+        return {
+            "rooms_c": [u["room_c"] + 0.3 * gap],
+            "power_w": 50 * u["room_c"] + 900 * max(0, gap),
+            "confidence": 0.8,
+        }
+
+    trace = []
+    trend = 0
+    for k in range(32):
+        u = room(
+            room_c=temperature,
+            target_c=22,
+            setpoint_c=setpoint,
+            trend=trend,
+            fresh=True,
+        )
+        p = dict(
+            blocked=False,
+            mode="heat",
+            step_c=0.5,
+            device_min_c=16,
+            device_max_c=30,
+            samples=[[182, temperature - trend / 5], [3, temperature]],
+            mpc_raise_margin_c=margin,
+        )
+        command = (
+            {"index": 0, "to_c": setpoint + 0.5}
+            if temperature < 21 and setpoint + 0.5 <= 23 + margin
+            else None
+        )
+        _options(native, 0, p, u, None, command)
+        result = plan(
+            {}, {**frame(u), "ts": 1000 + 900 * k}, [], None, predictor=predict
+        )
+        setpoint = result["change"].get("setpoint_c", setpoint)
+        after = result["rooms_c"][0][0]
+        trend, temperature = after - temperature, after
+        trace.append((temperature, setpoint))
+    return trace
+
+
+@pytest.mark.parametrize("offset", [0, 1, 2, 3])
+def test_mpc_compensates_warm_head(offset):
+    trace = offset_loop(offset, 3, setpoint=21 + offset)
+    assert all(abs(t - 22) <= 0.25 for t, _ in trace[-12:])
+
+
+@pytest.mark.parametrize("margin", [0, None, True, -1, 3.5, 0.75, float("nan")])
+def test_offset_without_margin_stops_at_band_limit(margin):
+    trace = offset_loop(2, margin, setpoint=23)
+    assert max(sp for _, sp in trace) == trace[-1][1] == 23
