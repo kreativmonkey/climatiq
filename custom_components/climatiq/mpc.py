@@ -12,7 +12,7 @@ from statistics import mean
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from . import DOMAIN, fan_trials, mpc_forecast, quiet
+from . import DOMAIN, cadence, fan_trials, mpc_forecast, quiet
 from .comfort import BUCKET_HOURS
 from .core import mpc_learning, mpc_policy, response_score
 from .economic_slots import slots
@@ -476,7 +476,7 @@ class PredictiveControl:
                     ),
                     "trend": _trend(samples),
                     "reported_ts": sensor.last_reported.timestamp(),
-                    "fresh": samples[-1][0] <= 300,
+                    "fresh": cadence.fresh(p),
                     "air_k_h": self.air.get(entity, {}).get("adjustment_k_h", 0),
                     "air_source": self.air.get(entity, {}).get("source_id", ""),
                     "options": [],

@@ -91,7 +91,12 @@ def _observe_zone(zone, now, group, plans, forecast):
             del events[:-MAX_EVENTS]
             zone.pop("pending", None)
         return
-    if setback == target and room < target and now - reported <= 300:
+    # The start reading must be fresh by the sensor's learned cadence (HA's
+    # flag); without the flag keep the bootstrap bound of 300 s.
+    fresh_start = group[0].get("fresh")
+    if fresh_start is None:
+        fresh_start = now - reported <= 300
+    if setback == target and room < target and fresh_start:
         minutes = forecast(room, target)
         if minutes is not None:
             zone["pending"] = dict(

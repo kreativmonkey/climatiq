@@ -214,7 +214,8 @@ async def test_assist_returns_immediately_when_evidence_ends(
     entry, writes, _, _ = fan_plant
     await assisted(hass, fan_plant, freezer)
     if reason == "stale":
-        freezer.tick(timedelta(seconds=301))
+        # Beyond 1.5 learned report intervals (240 s) the room is no longer fresh.
+        freezer.tick(timedelta(seconds=361))
         state = hass.states.get(CLIMATE)
         hass.states.async_set(CLIMATE, state.state, dict(state.attributes))
         hass.states.async_set(GATE, "on")

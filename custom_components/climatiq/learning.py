@@ -9,6 +9,7 @@ from pathlib import Path
 
 from homeassistant.util import dt as dt_util
 
+from . import cadence
 from .thermal import MAX_TRAIN
 from .thermal_store import dump_model, fingerprint, restore_model, store
 
@@ -18,6 +19,12 @@ WEEK = 7 * 86400
 
 def _finite(value, low, high):
     return type(value) in (int, float) and low <= value <= high and math.isfinite(value)
+
+
+def _report_limit(inputs):
+    """The room sensor's own freshness (learned cadence or plausible silence)."""
+    limit = inputs.get("room_fresh_s")
+    return limit if _finite(limit, 1, 6 * 3600) else cadence.BOOTSTRAP_FRESH_S
 
 
 def compact_row(stamp, temperature, inputs):
@@ -36,7 +43,7 @@ def compact_row(stamp, temperature, inputs):
                 or inputs.get("hvac_action", "heating") != "heating"
             )
         )
-        or not _finite(report, stamp - 300, stamp)
+        or not _finite(report, stamp - _report_limit(inputs), stamp)
     ):
         mode = None
     return [stamp, temperature, mode, inputs.get("setpoint_c")]
@@ -200,7 +207,9 @@ class Learning:
         while rows and rows[0][0] < at - WEEK:
             rows.popleft()
         report = inputs.get("room_reported_at", at)
-        if _finite(report, at - 300, at) and report > self.reports.get(key, -1):
+        if _finite(
+            report, at - _report_limit(inputs), at
+        ) and report > self.reports.get(key, -1):
             self.reports[key] = report
         else:
             inputs = {**inputs, "excluded": True}

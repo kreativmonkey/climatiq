@@ -42,7 +42,7 @@ For each trial, ClimatIQ compares the trial and recovery periods with twice the 
 
 Enable native control first. Under **Reconfigure → Edit learning options only**, enable **Model predictive control (MPC)**. Use external room thermometers, outdoor temperature and a meter for the whole split system. Fan and economic permissions are separate. Turning MPC off restores the conventional controller and retains the learned model.
 
-ClimatIQ trusts the external room sensor. It can raise or lower the setpoint across the full device range within 16–30 °C. It follows the device’s step size. After 30 minutes without a valid report, native control opens a Home Assistant Repairs issue. The next valid report clears it.
+ClimatIQ trusts the external room sensor. It can raise or lower the setpoint across the full device range within 16–30 °C. It follows the device’s step size. ClimatIQ learns each room sensor's typical report interval. Once a sensor misses three of its usual reports (at most 30 minutes; 30 minutes while the interval is still unknown), native control opens a Home Assistant Repairs issue. The next valid report clears it.
 
 Every 30 seconds MPC plans eight 15-minute steps and 22 hourly steps for the whole installation. Each hourly move holds for four quarter-hour predictions from the joint model. The planner uses forecast prices, solar surplus, outdoor temperature and scheduled returns to the home comfort range. It interpolates hourly weather at the midpoint of each quarter throughout the day. Missing weather uses the measured outdoor temperature. Missing prices use the mean available price, a fixed price or €0.30/kWh for ranking.
 

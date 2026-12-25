@@ -65,7 +65,7 @@ def test_home_expiry_and_invalid_settings(settings):
     [
         dict(room_c=None),
         dict(room_c=float("nan")),
-        dict(reported_ts=NOW - 301),
+        dict(fresh=False),  # older than the learned report cadence allows
         dict(reported_ts=None),
         dict(reported_ts=NOW + 1),
         dict(mode="unknown"),
@@ -186,3 +186,10 @@ def test_forecast_cold_snap_precludes_recovery():
     result = zone(slots=[dict(price=0.1, solar_kw=0, outdoor_c=-35)])
     assert result["reason"] == "insufficient_heat"
     assert (result["min_c"], result["max_c"]) == (21, 23)
+
+
+def test_plausibly_quiet_sensor_is_reliable_by_hasss_fresh_flag():
+    """Fresh is HA's cadence/silence judgement; no fixed age limit here."""
+    unit = dict(UNIT, reported_ts=NOW - 7200, fresh=True)
+    result = zone(frame=dict(FRAME, units=[unit]))
+    assert result["reason"] != "unreliable_sensor"

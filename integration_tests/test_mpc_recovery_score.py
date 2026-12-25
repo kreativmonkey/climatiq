@@ -8,13 +8,16 @@ import pytest
 from custom_components.climatiq.core import recovery_score as score
 
 
-def sample(state, ts, reason, room=19, target=20, confidence=1, reported=None):
+def sample(
+    state, ts, reason, room=19, target=20, confidence=1, reported=None, fresh=True
+):
     units = [
         dict(
             entity=e,
             temperature="room",
             room_c=room,
             reported_ts=ts if reported is None else reported,
+            **({} if fresh is None else {"fresh": fresh}),
             mode="heat" if e == "a" else "off",
         )
         for e in ("a", "b")
@@ -72,3 +75,20 @@ def test_no_fabricated_recovery(event):
         reported=-1000 if event == "stale" else None,
     )
     assert result["samples"] == 0 and result["mae"] is None
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+def test_recovery_start_uses_the_learned_freshness_not_300_s(fresh):
+    """A 600 s sensor's report aged 450 s is fresh; HA's flag decides."""
+    state = {}
+    sample(state, 0, "scheduled_setback")
+    result = sample(state, 500, "home", reported=50, fresh=fresh)
+    assert result["pending"] == (1 if fresh else 0)
+
+
+def test_recovery_start_without_the_flag_keeps_a_bounded_age():
+    for reported, pending in ((50, 0), (450, 1)):
+        state = {}
+        sample(state, 0, "scheduled_setback")
+        result = sample(state, 500, "home", reported=reported, fresh=None)
+        assert result["pending"] == pending

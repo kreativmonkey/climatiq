@@ -5,7 +5,7 @@ from datetime import datetime
 import logging
 from statistics import median
 
-from . import api
+from . import api, cadence
 from .economic_slots import slots
 
 _LOGGER = logging.getLogger(__name__)
@@ -164,14 +164,15 @@ async def compare(hass, config, plan, rooms, profiles, learning, now, watts):
 
 def economic_step_valid(profile, step):
     """Independent limits on economic moves. A return also needs ownership."""
-    samples = [(age, value) for age, value in profile["samples"] if 0 <= age <= 600]
+    window = cadence.window(profile)
+    samples = [(age, value) for age, value in profile["samples"] if 0 <= age <= window]
     if (
         profile.get("blocked")
         or profile["mode"] != "heat"
         or profile["step_c"] != 0.5
         or step not in ("advance", "return")
         or len(samples) < 2
-        or samples[-1][0] > 300
+        or not cadence.fresh(profile)
         or samples[0][0] - samples[-1][0] < 60
     ):
         return False

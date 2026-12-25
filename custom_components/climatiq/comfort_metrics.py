@@ -16,7 +16,7 @@ from homeassistant.util import dt as dt_util
 
 from . import DOMAIN
 from .coordinator import _reading
-from .quality import ROOM_MAX_AGE_S
+from . import cadence
 
 _LOGGER = logging.getLogger(__name__)
 WINDOW_HOURS = 24
@@ -283,7 +283,19 @@ class ComfortMetrics(DataUpdateCoordinator):
         ):
             return None
         report = state.last_reported.timestamp()
-        if not 0 <= now - report <= ROOM_MAX_AGE_S:
+        qualities = [
+            r["room_sensor_quality"] for r in rooms if r.get("room_sensor_quality")
+        ]
+        quiet = [q["quiet_max_s"] for q in qualities if q.get("silence") == "plausible"]
+        # A plausibly quiet on_change sensor keeps its last value up to its cap.
+        limit = (
+            quiet[0]
+            if quiet
+            else cadence.fresh_s(
+                next((q.get("typical_interval_s") for q in qualities), None)
+            )
+        )
+        if not 0 <= now - report <= limit:
             return None
         room_c = _reading(self.hass, probe, climate=probe.startswith("climate."))
         if room_c is None or not 5 <= room_c <= 40:
@@ -307,7 +319,7 @@ class ComfortMetrics(DataUpdateCoordinator):
             "away" if away else "home",
             max(0, low - room_c),
             max(0, room_c - high),
-            report + ROOM_MAX_AGE_S,
+            report + limit,
         )
 
     @callback

@@ -100,6 +100,10 @@ async def async_setup_entry(hass, entry):
     await hass.config_entries.async_forward_entry_setups(
         entry, NATIVE_PLATFORMS if coordinator.native else [Platform.SENSOR]
     )
+    if "recorder" in hass.config.components:
+        entry.async_create_background_task(
+            hass, coordinator.seed_cadence(), "ClimatIQ report cadence"
+        )
     if coordinator.native:
         trip.schedule()
         coordinator.native.start()

@@ -24,6 +24,7 @@ from .fan_control import FanControl
 from .selection import DeviceSelection
 from .core.selection import needs_recovery
 from .selection_repairs import update_selection_issues
+from . import cadence
 from .quality import LAST_KNOWN_MAX_AGE_S
 from .mpc import PredictiveControl
 from .trip import settings as trip_settings
@@ -358,7 +359,7 @@ def _eligible(profile, device, *, standby=False):
         <= (
             LAST_KNOWN_MAX_AGE_S
             if profile.get("last_known") is True or standby
-            else 300
+            else cadence.fresh_s(cadence.interval(profile))
         )
     )
 
@@ -375,41 +376,40 @@ def _last_known_demand(profile, direction):
         return False
     age, room = profile["samples"][-1]
     return (
-        300 < age <= LAST_KNOWN_MAX_AGE_S
+        cadence.fresh_s(cadence.interval(profile)) < age <= LAST_KNOWN_MAX_AGE_S
         and 5 <= room <= 35
         and (room < profile["min_c"] if direction == 1 else room > profile["max_c"])
     )
 
 
 def _start_evidence(profile, *, owned=False):
-    """Recheck a continuous, non-recovering deviation at the HA boundary."""
+    """Recheck a continuous, non-recovering deviation at the HA boundary.
+
+    Continuity, freshness and the trend window follow the sensor's cadence.
+    """
     samples = profile["samples"]
-    if len(samples) < 2 or not 0 <= samples[-1][0] <= 300:
+    interval = cadence.interval(profile)
+    if len(samples) < 2 or interval is None or not cadence.fresh(profile):
         return False
     latest, value = samples[-1]
     if not owned and value > samples[-2][1]:
         return False
+    if any(b[0] <= a[0] for a, b in zip(samples[1:], samples)):
+        return False
     bound = profile["min_c"]
-    previous = None
     covered = False
-    times, values = [], []
-    for age, temp in reversed(samples):
-        if age - latest > 600:
-            break
-        if previous is not None and age <= previous:
+    bridged = cadence.bridge_s(profile) > 0
+    for count, (age, temp) in enumerate(cadence.run(samples, interval, bridged)):
+        if temp >= bound:
             return False
-        if not covered:
-            # Tolerate the jitter of five-minute thermometers (300.1 s).
-            if previous is not None and age - previous > 310:
-                return False
-            if temp >= bound:
-                return False
-            covered = age - latest >= 300
-        if age <= 600:
-            times.append(-age)
-            values.append(temp)
-        previous = age
-    if not covered or len(times) < 2 or times[0] - times[-1] < 60:
+        if cadence.covered(age - latest, count, interval, cadence.TREND_SPAN_S):
+            covered = True
+            break
+    window = cadence.window(profile)
+    times, values = zip(
+        *((-age, temp) for age, temp in samples if age - latest <= window)
+    )
+    if not covered or len(times) < 2 or times[-1] - times[0] < 60:
         return False
     slope = linear_regression(times, values).slope
     if owned:
@@ -466,8 +466,9 @@ def _safe_step(profile, command, *, predictive_start=False, owned=False):
     direction = 1 if after > before else -1
     if profile.get("last_known") is True:
         return _last_known_demand(profile, direction)
-    if len(samples) < 2 or not 0 <= samples[-1][0] <= 300:
+    if len(samples) < 2 or not cadence.fresh(profile):
         return False
+    window = cadence.window(profile)
     latest_age, latest = samples[-1]
     low, high = profile["min_c"], profile["max_c"]
     midpoint = (low + high) / 2
@@ -479,7 +480,7 @@ def _safe_step(profile, command, *, predictive_start=False, owned=False):
             return False
         bound = midpoint
     for age, value in reversed(samples):
-        if age > 600 or direction * (value - bound) >= 0:
+        if age - latest_age > window or direction * (value - bound) >= 0:
             return False
         if age - latest_age >= 60:
             return True
@@ -500,7 +501,8 @@ def input_snapshot(hass, units):
     )
 
 
-def fresh_temperature(hass, unit):
+def fresh_temperature(hass, unit, interval=None, quiet=None):
+    """quiet: the capped plausible-silence age for a quiet on_change sensor."""
     sensor = hass.states.get(unit["temperature"]) if unit.get("temperature") else None
     try:
         valid = sensor is not None and _finite(float(sensor.state))
@@ -511,14 +513,24 @@ def fresh_temperature(hass, unit):
         and not sensor.attributes.get("restored")
         and not sensor.attributes.get("assumed_state")
         and sensor.attributes.get("unit_of_measurement") == "°C"
-        and 0 <= (dt_util.utcnow() - sensor.last_reported).total_seconds() <= 300
+        and 0
+        <= (dt_util.utcnow() - sensor.last_reported).total_seconds()
+        <= (quiet or cadence.fresh_s(interval))
     )
 
 
 def _current_report(hass, unit, profile):
     """Revalidate the selected observation against HA, including after I/O."""
     if profile.get("last_known") is not True:
-        return fresh_temperature(hass, unit)
+        return fresh_temperature(
+            hass,
+            unit,
+            cadence.interval(profile),
+            # A bridged report stays valid for its silent span plus one poll.
+            quiet=cadence.bridge_s(profile) + cadence.MIN_FRESH_S
+            if cadence.bridge_s(profile)
+            else None,
+        )
     source = hass.states.get(unit["temperature"]) if unit.get("temperature") else None
     if not source or not profile["samples"]:
         return False
@@ -532,7 +544,7 @@ def _current_report(hass, unit, profile):
         and not source.attributes.get("assumed_state")
         and 5 <= value <= 35
         and round(value, 3) == profile["samples"][-1][1]
-        and 300
+        and cadence.fresh_s(cadence.interval(profile))
         < (dt_util.utcnow() - source.last_reported).total_seconds()
         <= LAST_KNOWN_MAX_AGE_S
     )
@@ -553,11 +565,12 @@ async def shadow_assessment(hass, config, profiles, outdoor, snapshot):
             or not _eligible(profile, device)
         )
         samples = profile["samples"]
+        window = cadence.window(profile)
         ready = bool(
             samples
             and (
                 profile.get("last_known")
-                or any(samples[-1][0] + 60 <= age <= 600 for age, _ in samples)
+                or any(60 <= age - samples[-1][0] <= window for age, _ in samples)
             )
         )
         units.append({**profile, "blocked": blocked or not ready})
@@ -629,6 +642,10 @@ class NativeControl:
         self.suspect = set()
         self.holding = set()
         self.last_known = set()
+        # Learned report interval per climate entity, set by the coordinator.
+        self.intervals = {}
+        # Climates whose quiet on_change room sensor is plausibly unchanged.
+        self.quiet = {}
         self.manual_since = {}
         self.restoring = {}
         # A new controller instance has no continuous proof of ownership.
@@ -1309,7 +1326,10 @@ class NativeControl:
 
     def _fresh(self, index):
         return self.devices[index] not in self.suspect and fresh_temperature(
-            self.hass, self.units[index]
+            self.hass,
+            self.units[index],
+            self.intervals.get(self.devices[index]),
+            quiet=self.quiet.get(self.devices[index]),
         )
 
     def _unused_report(self, index):
