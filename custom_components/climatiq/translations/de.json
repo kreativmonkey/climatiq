@@ -7,7 +7,7 @@
     },
     "room_sensor_not_reporting": {
       "title": "Raumsensor meldet sich nicht",
-      "description": "Seit 30 Minuten fehlt ein gültiger Temperaturwert von {sensor}. Prüfe den Sensor und seine Verbindung."
+      "description": "{sensor} hat mehrere seiner üblichen Temperaturmeldungen ausgelassen. Prüfe den Sensor und seine Verbindung."
     }
   },
   "config": {

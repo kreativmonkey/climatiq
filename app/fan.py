@@ -1,8 +1,9 @@
 """Pure upward fan advice; the caller owns heating, speed and permission checks.
 
-Evidence ends at the newest sample (age <=300s), contains at least three
-readings, and reaches back to the first reading >=586s older (two 293s
-intervals tolerate reporting jitter around ten minutes). Gaps must be <=310s.
+Report timing follows the sensor's cadence (report_interval_s from HA, else
+the shortest interval between the given reports; see cadence.py): the newest
+sample is fresh, and contiguous reports (gaps <= 1.5 intervals) cover at least
+two intervals and about ten minutes, up to 10 % of one interval of jitter.
 Older history is validated but does not influence this observation window.
 Assist requires every window reading below min, target >=max, net warming
 <=0.04K, and a nonwarming final interval. Explore requires every reading at
@@ -11,6 +12,11 @@ reading, and a total temperature range <=0.04K. No control writes or state.
 """
 
 import math
+
+if __package__:
+    from . import cadence
+else:
+    import cadence
 
 FIELDS = {"min_c", "max_c", "setpoint_c", "samples", "assist", "explore"}
 EPSILON = 1e-9
@@ -46,8 +52,16 @@ def plan(payload):
     unique strictly descending ages in 0..3600; at most 240 are accepted.
     Empty/insufficient evidence holds; malformed evidence raises ValueError.
     """
-    if type(payload) is not dict or set(payload) != FIELDS:
+    if (
+        type(payload) is not dict
+        or set(payload) - {"report_interval_s", "silence"} != FIELDS
+    ):
         raise ValueError("Unexpected payload fields")
+    if payload.get("silence", "plausible") != "plausible":
+        raise ValueError("Unexpected silence")
+    provided = payload.get("report_interval_s")
+    if provided is not None and not cadence.valid(provided):
+        raise ValueError("Report interval outside bounds")
     low, high, target = (
         _temperature(payload[key]) for key in ("min_c", "max_c", "setpoint_c")
     )
@@ -70,17 +84,26 @@ def plan(payload):
         previous_age = age
     if len(samples) < 3:
         return _result("hold", "insufficient_evidence")
+    ages = [age for age, _ in samples]
+    interval = cadence.interval(provided, ages)
     newest = samples[-1][0]
-    if newest > 300:
+    if newest > cadence.fresh_s(interval):
         return _result("hold", "stale_evidence")
-    start = len(samples) - 1
-    while start > 0 and samples[start][0] - newest < 586:
-        start -= 1
-    window = samples[start:]
-    if len(window) < 3 or window[0][0] - newest < 586:
-        return _result("hold", "short_observation")
-    if any(a[0] - b[0] > 310 for a, b in zip(window, window[1:])):
-        return _result("hold", "evidence_gap")
+    window = None
+    indices = cadence.run(
+        ages, interval, cadence.bridge(ages, payload.get("silence")) > 0
+    )
+    for count, i in enumerate(indices):
+        if cadence.covered(ages[i] - newest, count, interval, cadence.STALL_SPAN_S):
+            window = samples[i:]
+            break
+    if window is None:
+        # Distinguish a broken chain from too little history.
+        span = ages[0] - newest
+        enough = interval and cadence.covered(
+            span, len(ages) - 1, interval, cadence.STALL_SPAN_S
+        )
+        return _result("hold", "evidence_gap" if enough else "short_observation")
     temperatures = [sample[1] for sample in window]
     first, latest = temperatures[0], temperatures[-1]
     if (

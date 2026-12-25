@@ -25,11 +25,12 @@ from . import DOMAIN
 from .core.mpc_policy import comfort_target
 from .fan_control import quiet_step
 from .fan_levels import quiet_feedback
-from .api import BackendError, assess, preview
+from .api import BackendError, assess, preview, without_cadence
 from .inference import PlantEstimator
 from .economic import compare
 from .habitat import Habitat
 from .learning import Learning
+from . import cadence
 from .quality import QualityTracker, SiblingEvidence, LAST_KNOWN_MAX_AGE_S
 from .planning import Planning
 from .reference import Reference
@@ -93,6 +94,7 @@ VENTILATION_INPUTS = {
     "extract_temperature": ("extract_c", "temperature"),
 }
 OPTIONAL_MAX_AGE = 600
+HEAD_RESPONSE_K = 1.0
 ROOM_HOLD_WITH_ACTIVITY_S = 45 * 60
 
 
@@ -172,6 +174,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         self.last_good_room = {}
         self.last_heater = {}
         self.sibling_evidence = {}
+        self.bridged = {}
+        self.head_at_report = {}
         self.optional_age = entry.data.get("optional_max_age_s", OPTIONAL_MAX_AGE)
         super().__init__(
             hass,
@@ -257,17 +261,29 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         mode = state.state if state and state.state in ("heat", "off") else "other"
         source = self.hass.states.get(unit["temperature"] or unit["climate"])
         samples = self.samples[unit["climate"]]
+        # Plausible silence keeps the last real report valid and lets a trend
+        # bridge the gap with zero inferred change (see quality.judge_silence).
+        plausible = (
+            self.room_quality.get(unit["climate"], {}).get("silence") == "plausible"
+        )
+        bridged = plausible or self.bridged.get(unit["climate"], False)
+        self.bridged[unit["climate"]] = plausible
         if (
             not source
             or source.attributes.get("restored")
             or source.attributes.get("assumed_state")
             or room["room_c"] is None
-            or not 0 <= (now - source.last_reported).total_seconds() <= 1800
+            or (
+                not plausible
+                and not 0 <= (now - source.last_reported).total_seconds() <= 1800
+            )
         ):
             samples.clear()
         elif not samples or source.last_reported > samples[-1][0]:
-            if samples and source.last_reported - samples[-1][0] > timedelta(
-                minutes=30
+            if (
+                samples
+                and not bridged
+                and source.last_reported - samples[-1][0] > timedelta(minutes=30)
             ):
                 samples.clear()
             samples.append((source.last_reported, room["room_c"]))
@@ -299,6 +315,21 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 and low % 1 == 0
                 else None
             )
+        recent = [
+            [round((now - stamp).total_seconds(), 6), value]
+            for stamp, value in samples
+            # A bridged trend keeps the hour before the last real report.
+            if now - stamp <= timedelta(hours=1)
+            or (plausible and samples[-1][0] - stamp <= timedelta(hours=1))
+        ]
+        interval = cadence.from_samples(recent)
+        if plausible and recent and recent[-1][0] > 0:
+            recent.append([0, recent[-1][1]])
+        tracker = self.trackers.get(("room", unit["climate"]))
+        learned = tracker.typical() if tracker and unit.get("temperature") else None
+        if learned is not None:
+            interval = round(learned, 3)
+        silence = {"silence": "plausible"} if plausible and recent else {}
         return {
             "mode": mode,
             "min_c": room["min_c"],
@@ -308,11 +339,9 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             "step_c": step,
             "setpoint_c": temperature("temperature"),
             "head_c": temperature("current_temperature"),
-            "samples": [
-                [round((now - stamp).total_seconds(), 6), value]
-                for stamp, value in samples
-                if now - stamp <= timedelta(hours=1)
-            ],
+            "samples": recent,
+            "report_interval_s": interval,
+            **silence,
         }
 
     def _sensor_issue(self, sensor, source, quality, now):
@@ -328,7 +357,11 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         ):
             last = self.last_valid_report[sensor] = source.last_reported
         issue_id = f"room_sensor_{self.config_entry.entry_id}_{sensor}"
-        silent = now - last >= timedelta(minutes=30)
+        # Three missed reports at the learned cadence; 30 min while unknown.
+        # Plausible silence (quiet on_change sensor in a stable room) never alerts.
+        silent = quality.get("silence") != "plausible" and now - last >= timedelta(
+            seconds=quality.get("silent_after_s") or LAST_KNOWN_MAX_AGE_S
+        )
         if silent == (
             ir.async_get(self.hass).async_get_issue(DOMAIN, issue_id) is not None
         ):
@@ -345,6 +378,44 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             )
         else:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
+    async def seed_cadence(self):
+        """Bootstrap each room sensor's report interval from Recorder history."""
+        from homeassistant.components.recorder import get_instance
+        from homeassistant.components.recorder.history import get_significant_states
+
+        units = [u for u in self.config_entry.data["units"] if u.get("temperature")]
+        sensors = sorted({u["temperature"] for u in units})
+        if not sensors:
+            return
+        end = dt_util.utcnow()
+
+        def read():
+            return get_significant_states(
+                self.hass,
+                end - timedelta(hours=24),
+                end,
+                sensors,
+                include_start_time_state=False,
+                significant_changes_only=False,
+            )
+
+        try:
+            history = await get_instance(self.hass).async_add_executor_job(read)
+        except Exception:
+            _LOGGER.debug("Recorder report history unavailable", exc_info=True)
+            return
+        for unit in units:
+            interval, pattern, longest = cadence.recorder_profile(
+                [
+                    state.last_updated.timestamp()
+                    for state in history.get(unit["temperature"], [])
+                ]
+            )
+            if interval is not None:
+                self.trackers.setdefault(
+                    ("room", unit["climate"]), QualityTracker()
+                ).seed(unit["temperature"], interval, pattern, longest)
 
     def clear_sensor_issues(self):
         for sensor in self.last_valid_report:
@@ -385,6 +456,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             heating=heating,
             setpoint_c=attrs.get("temperature"),
             internal_c=attrs.get("current_temperature"),
+            **self._silence_context(unit, source, device, heater, internal, now),
         )
         if self.native:
             self._sensor_issue(unit["temperature"], source, quality, now)
@@ -470,6 +542,60 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             quality["humidity_report_age_s"] = round(
                 (now - humidity.last_reported).total_seconds(), 3
             )
+
+    def _room_fresh_s(self, climate):
+        quality = self.room_quality.get(climate, {})
+        if quality.get("silence") == "plausible":
+            return quality["quiet_max_s"]
+        tracker = self.trackers.get(("room", climate))
+        return cadence.fresh_s(tracker.typical() if tracker else None)
+
+    def _silence_context(self, unit, source, device, heater, internal, now):
+        """Existing evidence for judging a quiet room sensor; no new models.
+
+        Heating is never a verdict on its own: a stable heated room is the
+        normal quiet case. It counts through the expected change instead: the
+        thermal forecast (which knows the heater state) or a heating head that
+        rose by at least HEAD_RESPONSE_K since the last room report (smaller
+        swings are normal compressor modulation). The forecast is the previous
+        cycle's, since this cycle's forecast needs the quality judged here.
+        """
+        key = unit["climate"]
+        head_change = None
+        if source is not None and internal is not None:
+            report, head = self.head_at_report.get(key, (None, None))
+            if report != source.last_reported:
+                report, head = source.last_reported, internal
+                self.head_at_report[key] = (report, head)
+            moved = internal - head if heater else abs(internal - head)
+            head_change = moved if moved >= HEAD_RESPONSE_K else 0.0
+        forecast_change = None
+        index = self.config_entry.data["units"].index(unit)
+        previous = self.data[index] if isinstance(self.data, list) else {}
+        forecast = previous.get("thermal_forecast_60_c") if previous else None
+        try:
+            room = float(source.state) if source else None
+        except (TypeError, ValueError):
+            room = None
+        if type(forecast) in (int, float) and room is not None:
+            hours = max(0.0, (now - source.last_reported).total_seconds() / 3600)
+            forecast_change = abs(forecast - room) * hours
+        changes = [c for c in (forecast_change, head_change) if c is not None]
+        humidity = (
+            self.hass.states.get(unit["humidity"])
+            if _shared_device(self.hass, unit.get("temperature"), unit.get("humidity"))
+            else None
+        )
+        return {
+            "forecast_available": forecast_change is not None,
+            "expected_change_k": max(changes) if changes else None,
+            "sibling_alive": bool(
+                humidity
+                and source
+                and humidity.last_reported > source.last_reported
+                and 0 <= (now - humidity.last_reported).total_seconds() <= 600
+            ),
+        }
 
     def _optional(self, source, now, kind):
         if not source:
@@ -585,7 +711,13 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             hold = (
                 temperature is None
                 and source is not None
-                and 60 < (now - source.last_reported).total_seconds() <= 300
+                and 60
+                < (now - source.last_reported).total_seconds()
+                <= cadence.fresh_s(
+                    self.trackers[("room", unit["climate"])].typical()
+                    if ("room", unit["climate"]) in self.trackers
+                    else None
+                )
                 and _reading(self.hass, source.entity_id, climate=not sensor)
                 is not None
             )
@@ -609,6 +741,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 "room_reported_at": source.last_reported.timestamp()
                 if source
                 else None,
+                # Report cutoff for learning rows: the sensor's own cadence.
+                "room_fresh_s": self._room_fresh_s(unit["climate"]),
             }
             if unit["climate"] in self.suspect or any(
                 state
@@ -734,7 +868,9 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     quality.get("status") == "last_known"
                     and profile["mode"] == "heat"
                     and profile["samples"]
-                    and 300 < profile["samples"][-1][0] <= LAST_KNOWN_MAX_AGE_S
+                    and cadence.fresh_s(cadence.interval(profile))
+                    < profile["samples"][-1][0]
+                    <= LAST_KNOWN_MAX_AGE_S
                 ):
                     profile["last_known"] = True
                 if unit["climate"] in self.suspect:
@@ -749,6 +885,15 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 }
                 self.native.holding = {
                     k for k, q in self.room_quality.items() if q["status"] == "holding"
+                }
+                self.native.quiet = {
+                    k: q["quiet_max_s"]
+                    for k, q in self.room_quality.items()
+                    if q.get("silence") == "plausible"
+                }
+                self.native.intervals = {
+                    unit["climate"]: cadence.interval(profile)
+                    for unit, profile in zip(config["units"], profiles, strict=True)
                 }
         self.ventilation = {}
         try:
@@ -918,7 +1063,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                         "units": [
                             {
                                 k: v
-                                for k, v in profile.items()
+                                for k, v in without_cadence(profile).items()
                                 if k not in ("last_known", "head_c")
                             }
                             for profile in profiles

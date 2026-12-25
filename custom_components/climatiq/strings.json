@@ -7,7 +7,7 @@
     },
     "room_sensor_not_reporting": {
       "title": "Room sensor not reporting",
-      "description": "No valid temperature report from {sensor} for 30 minutes. Check the sensor and its connection."
+      "description": "{sensor} has missed several of its usual temperature reports. Check the sensor and its connection."
     }
   },
   "config": {

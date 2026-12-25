@@ -1,8 +1,19 @@
 """Bounded, in-memory reporting quality; standard library only.
 
-Optional max age accepts 1..3600 seconds. Fresh room evidence is capped at 300 s. A previously observed
-value may still be used separately for bounded setpoint control.
-After three intervals, three typical report periods (at least 60 s) mark a
+Optional max age accepts 1..3600 seconds. Room freshness follows the sensor's
+learned report interval (see cadence.py); it is learned from every real report,
+fresh or not, and may be seeded from Recorder after a restart. A previously
+observed value may still be used separately for bounded setpoint control.
+Room sensors are classified from their own report history as "fixed" (tight
+interval distribution) or "on_change" (frequent reports while the value
+changes, rare or heartbeat reports while it is constant). Silence beyond the
+freshness limit is judged from context the caller already has: a fixed sensor
+missing a beat is suspicious; an on_change sensor's silence is plausible while
+no heartbeat is overdue, the expected change over the silent span (forecast or
+heating head, supplied by the caller) stays below one learned resolution step,
+and the silence is no longer than 1.5 times the longest quiet interval seen
+(at least 30 min, at most 6 h).
+For optional inputs, three typical report periods (at least 60 s) mark a
 report late (weight 0.5), never tighten the caller's stale limit.
 Frozen-room suspicion requires an observed hour of unchanged, fresh reports,
 continuous elevated heating demand, and an independent 2 K internal rise held
@@ -16,14 +27,92 @@ from datetime import datetime, timezone
 import math
 from statistics import median
 
+from . import cadence
+
 MAX_OPTIONAL_AGE_S = 3600
-ROOM_MAX_AGE_S = 300
-LAST_KNOWN_MAX_AGE_S = 30 * 60
+LAST_KNOWN_MAX_AGE_S = cadence.MAX_INTERVAL_S
 CADENCE_WINDOW = 32
 MIN_INTERVALS = 3
 FROZEN_MIN_S = 3600
 RESPONSE_MIN_S = 1800
 MIN_FROZEN_REPORTS = 6
+PATTERN_MAX_S = cadence.PATTERN_MAX_S
+MIN_PATTERN = 6
+FIXED_SHARE = 0.8
+FIXED_BAND = (0.8, 1.25)
+# A finer resolution changes nearly every report even at a fixed cadence.
+FINE_RESOLUTION_K = 0.05
+# A steady drift changes every report; fixed needs some repeated values.
+MIN_REPEAT_SHARE = 0.2
+DEFAULT_RESOLUTION_K = 0.1
+
+
+def classify(history, resolution=None):
+    """Return (pattern, heartbeat_s) from [(interval_s, value_changed), ...].
+
+    fixed: at least 80 % of intervals within 0.8..1.25 of the median, so an
+    occasional missed beat (2 T) does not change the class, and at least 20 %
+    repeated values or a resolution finer than 0.05 K (such a sensor changes
+    nearly every report). Regular reports that all changed at a coarse
+    resolution (a steady drift) stay unknown. Otherwise on_change.
+    The heartbeat is the median interval of reports that repeated the value,
+    when at least two such reports exist.
+    """
+    if len(history) < MIN_PATTERN:
+        return "unknown", None
+    intervals = [interval for interval, _ in history]
+    middle = median(intervals)
+    close = sum(
+        FIXED_BAND[0] * middle <= interval <= FIXED_BAND[1] * middle
+        for interval in intervals
+    )
+    repeats = [interval for interval, changed in history if not changed]
+    if close >= FIXED_SHARE * len(intervals):
+        if len(repeats) >= MIN_REPEAT_SHARE * len(intervals) or (
+            resolution is not None and resolution < FINE_RESOLUTION_K
+        ):
+            return "fixed", None
+        return "unknown", None
+    return "on_change", median(repeats) if len(repeats) >= 2 else None
+
+
+def quiet_max_s(history, seeded=None):
+    """Longest plausible silence: 1.5 x the longest interval seen, 30 min..6 h.
+
+    seeded is the longest Recorder gap; it counts until live history suffices.
+    """
+    longest = max((interval for interval, _ in history), default=0)
+    if seeded and len(history) < MIN_PATTERN:
+        longest = max(longest, seeded)
+    return min(PATTERN_MAX_S, max(cadence.GAP * longest, cadence.MAX_INTERVAL_S))
+
+
+def judge_silence(
+    pattern,
+    heartbeat,
+    resolution,
+    age,
+    *,
+    expected_change_k,
+    sibling_alive,
+    cap,
+    forecast_available=False,
+):
+    """Silence beyond the freshness limit: ("plausible"|"suspicious", reason)."""
+    if pattern != "on_change":
+        return "suspicious", "report_overdue"
+    if heartbeat is not None and age > cadence.GAP * heartbeat and not sibling_alive:
+        return "suspicious", "heartbeat_missed"
+    # Without a thermal forecast, trust silence for 30 min only. A quiet head
+    # is no evidence of a stable room; a rising head still counts below.
+    if not forecast_available:
+        cap = min(cap, cadence.MAX_INTERVAL_S)
+    if age > cap:
+        return "suspicious", "silence_too_long"
+    step = resolution or DEFAULT_RESOLUTION_K
+    if expected_change_k is not None and expected_change_k >= step:
+        return "suspicious", "change_expected"
+    return "plausible", "stable_context"
 
 
 def _number(value):
@@ -159,8 +248,15 @@ class QualityTracker:
     """Use one instance per source; source/unit changes discard learned context."""
 
     def __init__(self):
+        self._seed = None
+        self._seed_pattern = None
+        self._seed_longest = None
+        self._room = False
         self._source = None
         self._intervals = deque(maxlen=CADENCE_WINDOW)
+        self._history = deque(maxlen=CADENCE_WINDOW)
+        self._steps = deque(maxlen=CADENCE_WINDOW)
+        self._silence = "none"
         self._reported = None
         self._changed = None
         self._value = None
@@ -168,12 +264,49 @@ class QualityTracker:
         self._broken = True
         self._episode = None
 
+    def _advance(self, reported, changed, value):
+        self._reported, self._changed, self._value = reported, changed, value
+        self._broken = False
+
+    def seed(self, entity_id, interval, pattern=None, longest=None):
+        """Bootstrap one entity's cadence, pattern and quiet span until live."""
+        if isinstance(entity_id, str) and cadence.valid(interval):
+            self._seed = (entity_id, float(interval))
+            if pattern in ("fixed", "on_change"):
+                self._seed_pattern = (entity_id, pattern)
+            if type(longest) in (int, float) and 0 < longest <= PATTERN_MAX_S:
+                self._seed_longest = (entity_id, float(longest))
+
+    def _quiet_max(self):
+        seeded = self._seed_longest
+        mine = seeded and (self._source is None or self._source[0] == seeded[0])
+        return quiet_max_s(self._history, seeded[1] if mine else None)
+
+    def typical(self):
+        if len(self._intervals) >= MIN_INTERVALS:
+            return median(self._intervals)
+        if self._seed and (self._source is None or self._source[0] == self._seed[0]):
+            return self._seed[1]
+        return None
+
+    def pattern(self):
+        """Return (pattern, heartbeat_s, resolution_k) learned from reports."""
+        resolution = round(min(self._steps), 3) if self._steps else None
+        pattern, heartbeat = classify(self._history, resolution)
+        seeded = self._seed_pattern
+        if (
+            pattern == "unknown"
+            and len(self._history) < MIN_PATTERN
+            and seeded
+            and (self._source is None or self._source[0] == seeded[0])
+        ):
+            pattern = seeded[1]
+        return pattern, heartbeat, resolution
+
     def _result(self, status, age, changed_age, limit, reason, weight=None):
-        typical = (
-            median(self._intervals) if len(self._intervals) >= MIN_INTERVALS else None
-        )
+        typical = self.typical()
         effective = min(limit, max(60, 3 * typical)) if typical is not None else limit
-        return {
+        result = {
             "status": status,
             "age_s": round(age, 3) if age is not None else None,
             "weight": (1.0 if status in ("fresh", "stable") else 0.0)
@@ -189,6 +322,28 @@ class QualityTracker:
             else None,
             "reason": reason,
         }
+        if self._room:
+            pattern, heartbeat, resolution = self.pattern()
+            # While the pattern is unknown, keep the 30 min bootstrap alert.
+            silent_after = (
+                cadence.silent_s(typical) if pattern != "unknown" else None
+            ) or LAST_KNOWN_MAX_AGE_S
+            expected = typical if pattern != "on_change" else heartbeat
+            result.update(
+                late_after_s=limit,
+                silent_after_s=round(silent_after, 3),
+                # Plausible silence never raises the not-reporting repair.
+                silent=self._silence != "plausible"
+                and age is not None
+                and age > silent_after,
+                pattern=pattern,
+                heartbeat_s=round(heartbeat, 3) if heartbeat is not None else None,
+                resolution_k=resolution,
+                expected_next_s=round(expected, 3) if expected is not None else None,
+                silence=self._silence,
+                quiet_max_s=round(self._quiet_max(), 3),
+            )
+        return result
 
     def _frozen(self, now, new_report, room_c, heating, setpoint_c, internal_c, reset):
         demanded = (
@@ -246,12 +401,21 @@ class QualityTracker:
         heating=False,
         setpoint_c=None,
         internal_c=None,
+        expected_change_k=None,
+        sibling_alive=False,
+        forecast_available=False,
     ):
         """Return JSON-safe quality; invalid configuration raises ValueError.
 
         state is HA-State-like: state, last_reported, last_changed, entity_id and
         optional attributes.unit_of_measurement. No HA access, I/O or persistence.
         Internal evidence has no timestamp here: its freshness is caller-owned.
+        Room silence context (caller-owned): expected_change_k is the change in
+        K the forecast or a heating head expects over the silent span (heating
+        is folded in there, never a verdict on its own); forecast_available is
+        True only with a thermal forecast (without one, plausible silence ends
+        after 30 min); sibling_alive is True while a sibling sensor on the same
+        device keeps reporting.
         A frozen-room veto must check both status == "suspect" and
         reason == "frozen_with_response"; other suspect reasons are diagnostics.
         """
@@ -261,12 +425,17 @@ class QualityTracker:
         limit = _number(max_age_s)
         if limit is None or not 1 <= limit <= MAX_OPTIONAL_AGE_S:
             raise ValueError("max_age_s must be in [1, 3600]")
-        limit = min(limit, ROOM_MAX_AGE_S) if room else limit
+        self._room = room
+        self._silence = "none"
+        # Room limits derive from the learned cadence, never from max_age_s.
+        limit = cadence.fresh_s(self.typical()) if room else limit
+        horizon = LAST_KNOWN_MAX_AGE_S if room else limit
         if self._now is not None and now < self._now:
             self.__init__()
+            self._room = room
             self._now = now
             return self._result("suspect", None, None, limit, "clock_reversed")
-        interrupted = self._now is not None and now - self._now > limit
+        interrupted = self._now is not None and now - self._now > horizon
         self._now = now
         if state is None:
             self._episode, self._broken = None, True
@@ -275,9 +444,13 @@ class QualityTracker:
         unit = attrs.get("unit_of_measurement") if isinstance(attrs, Mapping) else None
         source = (getattr(state, "entity_id", None), unit)
         if source != self._source:
+            kept = (self._seed, self._seed_pattern, self._seed_longest)
             self.__init__()
+            self._seed, self._seed_pattern, self._seed_longest = kept
+            self._room = room
             self._source, self._now = source, now
             interrupted = True
+            limit = cadence.fresh_s(self.typical()) if room else limit
         value = _number(getattr(state, "state", None))
         reported = _stamp(getattr(state, "last_reported", None))
         changed = _stamp(getattr(state, "last_changed", None))
@@ -296,7 +469,41 @@ class QualityTracker:
             self._episode, self._broken = None, True
             return self._result("suspect", None, None, limit, "invalid_timestamps")
         age, changed_age = now - reported, now - changed
-        if age > limit:
+        if room:
+            # Learn from every real report, also one first seen after the
+            # freshness limit; staleness must never stop learning.
+            if reported != self._reported and age <= horizon:
+                if self._reported is not None and not self._broken:
+                    interval = reported - self._reported
+                    moved = value != self._value
+                    if cadence.MIN_GAP_S <= interval <= PATTERN_MAX_S:
+                        self._history.append((interval, moved))
+                        now_c = _room_c(value, unit)
+                        then_c = _room_c(self._value, unit)
+                        if moved and None not in (now_c, then_c):
+                            if abs(now_c - then_c) >= 0.001:
+                                self._steps.append(abs(now_c - then_c))
+                    if not interrupted and cadence.MIN_GAP_S <= interval <= horizon:
+                        self._intervals.append(interval)
+                        limit = cadence.fresh_s(self.typical())
+            if age > limit:
+                self._episode = None
+                self._advance(reported, changed, value)
+                pattern, heartbeat, resolution = self.pattern()
+                self._silence, reason = judge_silence(
+                    pattern,
+                    heartbeat,
+                    resolution,
+                    age,
+                    expected_change_k=_number(expected_change_k),
+                    sibling_alive=sibling_alive is True,
+                    cap=self._quiet_max(),
+                    forecast_available=forecast_available is True,
+                )
+                if self._silence == "plausible":
+                    return self._result("stable", age, changed_age, limit, reason)
+                return self._result("stale", age, changed_age, limit, reason)
+        elif age > limit:
             self._episode, self._broken = None, True
             return self._result("stale", age, changed_age, limit, "report_overdue")
         new_report = reported != self._reported
@@ -309,12 +516,12 @@ class QualityTracker:
         if new_report:
             if self._reported is not None and not self._broken:
                 interval = reported - self._reported
-                if not interrupted and 0 < interval <= limit:
-                    self._intervals.append(interval)
+                if not interrupted and 0 < interval <= horizon:
+                    if not room and interval >= cadence.MIN_GAP_S:
+                        self._intervals.append(interval)
                 else:
                     reset = True
-            self._reported, self._changed, self._value = reported, changed, value
-            self._broken = False
+            self._advance(reported, changed, value)
         suspect = self._frozen(
             now,
             new_report,

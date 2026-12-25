@@ -270,3 +270,9 @@ async def test_live_economy_path(hass, plant, freezer, case):
             assert len(writes) == 2
         else:
             assert len(writes) == 1
+
+
+def test_learning_report_cutoff_follows_the_sensor_cadence():
+    inputs = {"mode": "off", "room_reported_at": 550, "room_fresh_s": 450}
+    assert compact_row(1000, 21, inputs)[2] == "off"
+    assert compact_row(1000, 21, {**inputs, "room_fresh_s": 300})[2] is None

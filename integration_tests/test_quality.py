@@ -77,18 +77,26 @@ def test_cadence_buffer_is_bounded():
 
 
 @pytest.mark.parametrize("max_age", [1, 60, 600, 3600])
-def test_optional_max_age_is_configurable_and_room_never_exceeds_300(max_age):
-    for room in (False, True):
-        tracker = QualityTracker()
-        cap = min(max_age, 300) if room else max_age
-        assert (
-            tracker.observe(sensor(0), at(cap), max_age_s=max_age, room=room)["status"]
-            == "fresh"
-        )
-        result = tracker.observe(sensor(0), at(cap + 1), max_age_s=max_age, room=room)
-        assert result["status"] == "stale"
-        assert result["weight"] == 0
-        assert result["max_age_s"] == cap
+def test_optional_max_age_is_configurable(max_age):
+    tracker = QualityTracker()
+    assert tracker.observe(sensor(0), at(max_age), max_age_s=max_age)["status"] == (
+        "fresh"
+    )
+    result = tracker.observe(sensor(0), at(max_age + 1), max_age_s=max_age)
+    assert result["status"] == "stale"
+    assert result["weight"] == 0
+    assert result["max_age_s"] == max_age
+
+
+@pytest.mark.parametrize("max_age", [1, 60, 600, 3600])
+def test_room_freshness_ignores_max_age_and_bootstraps_at_300(max_age):
+    """Until a cadence is learned the room keeps the previous 300 s limit."""
+    tracker = QualityTracker()
+    room = {"max_age_s": max_age, "room": True}
+    assert tracker.observe(sensor(0), at(300), **room)["status"] == "fresh"
+    result = tracker.observe(sensor(0), at(301), **room)
+    assert result["status"] == "stale"
+    assert result["max_age_s"] == 300
 
 
 @pytest.mark.parametrize(
@@ -276,6 +284,17 @@ def test_diagnostics_contain_no_entity_ids_or_measurement_values():
         "late_after_s",
         "reason",
     }
+    room = QualityTracker().observe(sensor(0), at(0), room=True)
+    assert set(room) - set(result) == {
+        "silent",
+        "silent_after_s",
+        "pattern",
+        "heartbeat_s",
+        "resolution_k",
+        "expected_next_s",
+        "silence",
+        "quiet_max_s",
+    }
 
 
 def test_frozen_episode_survives_interim_polls_before_internal_rise():
@@ -327,17 +346,17 @@ def test_interim_spikes_cannot_start_response_evidence():
         assert result["reason"] != "frozen_with_response"
 
 
-def test_bursty_room_cadence_keeps_caller_hard_max():
+def test_fast_room_cadence_uses_the_poll_floor():
     tracker = QualityTracker()
     for seconds in (0, 10, 20, 30):
         tracker.observe(sensor(seconds, changed=seconds), at(seconds), room=True)
-    result = tracker.observe(sensor(30, changed=30), at(330), room=True)
-    assert result["status"] == "late"
-    assert result["weight"] == 0.5
-    assert result["effective_max_age_s"] == 300
-    assert (
-        tracker.observe(sensor(30, changed=30), at(331), room=True)["status"] == "stale"
-    )
+    result = tracker.observe(sensor(30, changed=30), at(90), room=True)
+    assert result["status"] == "fresh"
+    assert result["effective_max_age_s"] == 60
+    stale = tracker.observe(sensor(30, changed=30), at(91), room=True)
+    assert stale["status"] == "stale"
+    # Pattern still unknown: the 30 min bootstrap alert applies.
+    assert stale["silent"] is False
 
 
 def wet(seconds, **kwargs):

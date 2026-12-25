@@ -43,7 +43,7 @@ def test_last_known_within_band_holds(call, room):
 
 def test_last_known_does_not_infer_trend_or_require_synthetic_samples(call):
     assert (
-        call(payload([carried_unit(samples=[[1500, 18], [900, 19]])]))["command"][
+        call(payload([carried_unit(samples=[[1500, 18], [1200, 19]])]))["command"][
             "to_c"
         ]
         == 22.5
@@ -263,8 +263,9 @@ def test_one_checked_step(call, changes, to_c):
         {"max_c": 28.1},
         {"samples": []},
         {"samples": [[0, 19]]},
-        {"samples": [[600.001, 19.5], [0, 19.4]]},
-        {"samples": [[600.0000001, 19.5], [0, 19.4]]},
+        # Outside the trend window of a sensor reporting every minute.
+        {"samples": [[600.001, 19.5], [0, 19.4]], "report_interval_s": 60},
+        {"samples": [[600.0000001, 19.5], [0, 19.4]], "report_interval_s": 60},
         {"samples": [[500, 19.5], [300.001, 19.4]]},
         {"samples": [[500, 19.5], [300.0000001, 19.4]]},
         {"samples": [[59.999, 19.5], [0, 19.4]]},
@@ -538,6 +539,89 @@ def test_explicit_heat_start_uses_first_comfort_midpoint_raster(call):
         "to_c": 22.0,
         "hvac_mode": "heat",
     }
+
+
+@pytest.mark.parametrize("period", [300.1, 360, 600])
+@pytest.mark.parametrize("learned", [True, False])
+def test_heat_start_follows_report_cadence(call, period, learned):
+    """Two contiguous intervals at the sensor's own cadence, never a fixed 310 s."""
+    extra = {"report_interval_s": period} if learned else {}
+    cold = unit(
+        mode="off",
+        allow_heat_start=True,
+        setpoint_c=16,
+        samples=[[2 * period, 18], [period, 18], [0, 18]],
+        **extra,
+    )
+    assert call(payload([cold]))["command"]["hvac_mode"] == "heat"
+    # A report missing in between is a gap of twice the cadence.
+    gapped = {**cold, "samples": [[3 * period, 18], [2 * period, 18], [0, 18]]}
+    assert call(payload([gapped]))["command"] is None
+    # One interval is not yet a persistent deviation.
+    short = {**cold, "samples": [[period, 18], [0, 18]]}
+    assert call(payload([short]))["command"] is None
+
+
+@pytest.mark.parametrize("period", [360, 600])
+def test_learned_cadence_keeps_slow_reports_fresh(call, period):
+    item = unit(samples=[[period + 200, 19.5], [200, 19.4]], report_interval_s=period)
+    assert call(payload([item]))["command"] == {"index": 0, "from_c": 22, "to_c": 22.5}
+    item["report_interval_s"] = 60
+    assert call(payload([item]))["command"] is None
+
+
+def test_app_interval_ignores_resends_and_unrelated_gaps():
+    from app import cadence
+
+    assert cadence.interval(None, [600, 300, 299, 0]) == 299.5
+    assert cadence.interval(None, [600, 0]) is None
+
+
+def test_economic_window_is_relative_to_the_newest_report(call):
+    """Same window rule as _direction: ages relative to the newest sample."""
+    item = economic_unit(
+        "advance",
+        samples=[[2100, 25], [1500, 21.45], [900, 21.4]],
+        report_interval_s=600,
+    )
+    # The 25 C report lies within two intervals of the newest one.
+    assert call(payload([item]))["command"] is None
+
+
+def test_plausible_silence_bridges_the_newest_gap(call):
+    """HA attests a quiet on_change sensor; zero change across the gap."""
+    history = [[3800, 18], [3700, 18], [3600, 18]]
+    cold = unit(
+        mode="off",
+        allow_heat_start=True,
+        setpoint_c=16,
+        samples=[*history, [0, 18]],
+        report_interval_s=100,
+        silence="plausible",
+    )
+    assert call(payload([cold]))["command"]["hvac_mode"] == "heat"
+    unattested = {k: v for k, v in cold.items() if k != "silence"}
+    assert call(payload([unattested]))["command"] is None
+
+
+@pytest.mark.parametrize("bad", ["suspicious", "none", None, True])
+def test_only_plausible_silence_is_accepted(endpoint, bad):
+    data = payload([unit(silence=bad)])
+    with pytest.raises(ValueError):
+        planner.control(data)
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1801, True, "300", float("inf")])
+def test_invalid_report_interval_rejects_request(endpoint, bad):
+    item = unit(report_interval_s=bad)
+    data = payload([item])
+    with pytest.raises(ValueError):
+        planner.control(data)
+    if bad != float("inf"):
+        assert http(endpoint, json.dumps(data)) == (
+            400,
+            {"error": "request_rejected"},
+        )
 
 
 @pytest.mark.parametrize("current", [22, 23])
@@ -815,7 +899,7 @@ def test_attested_economic_step_keeps_existing_wire_shape(
         {"samples": []},
         {"samples": [[0, 21.4]]},
         {"samples": [[400, 21.5], [300.0001, 21.4]]},
-        {"samples": [[600.0001, 21.5], [0, 21.4]]},
+        {"samples": [[600.0001, 21.5], [0, 21.4]], "report_interval_s": 60},
     ],
 )
 @pytest.mark.parametrize("action", ["advance", "return"])
@@ -831,7 +915,8 @@ def test_economic_step_cannot_bypass_device_profile_or_fresh_evidence(
         [[60, 21.4], [0, 21.4]],
         [[600, 21.5], [300, 21.4]],
         [[0, 21.4], [180, 21.5]],
-        [[601, 19], [180, 21.5], [60, 21.4]],
+        # The window is relative to the newest report (601 s before it).
+        [[661, 19], [180, 21.5], [60, 21.4]],
         [[180, 20], [60, 20]],
     ],
 )

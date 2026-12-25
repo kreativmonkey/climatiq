@@ -4,11 +4,18 @@ import re
 from decimal import ROUND_CEILING, Decimal
 
 if __package__:
+    from . import cadence
     from .room_regulator import trend_k_per_min
     from .preview import MAX_UNITS, NOW, _number, _temperature, _unit
 else:
+    import cadence
     from room_regulator import trend_k_per_min
     from preview import MAX_UNITS, NOW, _number, _temperature, _unit
+
+
+def _fresh(unit):
+    ages = unit["sample_ages"]
+    return bool(ages) and ages[-1] <= cadence.fresh_s(unit.get("report_interval"))
 
 
 def _direction(unit):
@@ -19,10 +26,13 @@ def _direction(unit):
         latest = unit["samples"][-1][1]
         return 1 if latest < unit["min_c"] else -1 if latest > unit["max_c"] else 0
     ages = unit["sample_ages"]
-    if len(ages) < 2 or ages[-1] > 300:
+    if len(ages) < 2 or not _fresh(unit):
         return 0
+    window = cadence.window_s(unit.get("report_interval")) + unit.get("bridge", 0)
     samples = tuple(
-        point for point, age in zip(unit["samples"], ages, strict=True) if age <= 600
+        point
+        for point, age in zip(unit["samples"], ages, strict=True)
+        if age - ages[-1] <= window
     )
     if len(samples) < 2 or len({at for at, _ in samples}) != len(samples):
         return 0
@@ -37,7 +47,7 @@ def _direction(unit):
         return 0
     values = [value for _, value in samples[start:]]
     before, last = values[-2:]
-    slope = trend_k_per_min(samples, NOW, 10)
+    slope = trend_k_per_min(samples, NOW, window / 60)
     if slope is None:
         return 0
     if max(values) < unit["min_c"] and last <= before and slope <= 0:
@@ -58,26 +68,19 @@ def _direction(unit):
 
 
 def _persistent_deviation(unit, direction):
-    """Confirm five minutes through the nearest qualifying older report."""
-    ages = unit["sample_ages"]
-    start = next(
-        (i for i in reversed(range(len(ages) - 1)) if ages[i] - ages[-1] >= 300),
-        None,
-    )
-    # Measure evidence between reports. A 293 s reporting cadence needs
-    # three readings spanning 586 s regardless of the polling phase.
-    # _direction separately checks freshness and the recent trend.
-    if start is None or ages[start] - ages[-1] > 600:
-        return False
-    # Five-minute thermometers report slightly after 300 s (e.g. 300.1 s).
-    if any(
-        before - after > 310 for before, after in zip(ages[start:], ages[start + 1 :])
-    ):
-        return False
-    return all(
-        value < unit["min_c"] if direction > 0 else value > unit["max_c"]
-        for _, value in unit["samples"][start:]
-    )
+    """Confirm two contiguous report intervals and five minutes of deviation.
+
+    Gaps are measured against the sensor's cadence; _direction separately
+    checks freshness and the recent trend.
+    """
+    ages, interval = unit["sample_ages"], unit.get("report_interval")
+    for count, i in enumerate(cadence.run(ages, interval, unit.get("bridge", 0) > 0)):
+        value = unit["samples"][i][1]
+        if not (value < unit["min_c"] if direction > 0 else value > unit["max_c"]):
+            return False
+        if cadence.covered(ages[i] - ages[-1], count, interval, cadence.TREND_SPAN_S):
+            return True
+    return False
 
 
 def _allowed_target(unit, target):
@@ -189,20 +192,19 @@ def _economic_command(index, unit):
         or not max(current, target) <= min(Decimal(30), high)
     ):
         return None
+    window = cadence.window_s(unit.get("report_interval")) + unit.get("bridge", 0)
+    ages = unit["sample_ages"]
+    # Relative to the newest report, like _direction.
     samples = [
         point
-        for point, age in zip(unit["samples"], unit["sample_ages"], strict=True)
-        if age <= 600
+        for point, age in zip(unit["samples"], ages, strict=True)
+        if age - ages[-1] <= window
     ]
-    if (
-        len(samples) < 2
-        or unit["sample_ages"][-1] > 300
-        or samples[-1][1] < unit["min_c"]
-    ):
+    if len(samples) < 2 or not _fresh(unit) or samples[-1][1] < unit["min_c"]:
         return None
     if action == "advance":
         values = [value for _, value in samples]
-        slope = trend_k_per_min(tuple(samples), NOW, 10)
+        slope = trend_k_per_min(tuple(samples), NOW, window / 60)
         if (
             (samples[-1][0] - samples[0][0]).total_seconds() < 60
             or any(not unit["min_c"] <= value <= unit["max_c"] for value in values)
@@ -226,8 +228,12 @@ def control(data):
     Optional economic_step='advance'|'return' attests prior economy approval
     and HA ownership. It never precedes regular comfort control and
     cannot switch a device on. Return ownership/baseline is checked by HA.
-    Optional last_known=true attests a plausible Celsius report aged >300
-    through 1800 seconds, still representative according to HA. It permits
+    Optional last_known=true attests a plausible Celsius report older than
+    the sensor's freshness limit through 1800 seconds, still representative
+    according to HA. Optional report_interval_s is HA's learned typical report
+    interval (0 < s <= 1800 or null); all report timing derives from it.
+    Optional silence="plausible" attests that HA judged the gap before the
+    newest (age 0) sample as an unchanged quiet sensor; it counts as contiguous. It permits
     a single heat setpoint step without inferring trend or persistence. HA
     owns report consumption; fresh commands win first.
     """
@@ -257,6 +263,11 @@ def control(data):
             or type(raw.get("blocked")) is not bool
             or ("allow_heat_start" in raw and type(raw["allow_heat_start"]) is not bool)
             or ("last_known" in raw and raw["last_known"] is not True)
+            or (
+                raw.get("report_interval_s") is not None
+                and not cadence.valid(raw["report_interval_s"])
+            )
+            or ("silence" in raw and raw["silence"] != "plausible")
             or (
                 "last_known" in raw
                 and (
@@ -296,6 +307,8 @@ def control(data):
                         "rollback_c",
                         "economic_step",
                         "last_known",
+                        "report_interval_s",
+                        "silence",
                     )
                 }
             )
@@ -313,13 +326,21 @@ def control(data):
                 ),
             }
         )
+        units[-1]["report_interval"] = cadence.interval(
+            raw.get("report_interval_s"), units[-1]["sample_ages"]
+        )
+        units[-1]["bridge"] = cadence.bridge(
+            units[-1]["sample_ages"], raw.get("silence")
+        )
         if "economic_step" in raw:
             units[-1]["economic_step"] = raw["economic_step"]
         if "last_known" in raw:
             ages = units[-1]["sample_ages"]
             if (
                 not ages
-                or not 300 < ages[-1] <= 1800
+                or not cadence.fresh_s(units[-1]["report_interval"])
+                < ages[-1]
+                <= cadence.MAX_INTERVAL_S
                 or not 5 <= units[-1]["samples"][-1][1] <= 35
             ):
                 raise ValueError
@@ -370,7 +391,7 @@ def control(data):
         unit["mode"] == "heat"
         and (
             not unit["samples"]
-            or unit["sample_ages"][-1] > 300
+            or not _fresh(unit)
             or unit["samples"][-1][1] < unit["min_c"]
         )
         for unit in units

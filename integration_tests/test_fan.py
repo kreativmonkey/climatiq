@@ -78,17 +78,37 @@ def test_explore_conservative(temperatures, changes):
     [
         ([], "hold"),
         ([[300, 20], [0, 20]], "hold"),
-        ([[585, 20], [293, 20], [0, 20]], "hold"),
-        ([[887, 20], [594, 20], [301, 20]], "hold"),
-        ([[886, 20], [593, 20], [300, 20]], "assist"),
+        ([[540, 20], [270, 20], [0, 20]], "hold"),  # under ten minutes
+        ([[1026, 20], [733, 20], [440, 20]], "hold"),  # newest > 1.5 intervals
+        ([[1025, 20], [732, 20], [439, 20]], "assist"),
         ([[620, 20], [310, 20], [0, 20]], "assist"),
-        ([[622, 20], [311, 20], [0, 20]], "hold"),
+        ([[1200, 20], [600, 20], [0, 20]], "assist"),
+        ([[900, 20], [600, 20], [0, 20]], "hold"),  # one report missing
         ([[3600, 25], [586, 20], [293, 20], [0, 20]], "assist"),
         ([[900, 20], [586, 20], [293, 20], [0, 20]], "assist"),
     ],
 )
 def test_evidence_window(samples, action):
     assert plan(payload(samples=samples))["action"] == action
+
+
+@pytest.mark.parametrize("period", [300.1, 360, 600])
+def test_learned_cadence_drives_fan_evidence(period):
+    samples = [[2 * period, 20], [period, 20], [0, 20]]
+    assert plan(payload(samples=samples, report_interval_s=period))["action"] == (
+        "assist"
+    )
+    # HA knows the sensor reports every minute: these are missing reports.
+    assert plan(payload(samples=samples, report_interval_s=60)) == {
+        "action": "hold",
+        "reason": "evidence_gap",
+    }
+
+
+@pytest.mark.parametrize("bad", [0, 1801, True, "60"])
+def test_invalid_report_interval(bad):
+    with pytest.raises(ValueError):
+        plan(payload(report_interval_s=bad))
 
 
 @pytest.mark.parametrize(
@@ -145,5 +165,15 @@ def test_missing_fields():
 
 
 def test_sample_limit_inclusive():
-    samples = [[i * 3, 20] for i in reversed(range(240))]
+    # Gaps under 10 s are resends; HA polls every 30 s anyway.
+    samples = [[i * 15, 20] for i in reversed(range(240))]
     assert plan(payload(samples=samples))["action"] == "assist"
+
+
+def test_plausible_silence_bridges_fan_evidence():
+    samples = [[3500, 20], [3400, 20], [3300, 20], [0, 20]]
+    data = payload(samples=samples, report_interval_s=100)
+    assert plan(data)["reason"] == "evidence_gap"
+    assert plan({**data, "silence": "plausible"})["action"] == "assist"
+    with pytest.raises(ValueError):
+        plan({**data, "silence": "suspicious"})

@@ -93,7 +93,12 @@ async def heat_plant(hass, enable_custom_integrations, request):
 
     async def backend(hass, url, path, payload=None, *, headers=None):
         if path == "health":
-            return {"service": "climatiq", "api": 1, "full_range": True}
+            return {
+                "service": "climatiq",
+                "api": 1,
+                "full_range": True,
+                "report_interval": True,
+            }
         if path == "assess":
             return {"comfort": ["below"] * len(units), "defrost_per_hour": None}
         assert path == "control"
@@ -383,18 +388,287 @@ async def test_heat_start_rejects_short_gapped_or_interrupted_cold(
     ("evidence", "starts"),
     [
         (((600.2, 20), (300.1, 20), (0, 20)), True),
-        (((640, 20), (320, 20), (0, 20)), False),
+        (((640, 20), (320, 20), (0, 20)), True),
+        (((720, 20), (360, 20), (0, 20)), True),
+        (((1200, 20), (600, 20), (0, 20)), True),
+        # One missing report is a gap of twice the cadence, not jitter.
+        (((900, 20), (600, 20), (0, 20)), False),
+        (((1800, 20), (1200, 20), (0, 20)), False),
     ],
 )
-async def test_heat_start_tolerates_five_minute_report_jitter(
+async def test_heat_start_follows_the_sensor_report_cadence(
     hass, heat_plant, evidence, starts
 ):
-    """A 300.1 s reporter is continuous evidence; a longer gap is not."""
+    """Continuity is relative to the sensor's own cadence, not a fixed 300 s."""
     entry, writes, _, responses, _ = heat_plant
     seed_cold(entry, evidence)
     await refresh(hass, entry)
     assert (writes == [temperature_write()]) is starts
     assert (responses[-1]["command"] == expected_command()) is starts
+
+
+async def report_every(hass, entry, freezer, period, reports, value="20"):
+    """Real reports at the sensor cadence with coordinator polls in between."""
+    for index in range(reports):
+        if index:
+            freezer.tick(timedelta(seconds=period - 31))
+            await refresh(hass, entry)  # a poll just before the next report
+            freezer.tick(timedelta(seconds=31))
+        hass.states.async_set(ROOM, value, ROOM_ATTRS)
+        await hass.async_block_till_done()
+        await refresh(hass, entry)
+
+
+@pytest.mark.parametrize("period", [300.1, 360, 600])
+async def test_live_reports_at_any_cadence_start_heating(
+    hass, heat_plant, freezer, period
+):
+    entry, writes, requests, _, _ = heat_plant
+    entry.runtime_data.samples[CLIMATE].clear()
+    await report_every(hass, entry, freezer, period, 2)
+    assert writes == []  # one interval is not yet a persistent deviation
+    freezer.tick(timedelta(seconds=period))
+    hass.states.async_set(ROOM, "20", ROOM_ATTRS)
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    assert writes == [temperature_write()]
+    unit = requests[-1]["units"][0]
+    assert unit["report_interval_s"] == pytest.approx(period)
+
+
+@pytest.mark.parametrize("period", [300.1, 600])
+async def test_silent_sensor_raises_repair_after_three_missed_reports(
+    hass, heat_plant, freezer, period
+):
+    from homeassistant.helpers import issue_registry as ir
+
+    entry, *_ = heat_plant
+    issue = f"room_sensor_{entry.entry_id}_{ROOM}"
+    await report_every(hass, entry, freezer, period, 8)  # classified as fixed
+    quality = entry.runtime_data.room_quality[CLIMATE]
+    assert quality["typical_interval_s"] == pytest.approx(period)
+    freezer.tick(timedelta(seconds=2 * period))
+    await refresh(hass, entry)
+    assert ir.async_get(hass).async_get_issue("climatiq", issue) is None
+    freezer.tick(timedelta(seconds=period + 1))
+    await refresh(hass, entry)
+    assert ir.async_get(hass).async_get_issue("climatiq", issue) is not None
+    assert entry.runtime_data.room_quality[CLIMATE]["silent"] is True
+    hass.states.async_set(ROOM, "20", ROOM_ATTRS)
+    await hass.async_block_till_done()
+    await refresh(hass, entry)
+    assert ir.async_get(hass).async_get_issue("climatiq", issue) is None
+
+
+async def test_recorder_seeds_cadence_after_restart(hass, heat_plant):
+    from types import SimpleNamespace
+
+    entry, _, requests, _, _ = heat_plant
+    now = dt_util.utcnow()
+    rows = [
+        SimpleNamespace(last_updated=now - timedelta(seconds=600 * k), state="20")
+        for k in (40, 38, 37, 34, 33, 30, 29, 27, 26, 25, 20, 19)
+    ]
+    with (
+        patch("homeassistant.components.recorder.get_instance", return_value=hass),
+        patch(
+            "homeassistant.components.recorder.history.get_significant_states",
+            return_value={ROOM: rows},
+        ),
+    ):
+        await entry.runtime_data.seed_cadence()
+    entry.runtime_data.samples[CLIMATE].clear()
+    await refresh(hass, entry)
+    assert entry.runtime_data.room_quality[CLIMATE]["typical_interval_s"] == 600
+    assert requests[-1]["units"][0]["report_interval_s"] == 600
+    assert entry.runtime_data.room_quality[CLIMATE]["pattern"] == "fixed"
+
+
+async def test_recorder_seeds_an_on_change_pattern(hass, heat_plant):
+    """After a restart a rare on_change sensor is not reported as silent."""
+    from types import SimpleNamespace
+
+    entry, *_ = heat_plant
+    now = dt_util.utcnow()
+    stamps = []
+    for ramp in range(4):
+        start = 4 * 3600 * (ramp + 1) + 17 * ramp  # quiet spans are arbitrary
+        stamps += [start - 30 * k for k in range(5)]
+    rows = [
+        SimpleNamespace(last_updated=now - timedelta(seconds=t), state="20")
+        for t in sorted(stamps, reverse=True)
+    ]
+    with (
+        patch("homeassistant.components.recorder.get_instance", return_value=hass),
+        patch(
+            "homeassistant.components.recorder.history.get_significant_states",
+            return_value={ROOM: rows},
+        ),
+    ):
+        await entry.runtime_data.seed_cadence()
+    await refresh(hass, entry)
+    assert entry.runtime_data.room_quality[CLIMATE]["pattern"] == "on_change"
+
+
+# Irregular, but each gap is within 1.5 typical intervals.
+ON_CHANGE_GAPS = (40, 100, 40, 100, 40, 100)
+
+
+async def on_change_history(hass, entry, freezer, values, before=None):
+    """A thermometer reporting only when its 0.1 K reading changes."""
+    entry.runtime_data.samples[CLIMATE].clear()
+    # The room was quiet for 45 min before: plausible silence may last 1.5x.
+    freezer.tick(timedelta(seconds=100))
+    hass.states.async_set(ROOM, before or values[-1], ROOM_ATTRS)
+    await refresh(hass, entry)
+    freezer.tick(timedelta(seconds=2700))
+    hass.states.async_set(ROOM, values[0], ROOM_ATTRS)
+    await refresh(hass, entry)
+    for gap, value in zip(ON_CHANGE_GAPS, values[1:], strict=True):
+        freezer.tick(timedelta(seconds=gap))
+        hass.states.async_set(ROOM, value, ROOM_ATTRS)
+        await hass.async_block_till_done()
+        await refresh(hass, entry)
+    assert entry.runtime_data.room_quality[CLIMATE]["pattern"] == "on_change"
+
+
+@pytest.mark.parametrize("heat_plant", [{"permission": []}], indirect=True)
+async def test_plausible_silence_does_not_block_a_heat_start(hass, heat_plant, freezer):
+    entry, writes, requests, _, _ = heat_plant
+    cold = ("21.1", "21.0", "21.1", "21.0", "20.9", "21.0", "20.9")
+    await on_change_history(hass, entry, freezer, cold)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "automatic_heat": [CLIMATE]}
+    )
+    freezer.tick(timedelta(hours=1))
+    await refresh(hass, entry)
+    quality = entry.runtime_data.room_quality[CLIMATE]
+    assert (quality["silence"], quality["status"]) == ("plausible", "stable")
+    unit = requests[-1]["units"][0]
+    assert unit["silence"] == "plausible" and unit["samples"][-1] == [0, 20.9]
+    assert writes == [temperature_write()]
+    assert not [
+        i
+        for i in __import__("homeassistant.helpers.issue_registry", fromlist=["x"])
+        .async_get(hass)
+        .issues.values()
+        if i.translation_key == "room_sensor_not_reporting"
+    ]
+
+
+@pytest.mark.parametrize("heat_plant", [{"permission": []}], indirect=True)
+async def test_plausible_silence_ends_with_repair_and_no_heat_start(
+    hass, heat_plant, freezer
+):
+    """Past the cap a dead on_change sensor degrades: repair, no stale value."""
+    from homeassistant.helpers import issue_registry as ir
+
+    entry, writes, requests, _, _ = heat_plant
+    issue = f"room_sensor_{entry.entry_id}_{ROOM}"
+    cold = ("21.1", "21.0", "21.1", "21.0", "20.9", "21.0", "20.9")
+    await on_change_history(hass, entry, freezer, cold)
+    freezer.tick(timedelta(hours=1))
+    await refresh(hass, entry)
+    quality = entry.runtime_data.room_quality[CLIMATE]
+    assert quality["silence"] == "plausible"
+    cap = quality["quiet_max_s"]
+    assert ir.async_get(hass).async_get_issue("climatiq", issue) is None
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "automatic_heat": [CLIMATE]}
+    )
+    freezer.tick(timedelta(seconds=cap - 3600 + 1))
+    await refresh(hass, entry)
+    quality = entry.runtime_data.room_quality[CLIMATE]
+    assert (quality["silence"], quality["reason"]) == ("suspicious", "silence_too_long")
+    assert ir.async_get(hass).async_get_issue("climatiq", issue) is not None
+    assert not entry.runtime_data.samples[CLIMATE]
+    unit = requests[-1]["units"][0]
+    assert unit["samples"] == [] and "last_known" not in unit
+    assert "silence" not in unit
+    assert CLIMATE not in entry.runtime_data.native.last_known
+    assert writes == []
+
+
+@pytest.mark.parametrize(
+    "heat_plant",
+    [
+        {
+            "initial_mode": "heat",
+            "attrs": {"temperature": 20, "min_temp": 18, "current_temperature": 22},
+            "fan_start_hour": 8,
+            "fan_end_hour": 20,
+        }
+    ],
+    indirect=True,
+)
+# Many splits report hvac_action "heating" for the whole Heat mode.
+@pytest.mark.parametrize("action", [{}, {"hvac_action": "heating"}])
+async def test_plausible_silence_does_not_block_an_overheat_stop(
+    hass, heat_plant, freezer, action
+):
+    entry, writes, _, _, override = heat_plant
+    override["command"] = None
+    start = dt_util.as_local(dt_util.utcnow()).replace(hour=10, minute=0)
+    if start < dt_util.as_local(dt_util.utcnow()) + timedelta(hours=1):
+        start += timedelta(days=1)
+    freezer.move_to(start)
+    hass.states.async_set(
+        CLIMATE,
+        "heat",
+        {
+            **ATTRS,
+            "temperature": 20,
+            "min_temp": 18,
+            "current_temperature": 22,
+            **action,
+        },
+    )
+    hot = ("24.5", "24.6", "24.5", "24.6", "24.5", "24.6", "24.5")
+    await on_change_history(hass, entry, freezer, hot, before="22.5")
+    off = ("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})
+    # Opt in now: the settled-target timer starts with this fresh report.
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "automatic_selection": [CLIMATE]}
+    )
+    await refresh(hass, entry)
+    assert off not in writes
+    freezer.tick(timedelta(hours=1))
+    await refresh(hass, entry)
+    assert entry.runtime_data.room_quality[CLIMATE]["silence"] == "plausible"
+    assert off in writes
+
+
+async def test_recorder_seed_is_scheduled_at_setup(hass, enable_custom_integrations):
+    from custom_components.climatiq.coordinator import ClimatIQCoordinator
+
+    hass.states.async_set(CLIMATE, "off", ATTRS)
+    hass.states.async_set(ROOM, "20", ROOM_ATTRS)
+    entry = MockConfigEntry(
+        domain="climatiq",
+        title="Seed",
+        data={
+            "name": "Seed",
+            "url": "http://backend.invalid",
+            "outdoor_temperature": None,
+            "outdoor_humidity": None,
+            "units": [
+                {"climate": CLIMATE, "temperature": ROOM, "min_c": 21.5, "max_c": 23}
+            ],
+        },
+    )
+    entry.add_to_hass(hass)
+
+    async def backend(hass, url, path, payload=None, *, headers=None):
+        return {"comfort": ["within"], "defrost_per_hour": None}
+
+    with (
+        patch.object(api, "_request", side_effect=backend),
+        patch.object(hass.config, "components", hass.config.components | {"recorder"}),
+        patch.object(ClimatIQCoordinator, "seed_cadence") as seed,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    seed.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -991,9 +1265,12 @@ async def test_selected_trial_learns_paired_combinations_from_live_meter(
     # Keep the next refresh outside the meter freshness window.
     for _ in range(3):
         freezer.tick(timedelta(seconds=30))
-    await sample()
-    assert writes == []
-    assert selection.key is None
+    # Rooms reporting every 30 s missed reports meanwhile: a fresh trend
+    # needs five contiguous minutes again, while the meter stays stale.
+    for _ in range(10):
+        await sample()
+        assert writes == []
+        assert selection.key is None
 
     await sample(600)
     assert selection.diagnostics[CLIMATE] == "thermal_trial"
@@ -1360,7 +1637,9 @@ async def test_overheat_night_cycles(hass, heat_plant, freezer, quiet_check):
     ],
 )
 # A five-minute thermometer reports slightly after 300 s, never exactly on it.
-@pytest.mark.parametrize("ages", [(360, 180, 0), (600.2, 300.1, 0)])
+@pytest.mark.parametrize(
+    "ages", [(360, 180, 0), (600.2, 300.1, 0), (720, 360, 0), (1200, 600, 0)]
+)
 async def test_overheat_stops_when_lowering_does_not_help(
     hass, heat_plant, freezer, target, head, stop, ages
 ):

@@ -8,7 +8,7 @@ from statistics import linear_regression
 
 from homeassistant.util import dt as dt_util
 
-from . import quiet
+from . import cadence, quiet
 from .core import selection
 from .fan_control import _window
 from .core.selection_history import History
@@ -19,18 +19,16 @@ TRIAL_INTERVAL = timedelta(days=1)
 SAVING_INTERVAL = timedelta(hours=2)
 
 
-def _trend(samples):
-    """Use real room reports over at least five minutes, never poll count."""
-    points = []
-    for age, temp in reversed(samples):
-        if age - samples[-1][0] > 600:
-            break
-        # Five-minute thermometers report slightly after 300 s; fan advice
-        # uses the same 310 s tolerance.
-        if points and not 0 < age - points[-1][0] <= 310:
-            break
-        points.append((age, temp))
-    if not points or points[-1][0] - points[0][0] < 300:
+def _trend(profile):
+    """Contiguous real reports: two intervals and five minutes, never poll count."""
+    interval = cadence.interval(profile)
+    points = cadence.run(profile["samples"], interval, cadence.bridge_s(profile) > 0)
+    if points:
+        window = cadence.window(profile)
+        points = [p for p in points if p[0] - points[0][0] <= window]
+    if not points or not cadence.covered(
+        points[-1][0] - points[0][0], len(points) - 1, interval, cadence.TREND_SPAN_S
+    ):
         return None, None
     ages, values = zip(*points, strict=True)
     return -3600 * linear_regression(ages, values).slope, min(values)
@@ -72,7 +70,7 @@ class DeviceSelection:
             and profile["samples"]
             and c._fresh(i)
             and not profile.get("last_known")
-            and 0 <= profile["samples"][-1][0] <= 300
+            and cadence.fresh(profile)
             and 5 <= profile["samples"][-1][1] <= 35
             and round(float(sensor.state), 3) == profile["samples"][-1][1]
         )
@@ -214,7 +212,7 @@ class DeviceSelection:
         modes = device.attributes.get("hvac_modes")
         current = profile["samples"][-1][1]
         lower, upper = profile["min_c"], profile["max_c"]
-        rate, minimum = _trend(profile["samples"])
+        rate, minimum = _trend(profile)
         stop = restart = False
         if (
             not profile["blocked"]
@@ -268,7 +266,9 @@ class DeviceSelection:
                     and (
                         rate is not None
                         or any(
-                            60 <= age - profile["samples"][-1][0] <= 600
+                            60
+                            <= age - profile["samples"][-1][0]
+                            <= cadence.window(profile)
                             and temp <= lower
                             for age, temp in profile["samples"][:-1]
                         )

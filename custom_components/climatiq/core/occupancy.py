@@ -121,7 +121,9 @@ def _zone(units, profile, now, outdoor, floor, budget, hours, steps):
         not _valid(room, 5, 40)
         or any(
             u.get("room_c") != room
-            or not _valid(u.get("reported_ts"), now - 300, now)
+            # Freshness is HA's judgement: learned cadence or plausible silence.
+            or u.get("fresh") is False
+            or not _valid(u.get("reported_ts"), 0, now)
             or u.get("mode") not in ("heat", "off")
             for u in units
         )

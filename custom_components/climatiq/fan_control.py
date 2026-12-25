@@ -9,8 +9,8 @@ from homeassistant.components.climate import ClimateEntityFeature
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
-from . import DOMAIN, fan_trials, quiet
-from .api import BackendError, fan_plan
+from . import DOMAIN, cadence, fan_trials, quiet
+from .api import BackendError, fan_plan, supports_report_interval, without_cadence
 from .comfort import timestamp
 from .fan_levels import next_level, quiet_feedback
 
@@ -44,8 +44,7 @@ def quiet_step(hass, config, unit, profile, target, now, blocked):
     if (
         config.get("fan_control") is not True
         or profile["mode"] != "heat"
-        or not samples
-        or not 0 <= samples[-1][0] <= 300
+        or not cadence.fresh(profile)
         or not any(60 <= age - samples[-1][0] <= 900 for age, _ in samples)
     ):
         return None
@@ -62,12 +61,16 @@ def quiet_step(hass, config, unit, profile, target, now, blocked):
 
 
 def _evidence(profile, explore):
-    """Independently limit what the app may authorize at the HA boundary."""
+    """Independently limit what the app may authorize at the HA boundary.
+
+    About ten contiguous minutes of reports, at least two report intervals.
+    """
     samples = profile["samples"]
+    interval = cadence.interval(profile)
     low, high, target = (profile[k] for k in ("min_c", "max_c", "setpoint_c"))
     if (
-        not samples
-        or samples[-1][0] > 300
+        not cadence.fresh(profile)
+        or interval is None
         or not max(16, profile["device_min_c"])
         <= target
         <= min(30, profile["device_max_c"])
@@ -76,15 +79,12 @@ def _evidence(profile, explore):
         return False
     latest = samples[-1][0]
     values = []
-    previous = None
-    for age, temp in reversed(samples):
-        if previous is not None and not 0 < age - previous <= 310:
-            return False
-        previous = age
+    bridged = cadence.bridge_s(profile) > 0
+    for count, (age, temp) in enumerate(cadence.run(samples, interval, bridged)):
         values.append(temp)
-        if age - latest >= 586:
+        if cadence.covered(age - latest, count, interval, cadence.STALL_SPAN_S):
             break
-    if len(values) < 3 or previous - latest < 586:
+    else:
         return False
     if explore:
         return (
@@ -701,8 +701,16 @@ class FanControl:
         payload = {
             k: profiles[i][k] for k in ("min_c", "max_c", "setpoint_c", "samples")
         }
+        # The fan planner accepts the last hour only; a bridged report can be older.
+        payload["samples"] = [pair for pair in payload["samples"] if pair[0] <= 3600]
         payload.update(assist=assist, explore=explore)
         try:
+            if await supports_report_interval(parent.hass, self.config["url"]):
+                payload["report_interval_s"] = cadence.interval(profiles[i])
+                if profiles[i].get("silence") == "plausible":
+                    payload["silence"] = "plausible"
+            elif profiles[i].get("silence") == "plausible":
+                payload["samples"] = without_cadence(profiles[i])["samples"]
             action = await fan_plan(parent.hass, self.config["url"], payload)
         except BackendError:
             self.diagnostics[entity]["reason"] = "planner_unavailable"

@@ -13,12 +13,14 @@ from threading import Lock
 from time import monotonic
 
 if __package__:
+    from . import cadence
     from .defrost import DefrostConfig, defrost_rate_per_run_h
     from .control import control
     from .economy import economy
     from .fan import plan as fan_plan
     from .preview import preview
 else:
+    import cadence
     from defrost import DefrostConfig, defrost_rate_per_run_h
     from control import control
     from economy import economy
@@ -69,10 +71,15 @@ def control_status(unit, index, command, conflict):
         return "not_heating"
     if unit.get("last_known"):
         return "hold"  # An attested old report is not fresh trend evidence.
-    ages = sorted(age for age, _ in unit["samples"] if age <= 600)
+    every = [age for age, _ in unit["samples"]]
+    interval = cadence.interval(unit.get("report_interval_s"), every)
+    window = cadence.window_s(interval) + cadence.bridge(
+        sorted(every, reverse=True), unit.get("silence")
+    )
+    ages = sorted(age for age in every if age <= window)
     if (
         len(ages) < 2
-        or ages[0] > 300
+        or ages[0] > cadence.fresh_s(interval)
         or not any(age - ages[0] >= 60 for age in ages[1:])
     ):
         return "insufficient_data"
@@ -255,7 +262,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if unit.get("last_known") and latest:
                     # Preserve the actual old report age, including near the
-                    # strict 300s boundary; never present it as fresh evidence.
+                    # freshness boundary; never present it as fresh evidence.
                     fields["sample_age_s"] = latest[0]
                 if command and command["index"] == index:
                     fields.update(
@@ -338,6 +345,7 @@ class Handler(BaseHTTPRequestHandler):
                     "heat_start": True,
                     "economic_step": True,
                     "full_range": True,
+                    "report_interval": True,
                 },
             )
 

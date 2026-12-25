@@ -88,24 +88,54 @@ async def check_backend(hass, url, *, require_heat_start=False):
     return data.get("full_range") is True
 
 
-async def _supports_full_range(hass, url):
+async def _capabilities(hass, url):
     """Refresh per app so upgrades take effect without an integration reload."""
     key = f"climatiq.full_range.{url}"
-    expires, supported = hass.data.get(key, (0, False))
+    expires, *flags = hass.data.get(key, (0, False, False))
     if monotonic() >= expires:
         try:
-            supported = await check_backend(hass, url)
+            data = await _request(hass, url, "health")
         except BackendError:
-            return False
-        hass.data[key] = (monotonic() + 300, supported)
-    return supported
+            return False, False
+        if data.get("service") != "climatiq" or data.get("api") != 1:
+            return False, False
+        flags = [data.get("full_range") is True, data.get("report_interval") is True]
+        hass.data[key] = (monotonic() + 300, *flags)
+    return tuple(flags)
+
+
+async def _supports_full_range(hass, url):
+    return (await _capabilities(hass, url))[0]
+
+
+async def supports_report_interval(hass, url):
+    """Older apps reject the learned report interval as an unknown field."""
+    return (await _capabilities(hass, url))[1]
+
+
+def without_cadence(unit):
+    """Unit without cadence fields, and without the synthetic age-0 sample
+    that only means something together with silence="plausible"."""
+    stripped = {
+        k: v for k, v in unit.items() if k not in ("report_interval_s", "silence")
+    }
+    samples = unit.get("samples")
+    if unit.get("silence") == "plausible" and samples and samples[-1][0] == 0:
+        stripped["samples"] = samples[:-1]
+    return stripped
+
+
+def _without_interval(payload):
+    stripped = payload.copy()
+    stripped["units"] = [without_cadence(unit) for unit in payload["units"]]
+    return stripped
 
 
 def _legacy_range(payload):
-    legacy = payload.copy()
+    legacy = _without_interval(payload)
     legacy.pop("full_range", None)
     legacy["units"] = [
-        {k: v for k, v in unit.items() if k != "head_c"} for unit in payload["units"]
+        {k: v for k, v in unit.items() if k != "head_c"} for unit in legacy["units"]
     ]
     return legacy
 
@@ -116,6 +146,10 @@ async def control(hass, url, payload, *, mode, readback=None):
         headers["X-ClimatIQ-Readback"] = json.dumps([readback], allow_nan=False)
     if payload.get("full_range") and not await _supports_full_range(hass, url):
         payload = _legacy_range(payload)
+    elif any(
+        "report_interval_s" in unit for unit in payload["units"]
+    ) and not await supports_report_interval(hass, url):
+        payload = _without_interval(payload)
     excluded = set()
     try:
         data = await _request(hass, url, "control", payload, headers=headers)

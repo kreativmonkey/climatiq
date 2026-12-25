@@ -61,6 +61,7 @@ def test_health(endpoint):
             "full_range": True,
             "heat_start": True,
             "economic_step": True,
+            "report_interval": True,
         },
     )
 
@@ -636,7 +637,12 @@ def test_control_mode_whitelist_and_proposal_logs(endpoint, capsys, mode, expect
         ({"samples": []}, "insufficient_data"),
         ({"samples": [[0, 19]]}, "insufficient_data"),
         ({"samples": [[30, 19], [0, 19]]}, "insufficient_data"),
-        ({"samples": [[600, 19], [301, 19]]}, "insufficient_data"),
+        # Older than 1.5 report intervals: no longer fresh.
+        ({"samples": [[1200, 19], [901, 19]]}, "insufficient_data"),
+        (
+            {"samples": [[600, 19], [301, 19]], "report_interval_s": 60},
+            "insufficient_data",
+        ),
         ({"samples": [[60, 22], [0, 22]]}, "hold"),
     ],
 )
@@ -1086,7 +1092,7 @@ def test_http_fan_accepts_maximum_sample_count(endpoint):
             },
             "explore",
         ),
-        ({"samples": [[1200, 21], [900, 21], [600, 21], [301, 21]]}, "hold"),
+        ({"samples": [[1351, 21], [1051, 21], [751, 21], [451, 21]]}, "hold"),
     ],
 )
 def test_http_fan_real_hold_and_explore(endpoint, changes, action):

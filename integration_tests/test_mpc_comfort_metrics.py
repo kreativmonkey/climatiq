@@ -138,3 +138,28 @@ async def test_native_sensors_persist_but_restart_does_not_join_intervals(
     assert not commands
     await hass.config_entries.async_remove(entry.entry_id)
     assert await comfort_metrics_store(hass, entry.entry_id).async_load() is None
+
+
+async def test_plausibly_quiet_room_still_counts(hass, freezer):
+    entry = MockConfigEntry(domain="climatiq", data={"units": []})
+    entry.add_to_hass(hass)
+    source = DataUpdateCoordinator(
+        hass, logging.getLogger(__name__), config_entry=entry, name="test"
+    )
+    metrics = ComfortMetrics(source)
+    hass.states.async_set(ROOM, "20.0", ROOM_ATTRS)
+    freezer.tick(timedelta(hours=1))
+    now = hass.states.get(ROOM).last_reported.timestamp() + 3600
+    quiet = {
+        "min_c": 20,
+        "max_c": 23,
+        "room_sensor_quality": {
+            "status": "stable",
+            "silence": "plausible",
+            "typical_interval_s": 100,
+            "quiet_max_s": 4050,
+        },
+    }
+    assert metrics._sample(ROOM, [quiet], now) is not None
+    quiet["room_sensor_quality"]["silence"] = "none"
+    assert metrics._sample(ROOM, [quiet], now) is None
