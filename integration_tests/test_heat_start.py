@@ -1319,6 +1319,65 @@ async def test_overheat_night_cycles(hass, heat_plant, freezer, quiet_check):
 
 
 @pytest.mark.parametrize(
+    "heat_plant",
+    [
+        {
+            "selection": True,
+            "initial_mode": "heat",
+            "attrs": {"temperature": 20, "min_temp": 18, "current_temperature": 22},
+            "fan_start_hour": 8,
+            "fan_end_hour": 20,
+        }
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    ("target", "head", "stop"),
+    [
+        (20, 22, True),  # live case: head forbids lowering, room keeps hot
+        (20, 20.5, True),  # target far below the band, head irrelevant
+        (22, 20.5, True),  # boundary: exactly 1 K below the band maximum
+        (22.5, 20.5, False),  # near the maximum lowering is still preferred
+        (22.5, 23.5, True),  # control refuses to lower above upper - 1
+    ],
+)
+async def test_overheat_stops_when_lowering_does_not_help(
+    hass, heat_plant, freezer, target, head, stop
+):
+    """Stop once a settled target leaves the room hot or cannot be lowered."""
+    entry, writes, _, _, override = heat_plant
+    override["command"] = None
+    start = dt_util.as_local(dt_util.utcnow()).replace(hour=10, minute=0)
+    if start < dt_util.as_local(dt_util.utcnow()) + timedelta(hours=1):
+        start += timedelta(days=1)
+    freezer.move_to(start)
+    attrs = {
+        **ATTRS,
+        "temperature": target,
+        "min_temp": 18,
+        "current_temperature": head,
+    }
+    hass.states.async_set(CLIMATE, "heat", attrs)
+    off = ("set_hvac_mode", {"entity_id": CLIMATE, "hvac_mode": "off"})
+
+    async def hot():
+        hass.states.async_set(ROOM, "24.2", ROOM_ATTRS)
+        seed_cold(entry, [(age, 24.2) for age in (360, 180, 0)])
+        await refresh(hass, entry)
+
+    if target != ATTRS["temperature"]:
+        # A differing target counts as a manual change; let that pause expire.
+        await hot()
+        freezer.tick(timedelta(minutes=31))
+    # A freshly seen target first gets time to act.
+    await hot()
+    assert off not in writes
+    freezer.tick(timedelta(minutes=31))
+    await hot()
+    assert (off in writes) is stop
+
+
+@pytest.mark.parametrize(
     "heat_plant", [{"selection": True, "initial_mode": "heat"}], indirect=True
 )
 async def test_stop_timeout_while_unavailable(hass, heat_plant, freezer):

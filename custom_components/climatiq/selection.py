@@ -57,6 +57,8 @@ class DeviceSelection:
         self.key = None
         self.diagnostics = {}
         self.passive_samples = {}
+        # Target and the time it was first seen, to judge whether lowering helped.
+        self.targets = {}
         self.home = False
         self.outdoor = None
 
@@ -224,6 +226,16 @@ class DeviceSelection:
         ):
             target, step = profile["setpoint_c"], profile["step_c"]
             low, high = profile["device_min_c"], profile["device_max_c"]
+            seen, since = self.targets.get(entity, (None, now))
+            if seen != target:
+                since = now
+            self.targets[entity] = (target, since)
+            head = profile.get("head_c")
+            # Lowering is futile once the target has had time to act and still
+            # sits well below the band, or once control refuses to lower it.
+            futile = now - since >= MIN_HEAT and (
+                target <= upper - 1 or (head is not None and target <= head - 1)
+            )
             midpoint = low + math.ceil(((lower + upper) / 2 - low) / step) * step
             if (
                 max(16, low) <= target <= min(30, high)
@@ -241,7 +253,7 @@ class DeviceSelection:
                             minimum > upper
                             and self._overheat_allowed(entity, now, current - upper)
                             and current + rate * selection.HORIZON_HOURS > upper
-                            and target - step < max(low, 16)
+                            and (target - step < max(low, 16) or futile)
                         )
                     )
                 )
@@ -260,6 +272,9 @@ class DeviceSelection:
                         )
                     )
                 )
+        else:
+            # Unobserved target changes must not count toward settling.
+            self.targets.pop(entity, None)
         return selection.Room(
             current,
             lower,
