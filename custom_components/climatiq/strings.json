@@ -132,12 +132,8 @@
       },
       "native_confirm": {
         "title": "Explicitly approve native heating control",
-        "description": "ClimatIQ may adjust heating targets for {climates}. Automatic heating starts are limited to {starts}. Enable signal – {enable}. Disable other controllers and automations for these devices first. Revoking permission leaves devices that were automatically switched off in Off mode. Switch them back on manually if needed.",
-        "data_description": {
-          "automatic_selection": "ClimatIQ may switch these units off when a room stays too warm or to measure cooling and electricity use within the comfort range. This can stop the last heating unit. Only units with heating start permission can be selected. ClimatIQ may restart them before a room gets too cold. A manual switch-off takes priority and blocks restart until hand-back."
-        },
+        "description": "ClimatIQ may adjust heating targets for {climates}. Automatic heating start – {starts}. Automatic switch-off – {stops}. Enable signal – {enable}. Disable other controllers and automations for these devices first. Revoking permission leaves devices that were automatically switched off in Off mode. Switch them back on manually if needed.",
         "data": {
-          "automatic_selection": "Automatic device selection (optional)",
           "confirm_other_controllers_disabled": "I have disabled all other controllers for these devices and approve native heating control."
         }
       },
@@ -161,12 +157,16 @@
         }
       },
       "native_start": {
-        "title": "Automatic heating start",
+        "title": "Automatic device selection",
         "data": {
-          "automatic_heat": "Automatic heating start (optional)"
+          "automatic_devices": "Automatic device selection (optional)",
+          "allow_start": "Heating start",
+          "allow_stop": "Switch off"
         },
         "data_description": {
-          "automatic_heat": "Empty means no automatic starts. Only selected devices may change from Off to Heat after sustained confirmed heating demand. Switching off manually blocks restart until hand-back. Paused or excluded devices stay blocked. Requires a supporting App version."
+          "automatic_devices": "ClimatIQ decides on its own which of these units run. Empty means units are only switched on and off by hand. Paused or excluded devices stay blocked. Requires a supporting App version.",
+          "allow_start": "Selected units may change from Off to Heat after sustained confirmed heating demand. Switching off manually blocks restart until hand-back.",
+          "allow_stop": "Selected units may be switched off when a room stays too warm or to measure cooling and electricity use within the comfort range. This can stop the last heating unit. Requires heating start, so ClimatIQ can restart them before a room gets too cold."
         }
       },
       "learning_options": {
@@ -234,7 +234,6 @@
       "native_controller_conflict": "Another controller ({controller}) still manages these devices. Disable it through its maintenance/enable mechanism, then confirm again.",
       "invalid_control_mode": "Select Shadow or Native.",
       "mode_confirmation_required": "Explicitly confirm the mode change.",
-      "invalid_automatic_selection": "Select each device with automatic heating start permission at most once.",
       "invalid_automatic_heat": "Select each existing, available device at most once. Heat and Off modes are required. Open pauses, exclusions and unconfirmed devices prevent selection.",
       "heat_start_not_supported": "Automatic heating start is unsupported by this App or the App is unreachable. Clear the list or check the App.",
       "invalid_control_enable": "Select an existing input_boolean or binary_sensor.",
@@ -250,7 +249,8 @@
       "fan_exploration_requires_control": "Fan exploration requires fan control.",
       "invalid_fan_schedule": "Use integer fan settings within the allowed range; start must be before end.",
       "invalid_heated_area": "Enter a heated area from 1 to 100,000 m².",
-      "invalid_quiet": "Choose a dedicated switch or an advertised mode."
+      "invalid_quiet": "Choose a dedicated switch or an advertised mode.",
+      "stop_requires_start": "Switching off requires heating start. Otherwise a room could stay cold."
     },
     "abort": {
       "duplicate_climate": "An indoor unit was assigned to another ClimatIQ entry during setup. Start setup again.",
