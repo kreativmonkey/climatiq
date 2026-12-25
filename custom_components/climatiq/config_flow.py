@@ -912,18 +912,38 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         choices = await self._automatic_heat_choices()
         errors = {}
         if user_input is not None:
-            automatic = user_input.get("automatic_heat", [])
+            devices = user_input.get("automatic_devices", [])
+            start = user_input.get("allow_start") is True
+            stop = user_input.get("allow_stop") is True
             if (
-                not isinstance(automatic, list)
+                not isinstance(devices, list)
                 or any(
                     not isinstance(entity, str) or entity not in choices
-                    for entity in automatic
+                    for entity in devices
                 )
-                or len(automatic) != len(set(automatic))
+                or len(devices) != len(set(devices))
             ):
-                errors["automatic_heat"] = "invalid_automatic_heat"
+                errors["automatic_devices"] = "invalid_automatic_heat"
+            elif devices and stop and not start:
+                # A unit switched off without restart permission may leave a
+                # room cold until someone notices.
+                errors["allow_stop"] = "stop_requires_start"
             else:
+                automatic = devices if start else []
+                stopping = devices if stop else []
+                if getattr(self, "_start_prefill", None) == (devices, start, stop):
+                    # An unchanged form keeps per-device permissions from
+                    # earlier versions instead of widening or dropping them.
+                    automatic = [
+                        e for e in self._data.get("automatic_heat", []) if e in devices
+                    ]
+                    stopping = [
+                        e
+                        for e in self._data.get("automatic_selection", [])
+                        if e in automatic
+                    ]
                 self._data["automatic_heat"] = automatic
+                self._data["automatic_selection"] = stopping
                 try:
                     if automatic:
                         await check_backend(
@@ -937,29 +957,46 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     )
                 else:
                     return await self.async_step_native_confirm()
-        previous = self._data.get("automatic_heat", [])
+        starts = self._data.get("automatic_heat", [])
+        stops = self._data.get("automatic_selection", [])
+        starts = starts if isinstance(starts, list) else []
+        stops = stops if isinstance(stops, list) else []
+        devices = [entity for entity in choices if entity in starts or entity in stops]
+        # Tick an action only when every listed device already has it, so an
+        # unchanged submit never grants more than before.
+        prefill = (
+            devices,
+            not devices or set(devices) <= set(starts),
+            not devices or set(devices) <= set(stops),
+        )
+        if user_input is None:
+            self._start_prefill = prefill
         return self.async_show_form(
             step_id="native_start",
             data_schema=self.add_suggested_values_to_schema(
                 vol.Schema(
                     {
-                        vol.Optional("automatic_heat"): selector.EntitySelector(
+                        vol.Optional("automatic_devices"): selector.EntitySelector(
                             selector.EntitySelectorConfig(
                                 domain="climate",
                                 multiple=True,
                                 include_entities=choices,
                             )
-                        )
+                        ),
+                        vol.Optional(
+                            "allow_start", default=True
+                        ): selector.BooleanSelector(),
+                        vol.Optional(
+                            "allow_stop", default=True
+                        ): selector.BooleanSelector(),
                     }
                 ),
                 user_input
                 if user_input is not None
                 else {
-                    "automatic_heat": [
-                        entity for entity in previous if entity in choices
-                    ]
-                    if isinstance(previous, list)
-                    else []
+                    "automatic_devices": prefill[0],
+                    "allow_start": prefill[1],
+                    "allow_stop": prefill[2],
                 },
             ),
             errors=errors,
@@ -1357,51 +1394,35 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     errors["base"] = next(iter(unit_errors.values()))
                     break
         starts = self._data.get("automatic_heat", [])
-        selection = [
+        stops = [
             entity
             for entity in self._data.get("automatic_selection", [])
             if entity in starts
         ]
         if user_input is not None:
-            selection = user_input.get("automatic_selection", [])
-            if (
-                not isinstance(selection, list)
-                or any(
-                    not isinstance(entity, str) or entity not in starts
-                    for entity in selection
-                )
-                or len(selection) != len(set(selection))
-            ):
-                errors["automatic_selection"] = "invalid_automatic_selection"
             if user_input.get("confirm_other_controllers_disabled") is not True:
                 errors["confirm_other_controllers_disabled"] = (
                     "native_confirmation_required"
                 )
             if not errors:
                 self._control_release_confirmed = True
-                self._data["automatic_selection"] = selection
+                self._data["automatic_selection"] = stops
                 return self._async_finish()
-        fields = {
-            vol.Required(
-                "confirm_other_controllers_disabled"
-            ): selector.BooleanSelector()
-        }
-        if starts:
-            fields[vol.Optional("automatic_selection")] = selector.EntitySelector(
-                selector.EntitySelectorConfig(
-                    domain="climate", multiple=True, include_entities=starts
-                )
-            )
         return self.async_show_form(
             step_id="native_confirm",
-            data_schema=self.add_suggested_values_to_schema(
-                vol.Schema(fields), {"automatic_selection": selection}
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        "confirm_other_controllers_disabled"
+                    ): selector.BooleanSelector()
+                }
             ),
             errors=errors,
             description_placeholders={
                 "climates": ", ".join(climates),
                 "controller": getattr(self, "_conflict", None) or "",
-                "starts": ", ".join(self._data.get("automatic_heat", [])) or "—",
+                "starts": ", ".join(starts) or "—",
+                "stops": ", ".join(stops) or "—",
                 "enable": self._data.get("control_enable") or "—",
             },
         )

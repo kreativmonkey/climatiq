@@ -69,8 +69,9 @@ def _persistent_deviation(unit, direction):
     # _direction separately checks freshness and the recent trend.
     if start is None or ages[start] - ages[-1] > 600:
         return False
+    # Five-minute thermometers report slightly after 300 s (e.g. 300.1 s).
     if any(
-        before - after > 300 for before, after in zip(ages[start:], ages[start + 1 :])
+        before - after > 310 for before, after in zip(ages[start:], ages[start + 1 :])
     ):
         return False
     return all(

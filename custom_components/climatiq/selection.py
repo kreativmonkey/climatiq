@@ -25,7 +25,9 @@ def _trend(samples):
     for age, temp in reversed(samples):
         if age - samples[-1][0] > 600:
             break
-        if points and not 0 < age - points[-1][0] <= 300:
+        # Five-minute thermometers report slightly after 300 s; fan advice
+        # uses the same 310 s tolerance.
+        if points and not 0 < age - points[-1][0] <= 310:
             break
         points.append((age, temp))
     if not points or points[-1][0] - points[0][0] < 300:

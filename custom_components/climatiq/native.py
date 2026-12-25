@@ -399,7 +399,8 @@ def _start_evidence(profile, *, owned=False):
         if previous is not None and age <= previous:
             return False
         if not covered:
-            if previous is not None and age - previous > 300:
+            # Tolerate the jitter of five-minute thermometers (300.1 s).
+            if previous is not None and age - previous > 310:
                 return False
             if temp >= bound:
                 return False

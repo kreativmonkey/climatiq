@@ -132,12 +132,8 @@
       },
       "native_confirm": {
         "title": "Native Heizregelung ausdrücklich freigeben",
-        "description": "ClimatIQ darf Heizsollwerte für {climates} ändern. Automatischer Heizstart ist nur für diese Geräte freigegeben – {starts}. Freigabesignal – {enable}. Sperre zuerst alle anderen Regler und Automationen dieser Geräte. Beim Entzug der Freigabe bleiben automatisch ausgeschaltete Geräte aus. Schalte sie bei Bedarf manuell wieder ein.",
-        "data_description": {
-          "automatic_selection": "Bei anhaltender Überwärmung oder für Lernversuche im Komfortbereich darf ClimatIQ auch das letzte heizende Gerät ausschalten. Es misst Abkühlung und Verbrauch und darf vor dem Unterschreiten der Untergrenze wieder heizen. Nur für Geräte mit freigegebenem Heizstart. Manuelles Ausschalten hat Vorrang und sperrt den Wiederstart bis zur Rückgabe."
-        },
+        "description": "ClimatIQ darf Heizsollwerte für {climates} ändern. Automatischer Heizstart – {starts}. Automatisches Ausschalten – {stops}. Freigabesignal – {enable}. Sperre zuerst alle anderen Regler und Automationen dieser Geräte. Beim Entzug der Freigabe bleiben automatisch ausgeschaltete Geräte aus. Schalte sie bei Bedarf manuell wieder ein.",
         "data": {
-          "automatic_selection": "Automatische Geräteauswahl (optional)",
           "confirm_other_controllers_disabled": "Ich habe alle anderen Regler für diese Geräte deaktiviert und gebe die native Heizregelung frei."
         }
       },
@@ -161,12 +157,16 @@
         }
       },
       "native_start": {
-        "title": "Automatischer Heizstart",
+        "title": "Automatische Geräteauswahl",
         "data": {
-          "automatic_heat": "Automatischer Heizstart (optional)"
+          "automatic_devices": "Automatische Geräteauswahl (optional)",
+          "allow_start": "Heizstart",
+          "allow_stop": "Ausschalten"
         },
         "data_description": {
-          "automatic_heat": "Bei leerer Auswahl bleiben ausgeschaltete Geräte aus. Nur ausgewählte Geräte dürfen bei länger bestätigtem Heizbedarf von Aus nach Heizen wechseln. Manuelles Ausschalten sperrt den Wiederstart bis zur Rückgabe. Pausierte oder ausgeschlossene Geräte bleiben gesperrt. Benötigt eine unterstützende App-Version."
+          "automatic_devices": "ClimatIQ entscheidet selbst, welche dieser Geräte laufen. Bei leerer Auswahl werden Geräte nur von Hand ein- und ausgeschaltet. Pausierte oder ausgeschlossene Geräte bleiben gesperrt. Benötigt eine unterstützende App-Version.",
+          "allow_start": "Ausgewählte Geräte dürfen bei länger bestätigtem Heizbedarf von Aus nach Heizen wechseln. Manuelles Ausschalten sperrt den Wiederstart bis zur Rückgabe.",
+          "allow_stop": "Ausgewählte Geräte dürfen bei anhaltender Überwärmung oder für Lernversuche im Komfortbereich ausgeschaltet werden, auch das letzte heizende Gerät. Benötigt den Heizstart, damit ClimatIQ vor dem Unterschreiten der Untergrenze wieder heizen kann."
         }
       },
       "learning_options": {
@@ -234,7 +234,6 @@
       "native_controller_conflict": "Eine andere Steuerung ({controller}) verwaltet diese Geräte noch. Zuerst über deren Wartungs-/Freigabeweg sperren und erneut bestätigen.",
       "invalid_control_mode": "Wähle Shadow oder Native.",
       "mode_confirmation_required": "Bestätige den Moduswechsel ausdrücklich.",
-      "invalid_automatic_selection": "Wähle jedes Gerät mit Freigabe für den automatischen Heizstart höchstens einmal.",
       "invalid_automatic_heat": "Wähle jedes vorhandene, verfügbare Gerät höchstens einmal. Erforderlich sind die Modi Heizen und Aus. Offene Pausen, Ausschlüsse und unbestätigte Geräte verhindern die Auswahl.",
       "heat_start_not_supported": "Der automatische Heizstart ist für diese App nicht verfügbar oder die App ist nicht erreichbar. Liste leeren oder App prüfen.",
       "invalid_control_enable": "Wähle einen vorhandenen input_boolean oder binary_sensor.",
@@ -250,7 +249,8 @@
       "fan_exploration_requires_control": "Lüfter-Lernversuche erfordern die Lüfterregelung.",
       "invalid_fan_schedule": "Ganzzahlige Lüfterwerte im zulässigen Bereich eingeben; der Start muss vor dem Ende liegen.",
       "invalid_heated_area": "Gib eine beheizte Fläche von 1 bis 100.000 m² ein.",
-      "invalid_quiet": "Wähle einen eigenen Schalter oder eine gemeldete Stufe."
+      "invalid_quiet": "Wähle einen eigenen Schalter oder eine gemeldete Stufe.",
+      "stop_requires_start": "Ausschalten setzt den Heizstart voraus, sonst könnte ein Raum kalt bleiben."
     },
     "abort": {
       "duplicate_climate": "Ein Innengerät wurde während der Einrichtung einem anderen ClimatIQ-Eintrag zugeordnet. Starte die Einrichtung erneut.",

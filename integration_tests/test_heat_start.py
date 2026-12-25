@@ -380,6 +380,24 @@ async def test_heat_start_rejects_short_gapped_or_interrupted_cold(
 
 
 @pytest.mark.parametrize(
+    ("evidence", "starts"),
+    [
+        (((600.2, 20), (300.1, 20), (0, 20)), True),
+        (((640, 20), (320, 20), (0, 20)), False),
+    ],
+)
+async def test_heat_start_tolerates_five_minute_report_jitter(
+    hass, heat_plant, evidence, starts
+):
+    """A 300.1 s reporter is continuous evidence; a longer gap is not."""
+    entry, writes, _, responses, _ = heat_plant
+    seed_cold(entry, evidence)
+    await refresh(hass, entry)
+    assert (writes == [temperature_write()]) is starts
+    assert (responses[-1]["command"] == expected_command()) is starts
+
+
+@pytest.mark.parametrize(
     "heat_plant",
     [
         {"attrs": {"hvac_modes": ["heat"]}},
@@ -1341,8 +1359,10 @@ async def test_overheat_night_cycles(hass, heat_plant, freezer, quiet_check):
         (22.5, 23.5, True),  # control refuses to lower above upper - 1
     ],
 )
+# A five-minute thermometer reports slightly after 300 s, never exactly on it.
+@pytest.mark.parametrize("ages", [(360, 180, 0), (600.2, 300.1, 0)])
 async def test_overheat_stops_when_lowering_does_not_help(
-    hass, heat_plant, freezer, target, head, stop
+    hass, heat_plant, freezer, target, head, stop, ages
 ):
     """Stop once a settled target leaves the room hot or cannot be lowered."""
     entry, writes, _, _, override = heat_plant
@@ -1362,7 +1382,7 @@ async def test_overheat_stops_when_lowering_does_not_help(
 
     async def hot():
         hass.states.async_set(ROOM, "24.2", ROOM_ATTRS)
-        seed_cold(entry, [(age, 24.2) for age in (360, 180, 0)])
+        seed_cold(entry, [(age, 24.2) for age in ages])
         await refresh(hass, entry)
 
     if target != ATTRS["temperature"]:
