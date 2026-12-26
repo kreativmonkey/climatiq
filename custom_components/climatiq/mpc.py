@@ -270,15 +270,11 @@ class PredictiveControl:
                         await self._reset_invalid(saved)
                         saved = {**saved, "model": {}, "imported": 0, "responses": {}}
                     self.model = saved["model"]
-                    learned = saved.get("device_response", {})
-                    if self.model and device_response.valid_state(learned):
-                        self.device_response = learned
-                    else:
-                        if learned:
-                            _LOGGER.warning(
-                                "Discarding invalid ClimatIQ device response state"
-                            )
-                        self.device_response = {}
+                    self.device_response = (
+                        self._restore_response(saved.get("device_response"))
+                        if self.model
+                        else {}
+                    )
                     self.imported = (
                         self.model.get("samples", 0)
                         if initial
@@ -302,6 +298,29 @@ class PredictiveControl:
                 await self.save()
         except Exception:
             _LOGGER.exception("MPC restore failed, retaining native heating control")
+
+    @staticmethod
+    def _restore_response(learned):
+        """Audit-only state. Drop invalid devices, never fail setup."""
+        try:
+            restored = device_response.restore(learned)
+        except Exception:
+            _LOGGER.debug("Discarding device response state", exc_info=True)
+            return {}
+        if learned and restored != learned:
+            _LOGGER.debug("Discarded invalid device response records")
+        return restored
+
+    def _response_summary(self, units):
+        """Diagnostics must not cost a command."""
+        try:
+            return {
+                u["entity"]: device_response.summary(self.device_response, u["entity"])
+                for u in units
+            }
+        except Exception:
+            _LOGGER.debug("Skipping device response diagnostics", exc_info=True)
+            return {}
 
     async def save(self):
         if not self.loaded or not (self.model or self.history):
@@ -541,7 +560,7 @@ class PredictiveControl:
                 device_response.observe(learned, result)
             except Exception:
                 learned = {}
-                _LOGGER.exception("Discarding invalid device response state")
+                _LOGGER.debug("Discarding device response state", exc_info=True)
         return model, result, learned
 
     def _track_deviations(self, units, now):
@@ -696,12 +715,7 @@ class PredictiveControl:
                     u["entity"]: mpc_learning.air_correction(self.model, u)
                     for u in frame["units"]
                 },
-                "device_response": {
-                    u["entity"]: device_response.summary(
-                        self.device_response, u["entity"]
-                    )
-                    for u in frame["units"]
-                },
+                "device_response": self._response_summary(frame["units"]),
                 "entity": self.native.devices[i] if i is not None else None,
                 **{
                     k: plan[k]

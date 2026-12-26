@@ -236,12 +236,105 @@ async def test_device_response_diagnostics_and_store_round_trip(
     after = PredictiveControl(native)
     await after.load()
     assert after.device_response == mpc.device_response
-    # A damaged device record is dropped without touching the base model.
-    await mpc.store.async_save({**saved, "device_response": {CLIMATE: {"x": 1}}})
+    # A damaged device record is dropped per device without touching the model.
+    damaged = {**saved["device_response"], "climate.other": {"x": 1}}
+    await mpc.store.async_save({**saved, "device_response": damaged})
+    broken = PredictiveControl(native)
+    await broken.load()
+    assert broken.device_response == mpc.device_response
+    assert broken.model == after.model and not broken.model_reset
+    await mpc.store.async_save({**saved, "device_response": "garbage"})
     broken = PredictiveControl(native)
     await broken.load()
     assert broken.device_response == {} and broken.model == after.model
-    assert not broken.model_reset
+
+
+def validated_response():
+    import random
+
+    from custom_components.climatiq.core import device_response as dr
+
+    from integration_tests.test_mpc_device_response import A, plant
+
+    state = {}
+    plant(state, random.Random(7), 200)
+    state = {CLIMATE: {**state[A], "source": ROOM}}
+    assert dr.status(state, CLIMATE) == "validated"
+    assert dr.residual(state, CLIMATE, 24.0, 22.1, 40) != 0
+    return state
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_validated_device_response_changes_no_control(hass, fan_plant, freezer):
+    """PR1 learns only. A validated state must leave plans and commands alone."""
+    from custom_components.climatiq.mpc import PredictiveControl
+
+    entry, writes, _, _ = fan_plant
+    learned = validated_response()
+    original = PredictiveControl.decide
+    compared = []
+
+    async def twice(self, units, command, priority):
+        keep = ("native", "hass", "config", "store", "_profile_lock")
+        before = {k: deepcopy(v) for k, v in vars(self).items() if k not in keep}
+        outcomes = []
+        for state in ({}, deepcopy(learned)):
+            for k, v in deepcopy(before).items():
+                setattr(self, k, v)
+            self.device_response = state
+            selection = await original(
+                self, deepcopy(units), deepcopy(command), priority
+            )
+            decision = {
+                k: v for k, v in self.diagnostics.items() if k != "device_response"
+            }
+            outcomes.append(
+                (selection, deepcopy(self.rollout and self.rollout[1]), decision)
+            )
+        assert outcomes[0] == outcomes[1]
+        compared.append(outcomes[1])
+        return selection
+
+    with patch.object(PredictiveControl, "decide", twice):
+        meters(hass)
+        hass.states.async_set(ROOM, "22.11", ROOM_ATTRS)
+        await refresh(hass, entry)
+        await observe(hass, entry, freezer, 240, "22.22")
+    assert writes == [DOWN]
+    assert any(selection for selection, _, _ in compared)
+    mpc = entry.runtime_data.native.mpc
+    assert mpc.diagnostics["device_response"][CLIMATE]["status"] == "validated"
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_device_response_failures_never_cost_a_command(hass, fan_plant, freezer):
+    from custom_components.climatiq.mpc import PredictiveControl
+
+    entry, writes, _, _ = fan_plant
+    boom = RuntimeError("device response")
+    with (
+        patch(
+            "custom_components.climatiq.core.device_response.observe", side_effect=boom
+        ),
+        patch(
+            "custom_components.climatiq.core.device_response.summary", side_effect=boom
+        ),
+    ):
+        meters(hass)
+        hass.states.async_set(ROOM, "22.11", ROOM_ATTRS)
+        await refresh(hass, entry)
+        await observe(hass, entry, freezer, 240, "22.22")
+        assert writes == [DOWN]
+        mpc = entry.runtime_data.native.mpc
+        assert mpc.diagnostics["status"] == "active"
+        assert mpc.diagnostics["device_response"] == {}
+        await mpc.save()
+    with patch(
+        "custom_components.climatiq.core.device_response.restore", side_effect=boom
+    ):
+        check = PredictiveControl(entry.runtime_data.native)
+        await check.load()
+    assert check.loaded and check.device_response == {} and check.model
 
 
 @pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)

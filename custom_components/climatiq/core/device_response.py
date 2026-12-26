@@ -16,7 +16,8 @@ time constant of WINDOW heated quarters instead of storing raw quarters.
 from math import isfinite, sqrt
 
 SCHEMA = 2
-THETAS = tuple(i / 4 for i in range(13))
+# Wide enough that a learned threshold is not imposed by the grid.
+THETAS = tuple(i / 4 for i in range(-8, 17))
 WINDOW = 96
 DECAY = 1 - 1 / WINDOW
 MIN_PAIRS = 32
@@ -29,6 +30,7 @@ STABLE_S = 1800
 HEAD_FRESH_S = 900
 MAX_RESIDUAL = 0.65
 MAX_COUNT = 10**6
+MAX_DRIVE = 20.0
 
 
 def _number(x, lo, hi):
@@ -124,17 +126,18 @@ def _valid_device(dev):
         and isinstance(totals, dict)
         and type(totals.get("n")) is int
         and 0 <= totals["n"] <= MAX_COUNT
-        and _number(totals.get("weight"), 0, WINDOW + 1)
+        and _number(totals.get("weight"), 1 if totals["n"] else 0, WINDOW + 1)
         and all(_number(totals.get(k), 0, 1e6) for k in ("base", "corrected", "line"))
         and (
             last is None
             or (
                 isinstance(last, list)
                 and len(last) == 4
-                and _number(last[0], -20, 20)
+                and _number(last[0], -MAX_DRIVE, MAX_DRIVE)
                 and all(_number(v, 0, 10) for v in last[1:])
             )
         )
+        and type(dev.get("shared", False)) is bool
         and (
             run is None
             or (
@@ -153,6 +156,13 @@ def valid_state(state):
     return isinstance(state, dict) and all(
         isinstance(k, str) and _valid_device(v) for k, v in state.items()
     )
+
+
+def restore(state):
+    """Keep each valid device record from a stored state, drop the rest."""
+    if not isinstance(state, dict):
+        return {}
+    return {k: v for k, v in state.items() if isinstance(k, str) and _valid_device(v)}
 
 
 def _bin(fan):
@@ -217,6 +227,7 @@ def _best(dev):
 
 
 def _train(dev, e, target):
+    e = _clip(e, -MAX_DRIVE, MAX_DRIVE)
     best = _best(dev)
     # Score every candidate with its prediction made before this update.
     estimates = [_predict(f, _hinge(e, t)) for f, t in zip(dev["fits"], THETAS)]
@@ -237,10 +248,15 @@ def _train(dev, e, target):
 
 
 def _status(dev):
+    if dev.get("shared"):
+        return "shared_sensor"
     totals = dev["totals"]
     best = _best(dev)
     if totals["n"] < MIN_PAIRS or best is None:
         return "collecting"
+    if best in (0, len(THETAS) - 1):
+        # The best kink may lie outside the grid. Nothing is resolved.
+        return "unresolved"
     fit = dev["fits"][best]
     if min(fit["lo"], fit["hi"]) < MIN_SIDE:
         return "collecting"
@@ -271,6 +287,11 @@ def observe(state, result):
             del state[entity]
     start = origin["ts"]
     end = start + result["elapsed_s"]
+    heated = [
+        o.get("temperature") or o["entity"]
+        for o, a in zip(origin["units"], actions, strict=True)
+        if o["mode"] == a["mode"] == "heat"
+    ]
     for i, (o, a) in enumerate(zip(origin["units"], actions, strict=True)):
         entity = o["entity"]
         dev = state.get(entity)
@@ -292,8 +313,14 @@ def observe(state, result):
             start - since >= STABLE_S
             and _number(head, -20, 60)
             and _number(o.get("head_ts"), start - HEAD_FRESH_S, start)
+            and _number(o.get("reported_ts"), start - HEAD_FRESH_S, start)
         ):
             _learn_offset(dev, a["fan"], head - room)
+        # Two heating heads on one thermometer share one residual. Learning a
+        # threshold from it would attribute the other head's effect.
+        dev["shared"] = heated.count(o.get("temperature") or entity) > 1
+        if dev["shared"]:
+            continue
         delta = result["deltas"][i]
         predicted = result["prediction"]["rooms_c"][i]
         offset = _offset(dev, a["fan"])
@@ -326,12 +353,17 @@ def status(state, entity):
 
 
 def residual(state, entity, setpoint, room, fan):
-    """Correction in K per quarter to the base room prediction. 0 unless validated."""
+    """Correction to the base room prediction, 0 unless validated.
+
+    In K over one finished MPC quarter (900–960 s, as the base model learns),
+    not normalised to an hourly rate.
+    """
     dev = _device(state, entity)
     if not dev or _status(dev) != "validated":
         return 0.0
     best = _best(dev)
     e = drive(state, entity, setpoint, room, fan)
+    e = _clip(e, -MAX_DRIVE, MAX_DRIVE)
     return _predict(dev["fits"][best], _hinge(e, THETAS[best]))
 
 
@@ -351,7 +383,7 @@ def summary(state, entity):
             if v[0] >= PROVEN
         },
     }
-    if best is not None:
+    if best is not None and totals["weight"] >= 1:
         c, a, b = dev["fits"][best]["w"]
         out.update(
             theta=THETAS[best],

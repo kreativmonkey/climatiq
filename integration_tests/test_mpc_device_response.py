@@ -8,7 +8,9 @@ from custom_components.climatiq.core import device_response as dr
 A, B = "climate.a", "climate.b"
 
 
-def unit(entity, setpoint, fan, room, head, *, mode="heat", ts=0.0, head_age=60):
+def unit(
+    entity, setpoint, fan, room, head, *, mode="heat", ts=0.0, head_age=60, room_age=30
+):
     return {
         "entity": entity,
         "temperature": "sensor." + entity.split(".")[1],
@@ -18,7 +20,7 @@ def unit(entity, setpoint, fan, room, head, *, mode="heat", ts=0.0, head_age=60)
         "quiet": False,
         "room_c": room,
         "trend": 0.0,
-        "reported_ts": ts - 30,
+        "reported_ts": ts - room_age,
         "head_c": head,
         "head_ts": ts - head_age if head is not None else None,
     }
@@ -66,7 +68,7 @@ def run(state, entity, n, *, setpoint=22.0, fan=20, offset=2.0, ts=0.0, **kw):
     return ts + 900 * n
 
 
-def plant(state, rng, blocks, *, kind="deadband", setpoint=None, ts=0.0):
+def plant(state, rng, blocks, *, kind="deadband", setpoint=None, ts=0.0, noise=0.02):
     """Head reads room + offset. Rate follows the unit's own probe."""
     room = 21.0
     history = []
@@ -87,7 +89,7 @@ def plant(state, rng, blocks, *, kind="deadband", setpoint=None, ts=0.0):
                     base = leak + 0.06 * drive - 0.01
             else:
                 head = room + rng.gauss(0, 0.05)
-                actual = leak + 0.05 * (target - room) + rng.gauss(0, 0.02)
+                actual = leak + 0.05 * (target - room) + rng.gauss(0, noise)
                 base = leak + 0.05 * (target - room)
                 if kind == "linear_error":
                     # Wrong slope and bias, but no kink anywhere.
@@ -154,7 +156,7 @@ def test_threshold_recovered_from_deadband_plant():
     assert dr.valid_state(json.loads(json.dumps(state)))
     # Fits plus rolling summaries, not a window of raw quarters.
     numbers = json.dumps(state[A]).count(",") + 1
-    assert numbers < 300, numbers
+    assert numbers < 450, numbers
 
 
 def test_threshold_recovered_when_base_line_misses_the_kink():
@@ -177,7 +179,7 @@ def test_pure_linear_base_error_does_not_validate():
         assert "validated" not in history, summary
         # A single line explains the error as well as any hinge.
         assert summary["corrected_error_k"] < 0.9 * summary["base_error_k"]
-        assert summary["status"] == "rejected"
+        assert summary["status"] in ("rejected", "unresolved")
         for setpoint in (21.0, 23.0, 26.0):
             assert dr.residual(state, A, setpoint, 21.0, 20) == 0.0
 
@@ -308,3 +310,100 @@ def test_device_states_independent():
     dr.observe(state, moved)
     assert dr.offset(state, B, 60) == 0.0
     assert json.loads(snapshot)["offsets"] == state[A]["offsets"]
+
+
+def test_offset_needs_fresh_room_reading():
+    state = {}
+    run(state, A, 30, room_age=1200)
+    assert dr.summary(state, A)["offset_by_fan"] == {}
+
+
+def test_noisy_linear_plants_never_validate():
+    for seed in range(6):
+        for kind in ("linear", "linear_error"):
+            state = {}
+            history = plant(state, random.Random(seed), 200, kind=kind, noise=0.06)
+            assert "validated" not in history, (seed, kind, dr.summary(state, A))
+            assert dr.residual(state, A, 25.0, 21.0, 20) == 0.0
+
+
+def test_threshold_on_grid_edge_is_unresolved():
+    state = {}
+    plant(state, random.Random(7), 200)
+    assert dr.status(state, A) == "validated"
+    assert dr.THETAS[0] < 0 and dr.THETAS[-1] > 3
+    for edge in (0, -1):
+        moved = json.loads(json.dumps(state))
+        moved[A]["fits"][edge]["sq"] = 0.0
+        assert dr.valid_state(moved)
+        assert dr.status(moved, A) == "unresolved"
+        assert dr.residual(moved, A, 25.5, 21.0, 20) == 0.0
+
+
+def test_shared_room_sensor_skips_threshold_learning():
+    state = {}
+    for i in range(40):
+        q = quarter(
+            900 * i,
+            [
+                (dict(entity=A, setpoint=24.0, fan=20, room=21.0, head=23.0), 0.2, 0.0),
+                (dict(entity=B, setpoint=24.0, fan=20, room=21.0, head=22.0), 0.2, 0.0),
+            ],
+        )
+        for u in q["origin"]["units"]:
+            u["temperature"] = "sensor.shared"
+        dr.observe(state, q)
+    for entity, offset in ((A, 2.0), (B, 1.0)):
+        assert abs(dr.offset(state, entity, 20) - offset) < 1e-6
+        assert state[entity]["totals"]["n"] == 0
+        assert dr.status(state, entity) == "shared_sensor"
+        assert dr.summary(state, entity)["status"] == "shared_sensor"
+        assert dr.residual(state, entity, 25.0, 21.0, 20) == 0.0
+    # Once the other head stops heating, the sensor is no longer shared.
+    q = quarter(
+        36000,
+        [
+            (dict(entity=A, setpoint=24.0, fan=20, room=21.0, head=23.0), 0.2, 0.0),
+            (
+                dict(entity=B, setpoint=24.0, fan=20, room=21.0, head=22.0, mode="off"),
+                0.2,
+                0.0,
+            ),
+        ],
+    )
+    for u in q["origin"]["units"]:
+        u["temperature"] = "sensor.shared"
+    dr.observe(state, q)
+    assert state[A]["totals"]["n"] == 1 and dr.status(state, A) == "collecting"
+
+
+def test_corrupt_numbers_discarded_per_device():
+    state = {}
+    plant(state, random.Random(7), 200)
+    good = state[A]
+    weightless = {**good, "totals": {**good["totals"], "weight": 0.0}}
+    far = {**good, "last": [33.0, *good["last"][1:]]}
+    for broken in (weightless, far):
+        assert not dr.valid_state({A: broken})
+        assert dr.summary({A: broken}, A)["status"] == "collecting"
+        assert dr.residual({A: broken}, A, 25.0, 21.0, 20) == 0.0
+    restored = dr.restore({A: good, B: weightless, "climate.c": far, 3: good})
+    assert restored == {A: good}
+    assert dr.restore([]) == {} and dr.restore(None) == {}
+    # An extreme but admissible quarter keeps the state valid.
+    extreme = {}
+    for i in range(40):
+        dr.observe(
+            extreme,
+            quarter(
+                900 * i,
+                [
+                    (
+                        dict(entity=A, setpoint=30.0, fan=20, room=5.0, head=-3.0),
+                        0.5,
+                        0.0,
+                    )
+                ],
+            ),
+        )
+    assert dr.valid_state(extreme) and abs(extreme[A]["last"][0]) <= 20
