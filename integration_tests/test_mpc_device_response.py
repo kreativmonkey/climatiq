@@ -66,7 +66,7 @@ def run(state, entity, n, *, setpoint=22.0, fan=20, offset=2.0, ts=0.0, **kw):
     return ts + 900 * n
 
 
-def plant(state, rng, blocks, *, deadband=True, setpoint=None, ts=0.0):
+def plant(state, rng, blocks, *, kind="deadband", setpoint=None, ts=0.0):
     """Head reads room + offset. Rate follows the unit's own probe."""
     room = 21.0
     history = []
@@ -76,15 +76,22 @@ def plant(state, rng, blocks, *, deadband=True, setpoint=None, ts=0.0):
         )
         for _ in range(4):
             leak = -0.06 * (room - 20.5)
-            if deadband:
+            if kind in ("deadband", "hinge_line"):
                 head = room + 2 + rng.gauss(0, 0.05)
                 drive = target - (room + 2)
                 actual = leak + 0.15 * max(0.0, drive - 1) + rng.gauss(0, 0.01)
-                base = leak + 0.04 * (drive - 1)
+                if kind == "deadband":
+                    base = leak + 0.04 * (drive - 1)
+                else:
+                    # A straight line through the hinge, 0.05 K off at the kink.
+                    base = leak + 0.06 * drive - 0.01
             else:
                 head = room + rng.gauss(0, 0.05)
                 actual = leak + 0.05 * (target - room) + rng.gauss(0, 0.02)
                 base = leak + 0.05 * (target - room)
+                if kind == "linear_error":
+                    # Wrong slope and bias, but no kink anywhere.
+                    base = leak + 0.02 * (target - room) + 0.03
             dr.observe(
                 state,
                 quarter(
@@ -141,16 +148,46 @@ def test_threshold_recovered_from_deadband_plant():
     assert abs(summary["offset_by_fan"]["20"][0] - 2.0) < 0.05
     # Drive 2.5 K above the learned offset: true residual 0.11 * 1.5.
     assert abs(dr.residual(state, A, 25.5, 21.0, 20) - 0.165) < 0.04
+    assert summary["corrected_error_k"] <= 0.9 * summary["line_error_k"]
+    assert summary["b"] > summary["a"]
     assert json.loads(json.dumps(state)) == state
     assert dr.valid_state(json.loads(json.dumps(state)))
+    # Fits plus rolling summaries, not a window of raw quarters.
+    numbers = json.dumps(state[A]).count(",") + 1
+    assert numbers < 300, numbers
+
+
+def test_threshold_recovered_when_base_line_misses_the_kink():
+    for seed in (7, 1, 2):
+        state = {}
+        plant(state, random.Random(seed), 200, kind="hinge_line")
+        summary = dr.summary(state, A)
+        assert summary["status"] == "validated", summary
+        assert abs(summary["theta"] - 1.0) <= 0.25, summary
+        # r = 0.15 max(0, e - 1) - 0.06 e + 0.01, at e = 2.5 and e = -1.
+        assert abs(dr.residual(state, A, 25.5, 21.0, 20) - 0.085) < 0.03
+        assert abs(dr.residual(state, A, 22.0, 21.0, 20) - 0.07) < 0.03
+
+
+def test_pure_linear_base_error_does_not_validate():
+    for seed in (3, 4):
+        state = {}
+        history = plant(state, random.Random(seed), 200, kind="linear_error")
+        summary = dr.summary(state, A)
+        assert "validated" not in history, summary
+        # A single line explains the error as well as any hinge.
+        assert summary["corrected_error_k"] < 0.9 * summary["base_error_k"]
+        assert summary["status"] == "rejected"
+        for setpoint in (21.0, 23.0, 26.0):
+            assert dr.residual(state, A, setpoint, 21.0, 20) == 0.0
 
 
 def test_linear_plant_residual_stays_neutral():
     state = {}
-    history = plant(state, random.Random(3), 200, deadband=False)
+    history = plant(state, random.Random(3), 200, kind="linear")
     assert "validated" not in history
     summary = dr.summary(state, A)
-    assert summary["pairs"] == 96
+    assert summary["pairs"] > 96
     assert summary["status"] in ("rejected", "collecting")
     assert abs(summary["offset_by_fan"]["20"][0]) < 0.05
     for setpoint in (21.0, 23.0, 26.0):
@@ -160,22 +197,23 @@ def test_linear_plant_residual_stays_neutral():
 def test_gate_uses_pre_update_predictions_only():
     state = {}
     ts = run(state, A, 30)
-    assert all(row[1:3] == [0.0, 0.0] for row in state[A]["recent"])
+    totals = state[A]["totals"]
+    assert totals["n"] > 0 and totals["base"] == totals["corrected"] == 0
     miss = quarter(
         ts, [(dict(entity=A, setpoint=25.0, fan=20, room=21.0, head=23.0), 0.4, 0.1)]
     )
     dr.observe(state, miss)
-    # The residual model had learned nothing before this quarter.
-    assert state[A]["recent"][-1][1:3] == [0.3, 0.3]
+    # Neither the hinges nor the line had learned anything before this quarter.
+    assert state[A]["last"] == [2.0, 0.3, 0.3, 0.3]
     dr.observe(state, {**miss, "origin": {**miss["origin"], "ts": ts + 900}})
-    base, corrected = state[A]["recent"][-1][1:3]
-    assert base == 0.3 and 0 < corrected < 0.3
+    _, base, corrected, line = state[A]["last"]
+    assert base == 0.3 and 0 < corrected < 0.3 and 0 < line < 0.3
     # A missing measurement trains nothing.
-    count = len(state[A]["recent"])
+    before = json.dumps(state[A]["totals"])
     dr.observe(
         state, {**miss, "origin": {**miss["origin"], "ts": ts + 1800}, "deltas": [None]}
     )
-    assert len(state[A]["recent"]) == count
+    assert json.dumps(state[A]["totals"]) == before
 
 
 def test_requires_both_sides_of_threshold():
@@ -198,8 +236,9 @@ def test_invalid_state_resets_and_mapping_change_discards():
     assert dr.valid_state(state) and dr.valid_state({})
     for broken in (
         [],
-        {A: {"schema": 1}},
-        {A: {**state[A], "recent": [[1.0]]}},
+        {A: {"schema": dr.SCHEMA}},
+        {A: {**state[A], "totals": {"n": -1}}},
+        {A: {**state[A], "line": {"w": [0.0], "p": [[0.01]]}}},
         {A: {**state[A], "fits": state[A]["fits"][:3]}},
         {A: {**state[A], "offsets": {"2": [-1, 2.0]}}},
     ):
@@ -220,7 +259,7 @@ def test_invalid_state_resets_and_mapping_change_discards():
     moved["origin"]["units"][0]["temperature"] = "sensor.other"
     dr.observe(state, moved)
     assert state[A]["source"] == "sensor.other"
-    assert dr.offset(state, A, 20) == 0.0 and not state[A]["recent"]
+    assert dr.offset(state, A, 20) == 0.0 and state[A]["totals"]["n"] == 0
     # Heads no longer present are dropped.
     dr.observe(
         state,

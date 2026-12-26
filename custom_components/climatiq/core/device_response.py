@@ -3,19 +3,22 @@
 Many heads regulate on their own return-air probe, which can read well above
 the room at low fan. They deliver heat only once the setpoint clears that
 probe by some margin. Nothing here assumes such behaviour. For each device it
-learns the probe offset per fan bin, then tests a grid of thresholds on the
-base MPC model's residuals. A threshold counts only after its pre-update
-predictions beat the base model on held-out quarters. Until then every public
-estimate is neutral. Linear devices with an accurate base model stay neutral.
+learns the probe offset per fan bin, then tests a grid of hinges on the base
+MPC model's residuals. A threshold counts only after its pre-update
+predictions beat both the base model and the best single straight line on
+held-out quarters, with more effect above the threshold than below. Until then
+every public estimate is neutral. Linear devices stay neutral.
 
-State: ``{entity: device}``, JSON-serialisable.
+State: ``{entity: device}``, JSON-serialisable. Rolling scores decay with a
+time constant of WINDOW heated quarters instead of storing raw quarters.
 """
 
 from math import isfinite, sqrt
 
-SCHEMA = 1
+SCHEMA = 2
 THETAS = tuple(i / 4 for i in range(13))
 WINDOW = 96
+DECAY = 1 - 1 / WINDOW
 MIN_PAIRS = 32
 MIN_SIDE = 8
 RATIO = 0.9
@@ -25,6 +28,7 @@ PROVEN = 24
 STABLE_S = 1800
 HEAD_FRESH_S = 900
 MAX_RESIDUAL = 0.65
+MAX_COUNT = 10**6
 
 
 def _number(x, lo, hi):
@@ -35,25 +39,66 @@ def _clip(x, lo, hi):
     return min(hi, max(x, lo))
 
 
+def _dot(w, x):
+    return sum(a * b for a, b in zip(w, x, strict=True))
+
+
+def _fit(n):
+    """Recursive ridge: weights and covariance with prior 1/RIDGE."""
+    return {
+        "w": [0.0] * n,
+        "p": [[1 / RIDGE if i == j else 0.0 for j in range(n)] for i in range(n)],
+    }
+
+
 def _new(source):
-    p = 1 / RIDGE
     return {
         "schema": SCHEMA,
         "source": source,
         "offsets": {},
-        # a, b and the symmetric 2x2 covariance (p00, p01, p11) per threshold.
-        "fits": [[0.0, 0.0, p, 0.0, p] for _ in THETAS],
-        # [drive, |base error|, |corrected error|, squared error per threshold]
-        "recent": [],
+        # c + a·min(e−θ, 0) + b·max(e−θ, 0), with decayed squared error and
+        # decayed counts of drives below (lo) and above (hi) the threshold.
+        "fits": [{**_fit(3), "sq": 0.0, "lo": 0.0, "hi": 0.0} for _ in THETAS],
+        # The kink-free alternative c + s·e.
+        "line": _fit(2),
+        # Decayed sums of absolute pre-update errors.
+        "totals": {"n": 0, "weight": 0.0, "base": 0.0, "corrected": 0.0, "line": 0.0},
+        # [drive, |base|, |corrected|, |line|] of the latest heated quarter.
+        "last": None,
     }
+
+
+def _valid_fit(fit, n):
+    if not isinstance(fit, dict):
+        return False
+    w, p = fit.get("w"), fit.get("p")
+    return (
+        isinstance(w, list)
+        and len(w) == n
+        and all(_number(v, -5, 5) for v in w)
+        and isinstance(p, list)
+        and len(p) == n
+        and all(
+            isinstance(row, list)
+            and len(row) == n
+            and all(_number(v, -1, 1) for v in row)
+            for row in p
+        )
+        and all(1e-12 <= p[i][i] <= 1 / RIDGE for i in range(n))
+        and all(
+            abs(p[i][j] - p[j][i]) <= 1e-12
+            and p[i][j] ** 2 <= p[i][i] * p[j][j] * (1 + 1e-9)
+            for i in range(n)
+            for j in range(i)
+        )
+    )
 
 
 def _valid_device(dev):
     if not isinstance(dev, dict) or dev.get("schema") != SCHEMA:
         return False
-    source = dev.get("source")
-    offsets, fits, recent = dev.get("offsets"), dev.get("fits"), dev.get("recent")
-    run = dev.get("run")
+    source, offsets, fits = dev.get("source"), dev.get("offsets"), dev.get("fits")
+    totals, last, run = dev.get("totals"), dev.get("last"), dev.get("run")
     return (
         (source is None or (isinstance(source, str) and len(source) <= 256))
         and isinstance(offsets, dict)
@@ -62,31 +107,33 @@ def _valid_device(dev):
             and isinstance(v, list)
             and len(v) == 2
             and type(v[0]) is int
-            and 0 < v[0] <= 10**6
+            and 0 < v[0] <= MAX_COUNT
             and _number(v[1], -10, 10)
             for k, v in offsets.items()
         )
         and isinstance(fits, list)
         and len(fits) == len(THETAS)
         and all(
-            isinstance(f, list)
-            and len(f) == 5
-            and _number(f[0], -5, 5)
-            and _number(f[1], -5, 5)
-            and _number(f[2], 1e-12, 1 / RIDGE)
-            and _number(f[4], 1e-12, 1 / RIDGE)
-            and _number(f[3], -1, 1)
-            and f[3] ** 2 <= f[2] * f[4] * (1 + 1e-9)
+            _valid_fit(f, 3)
+            and _number(f.get("sq"), 0, 1e6)
+            and _number(f.get("lo"), 0, WINDOW + 1)
+            and _number(f.get("hi"), 0, WINDOW + 1)
             for f in fits
         )
-        and isinstance(recent, list)
-        and len(recent) <= WINDOW
-        and all(
-            isinstance(row, list)
-            and len(row) == 3 + len(THETAS)
-            and _number(row[0], -20, 20)
-            and all(_number(v, 0, 100) for v in row[1:])
-            for row in recent
+        and _valid_fit(dev.get("line"), 2)
+        and isinstance(totals, dict)
+        and type(totals.get("n")) is int
+        and 0 <= totals["n"] <= MAX_COUNT
+        and _number(totals.get("weight"), 0, WINDOW + 1)
+        and all(_number(totals.get(k), 0, 1e6) for k in ("base", "corrected", "line"))
+        and (
+            last is None
+            or (
+                isinstance(last, list)
+                and len(last) == 4
+                and _number(last[0], -20, 20)
+                and all(_number(v, 0, 10) for v in last[1:])
+            )
         )
         and (
             run is None
@@ -128,74 +175,86 @@ def _learn_offset(dev, fan, sample):
     if count >= 8:
         # Robust running mean: a transient cannot drag a settled bin far.
         sample = _clip(sample, mean - 1.5, mean + 1.5)
-    count = min(count + 1, 10**6)
+    count = min(count + 1, MAX_COUNT)
     mean += (sample - mean) / min(count, 256)
     dev["offsets"][str(_bin(fan))] = [count, round(mean, 6)]
 
 
-def _features(e, theta):
-    return min(e - theta, 0.0), max(e - theta, 0.0)
+def _hinge(e, theta):
+    return [1.0, min(e - theta, 0.0), max(e - theta, 0.0)]
 
 
 def _rls(fit, x, target):
-    a, b, p00, p01, p11 = fit
-    px = (p00 * x[0] + p01 * x[1], p01 * x[0] + p11 * x[1])
-    gain = [v / (FORGETTING + px[0] * x[0] + px[1] * x[1]) for v in px]
-    error = target - a * x[0] - b * x[1]
-    a, b = a + gain[0] * error, b + gain[1] * error
-    p00 = (p00 - gain[0] * px[0]) / FORGETTING
-    p01 = (p01 - gain[0] * px[1]) / FORGETTING
-    p11 = (p11 - gain[1] * px[1]) / FORGETTING
+    w, p = fit["w"], fit["p"]
+    n = len(x)
+    px = [_dot(row, x) for row in p]
+    gain = [v / (FORGETTING + _dot(px, x)) for v in px]
+    error = target - _dot(w, x)
+    w[:] = [_clip(v + g * error, -5, 5) for v, g in zip(w, gain, strict=True)]
+    q = [[(p[i][j] - gain[i] * px[j]) / FORGETTING for j in range(n)] for i in range(n)]
     # Bound uncertainty at the prior. Scaling both axes keeps it positive definite.
-    s0 = min(1.0, sqrt(1 / (RIDGE * p00))) if p00 > 0 else 1.0
-    s1 = min(1.0, sqrt(1 / (RIDGE * p11))) if p11 > 0 else 1.0
-    p00 = _clip(p00 * s0 * s0, 1e-12, 1 / RIDGE)
-    p11 = _clip(p11 * s1 * s1, 1e-12, 1 / RIDGE)
-    p01 = _clip(p01 * s0 * s1, -sqrt(p00 * p11), sqrt(p00 * p11))
-    fit[:] = [_clip(a, -5, 5), _clip(b, -5, 5), p00, p01, p11]
+    s = [
+        min(1.0, sqrt(1 / (RIDGE * q[i][i]))) if q[i][i] > 0 else 1.0 for i in range(n)
+    ]
+    for i in range(n):
+        q[i][i] = _clip(q[i][i] * s[i] * s[i], 1e-12, 1 / RIDGE)
+    for i in range(n):
+        for j in range(i):
+            v = (q[i][j] + q[j][i]) / 2 * s[i] * s[j]
+            bound = sqrt(q[i][i] * q[j][j])
+            q[i][j] = q[j][i] = _clip(v, -bound, bound)
+    fit["p"] = q
+
+
+def _predict(fit, x):
+    return _clip(_dot(fit["w"], x), -MAX_RESIDUAL, MAX_RESIDUAL)
 
 
 def _best(dev):
-    recent = dev["recent"]
-    if not recent:
+    if not dev["totals"]["n"]:
         return None
-    sums = [sum(row[3 + i] for row in recent) for i in range(len(THETAS))]
-    return min(range(len(THETAS)), key=lambda i: (sums[i], i))
-
-
-def _estimate(dev, index, e):
-    a, b = dev["fits"][index][:2]
-    x = _features(e, THETAS[index])
-    return _clip(a * x[0] + b * x[1], -MAX_RESIDUAL, MAX_RESIDUAL)
+    return min(range(len(THETAS)), key=lambda i: (dev["fits"][i]["sq"], i))
 
 
 def _train(dev, e, target):
     best = _best(dev)
     # Score every candidate with its prediction made before this update.
-    estimates = [_estimate(dev, i, e) for i in range(len(THETAS))]
-    corrected = target - (estimates[best] if best is not None else 0.0)
-    row = [e, abs(target), abs(corrected), *((target - v) ** 2 for v in estimates)]
-    for fit, theta in zip(dev["fits"], THETAS, strict=True):
-        _rls(fit, _features(e, theta), target)
-    dev["recent"] = [*dev["recent"][-(WINDOW - 1) :], [round(v, 5) for v in row]]
+    estimates = [_predict(f, _hinge(e, t)) for f, t in zip(dev["fits"], THETAS)]
+    corrected = abs(target - (estimates[best] if best is not None else 0.0))
+    line = abs(target - _predict(dev["line"], [1.0, e]))
+    for fit, theta, estimate in zip(dev["fits"], THETAS, estimates, strict=True):
+        fit["sq"] = DECAY * fit["sq"] + (target - estimate) ** 2
+        fit["lo"] = DECAY * fit["lo"] + (e < theta)
+        fit["hi"] = DECAY * fit["hi"] + (e > theta)
+        _rls(fit, _hinge(e, theta), target)
+    _rls(dev["line"], [1.0, e], target)
+    totals = dev["totals"]
+    totals["n"] = min(totals["n"] + 1, MAX_COUNT)
+    totals["weight"] = DECAY * totals["weight"] + 1
+    for key, value in (("base", abs(target)), ("corrected", corrected), ("line", line)):
+        totals[key] = DECAY * totals[key] + value
+    dev["last"] = [round(v, 5) for v in (e, abs(target), corrected, line)]
 
 
 def _status(dev):
-    recent = dev["recent"]
+    totals = dev["totals"]
     best = _best(dev)
-    if len(recent) < MIN_PAIRS or best is None:
+    if totals["n"] < MIN_PAIRS or best is None:
         return "collecting"
-    theta = THETAS[best]
-    if (
-        min(
-            sum(row[0] < theta for row in recent), sum(row[0] > theta for row in recent)
-        )
-        < MIN_SIDE
-    ):
+    fit = dev["fits"][best]
+    if min(fit["lo"], fit["hi"]) < MIN_SIDE:
         return "collecting"
-    base = sum(row[1] for row in recent)
-    corrected = sum(row[2] for row in recent)
-    return "validated" if base > 0 and corrected <= RATIO * base else "rejected"
+    _, a, b = fit["w"]
+    corrected = totals["corrected"]
+    # A real kink: more effect above the threshold, and better than any line.
+    return (
+        "validated"
+        if b > a
+        and totals["base"] > 0
+        and corrected <= RATIO * totals["base"]
+        and corrected <= RATIO * totals["line"]
+        else "rejected"
+    )
 
 
 def observe(state, result):
@@ -271,7 +330,9 @@ def residual(state, entity, setpoint, room, fan):
     dev = _device(state, entity)
     if not dev or _status(dev) != "validated":
         return 0.0
-    return _estimate(dev, _best(dev), drive(state, entity, setpoint, room, fan))
+    best = _best(dev)
+    e = drive(state, entity, setpoint, room, fan)
+    return _predict(dev["fits"][best], _hinge(e, THETAS[best]))
 
 
 def summary(state, entity):
@@ -279,11 +340,11 @@ def summary(state, entity):
     dev = _device(state, entity)
     if not dev:
         return {"status": "collecting", "pairs": 0, "offset_by_fan": {}}
-    recent = dev["recent"]
+    totals = dev["totals"]
     best = _best(dev)
     out = {
         "status": _status(dev),
-        "pairs": len(recent),
+        "pairs": totals["n"],
         "offset_by_fan": {
             str(int(k) * 10): [round(v[1], 2), v[0]]
             for k, v in sorted(dev["offsets"].items(), key=lambda kv: int(kv[0]))
@@ -291,12 +352,15 @@ def summary(state, entity):
         },
     }
     if best is not None:
-        a, b = dev["fits"][best][:2]
+        c, a, b = dev["fits"][best]["w"]
         out.update(
             theta=THETAS[best],
+            c=round(c, 4),
             a=round(a, 4),
             b=round(b, 4),
-            base_error_k=round(sum(r[1] for r in recent) / len(recent), 4),
-            corrected_error_k=round(sum(r[2] for r in recent) / len(recent), 4),
+            **{
+                f"{key}_error_k": round(totals[key] / totals["weight"], 4)
+                for key in ("base", "corrected", "line")
+            },
         )
     return out
