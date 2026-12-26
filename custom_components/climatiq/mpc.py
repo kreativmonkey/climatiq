@@ -16,6 +16,7 @@ from . import DOMAIN, cadence, fan_trials, mpc_forecast, quiet
 from .comfort import BUCKET_HOURS
 from .core import (
     device_response,
+    fan_feedback,
     fan_response,
     mpc_learning,
     mpc_policy,
@@ -25,6 +26,7 @@ from .economic_slots import slots
 from .fan_control import _modes, _trend, _window
 from .fan_levels import _percent
 from .learning import _read_seed
+from .quality import _activity
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -340,6 +342,10 @@ class PredictiveControl:
         self.fan_response = {}
         self.fan_action = None
         self.fan_dirty = False
+        # Optional per-head fan feedback: learned signatures and the current
+        # judgement. Both stay empty without a configured feedback sensor.
+        self.fan_feedback = {}
+        self.feedback = {}
         self.profile_seeded_quarters = 0
         self._profile_lock = asyncio.Lock()
         self.responses = {}
@@ -409,6 +415,9 @@ class PredictiveControl:
                     self.fan_response = self._restore_response(
                         saved.get("fan_response"), fan_response.restore
                     )
+                    self.fan_feedback = self._restore_response(
+                        saved.get("fan_feedback"), fan_feedback.restore
+                    )
                     self.imported = (
                         self.model.get("samples", 0)
                         if initial
@@ -469,6 +478,11 @@ class PredictiveControl:
                         "forecast": self.history,
                         "device_response": self.device_response,
                         "fan_response": self.fan_response,
+                        **(
+                            {"fan_feedback": self.fan_feedback}
+                            if self.fan_feedback
+                            else {}
+                        ),
                         "sources": sources(self.config),
                     }
                 )
@@ -743,6 +757,61 @@ class PredictiveControl:
             if _level(label) and low <= _level(label) <= high
         }
 
+    def _context(self, entity, device, profile, level):
+        """Whether the unit delivers output: its own hvac_action, else the
+        validated learned response threshold, else unknown."""
+        activity = _activity(device) if device is not None else None
+        if activity is not None:
+            return "active" if activity else "idle"
+        theta = device_response.threshold(self.device_response, entity)
+        samples, setpoint = profile.get("samples"), profile.get("setpoint_c")
+        if theta is None or not samples or setpoint is None:
+            return None
+        drive = device_response.drive(
+            self.device_response, entity, setpoint, samples[-1][1], level
+        )
+        return "active" if drive > theta else "idle"
+
+    def _feedback_step(self, units, now):
+        """Learn and judge each configured fan feedback. Never costs control."""
+        self.feedback = {}
+        ts = now.timestamp()
+        for i, entity in enumerate(self.native.devices):
+            source = self.native.units[i].get("fan_feedback")
+            if not source:
+                continue
+            try:
+                sensor = self.hass.states.get(source)
+                device = self.hass.states.get(entity)
+                profile = units[i]
+                level = (
+                    _level(quiet.fan_label(device, self.native.units[i], self.config))
+                    if _verified(device)
+                    else 0
+                )
+                fan_feedback.observe(
+                    self.fan_feedback,
+                    entity,
+                    source=source,
+                    # Restored or assumed states are no reading.
+                    value=sensor.state if _verified(sensor) else None,
+                    reported_ts=sensor.last_reported.timestamp() if sensor else None,
+                    now_ts=ts,
+                    mode=profile["mode"],
+                    level=level,
+                    context=self._context(entity, device, profile, level),
+                )
+                self.feedback[entity] = fan_feedback.assess(
+                    self.fan_feedback, entity, now_ts=ts
+                )
+            except Exception:
+                self.feedback.pop(entity, None)
+                _LOGGER.debug("Skipping fan feedback", exc_info=True)
+
+    def _delivered(self, entity):
+        """Delivery evidence from usable, non-echo feedback, else None."""
+        return self.feedback.get(entity, {}).get("delivered")
+
     def fan_trial_due(self, i, u, now):
         """Whether a fan trial for this unit should start now, and why not."""
         native, entity = self.native, u["entity"]
@@ -832,6 +901,7 @@ class PredictiveControl:
                     quiet=fan._quiet(entity, now, trial=True),
                     window=_window(fan.config, now),
                     manual=native._paused(entity) or entity not in native.allowed,
+                    delivered=self._delivered(entity),
                 )
             last = state[entity].get("last") or {}
             if (
@@ -935,7 +1005,21 @@ class PredictiveControl:
         }
         try:
             self._track_deviations(units, now.timestamp())
+            self._feedback_step(units, now)
             frame = self._frame(units)
+            if frame:
+                for u in frame["units"]:
+                    # Optional evidence for device_response, only with feedback.
+                    judged = self.feedback.get(u["entity"])
+                    if (
+                        judged
+                        and judged["status"] == "measured"
+                        and u["mode"] == "heat"
+                    ):
+                        if judged["actual"] == "level":
+                            u["fan_active"] = True
+                        elif judged["actual"] in ("off", "idle"):
+                            u["fan_active"] = False
             self.reference_frame = frame
             labels = {}
             window = await self.hass.async_add_executor_job(

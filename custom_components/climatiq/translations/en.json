@@ -73,11 +73,13 @@
           "local_extract_temperature": "Local ventilation · extract temperature",
           "quiet_kind": "Quiet control",
           "quiet_entity": "Quiet switch",
-          "quiet_label": "Exact preset or fan mode label"
+          "quiet_label": "Exact preset or fan mode label",
+          "fan_feedback": "Fan feedback (optional)"
         },
         "data_description": {
           "local_ventilation_flow": "Optional, once per room probe. For a local unit with a supply sensor. Room temperature approximates extract temperature when no extract sensor is configured.",
-          "quiet_label": "While the unit is offline, ClimatIQ keeps the saved mode and checks it again when the unit reconnects."
+          "quiet_label": "While the unit is offline, ClimatIQ keeps the saved mode and checks it again when the unit reconnects.",
+          "fan_feedback": "Optional. Any sensor showing what the fan really does: a vibration or speed reading, a fan percentage or a text state such as SPEED 1–5. ClimatIQ learns each state from the data. A sensor that only repeats the command is detected and not used as evidence."
         }
       },
       "reconfigure": {
@@ -250,7 +252,8 @@
       "invalid_fan_schedule": "Use integer fan settings within the allowed range; start must be before end.",
       "invalid_heated_area": "Enter a heated area from 1 to 100,000 m².",
       "invalid_quiet": "Choose a dedicated switch or an advertised mode.",
-      "stop_requires_start": "Switching off requires heating start. Otherwise a room could stay cold."
+      "stop_requires_start": "Switching off requires heating start. Otherwise a room could stay cold.",
+      "invalid_fan_feedback": "Select an existing sensor that is not already a room, outdoor or ventilation input."
     },
     "abort": {
       "duplicate_climate": "An indoor unit was assigned to another ClimatIQ entry during setup. Start setup again.",

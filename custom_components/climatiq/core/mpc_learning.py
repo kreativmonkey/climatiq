@@ -373,6 +373,9 @@ def _snapshot(frame):
         head, head_ts = u.get("head_c"), u.get("head_ts")
         if _number(head, -20, 60) and _number(head_ts, 0, ts):
             units[-1].update(head_c=head, head_ts=head_ts)
+        # Optional fan feedback evidence for device_response, likewise unread.
+        if type(u.get("fan_active")) is bool:
+            units[-1]["fan_active"] = u["fan_active"]
     return dict(
         ts=ts,
         outdoor_c=frame["outdoor_c"],

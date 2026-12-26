@@ -259,8 +259,15 @@ def step(
     quiet=False,
     window=True,
     manual=False,
+    delivered=None,
 ):
     """Advance a running trial. Returns "probe", "return" or None for the caller.
+
+    ``delivered``: usable fan feedback says the commanded level runs (True),
+    does not (False), or cannot tell (None). Only judged readings during the
+    probe count. If most of them say the probe level was not delivered, the
+    trial ends as ``not_delivered`` and teaches no effect. Without any
+    judgement the trial is exactly as without feedback.
 
     ``manual``: the controller paused this unit after a change it did not make.
     It ends a baseline. Once the fan is raised only a third fan level counts as
@@ -336,11 +343,20 @@ def step(
         else:
             return "probe"
         return None
+    if delivered is not None:
+        yes, no = trial.get("delivery", [0, 0])
+        trial["delivery"] = [yes + (delivered is True), no + (delivered is False)]
     if now_ts - trial["probe_at"] >= PROBE_S - BASELINE_S:
         # The compressor has settled: compare the last quarter with the baseline.
         _sample(trial, "probe_w", power)
     if now_ts - trial["probe_at"] < PROBE_S:
         return None
+    delivery = trial.get("delivery")
+    if delivery and delivery[1] > delivery[0]:
+        # The fan never ran at the probe level: no evidence of "no effect".
+        _finish(dev, "not_delivered", "fan_feedback", now_ts, delivery=delivery)
+        dev["trial"] = {**trial, "phase": "returning", "returned": now_ts}
+        return "return"
     counterfactual, bias = trial.get("counterfactual_c"), trial.get("bias_k")
     if counterfactual is None or bias is None:
         return abort(state, entity, "no_counterfactual", now_ts)
@@ -360,6 +376,7 @@ def step(
         power_w=watts,
         head_offset_k=offset,
         fan=high,
+        **({"delivered": True} if delivery else {}),
     )
     dev["trial"] = {**trial, "phase": "returning", "returned": now_ts}
     return "return"

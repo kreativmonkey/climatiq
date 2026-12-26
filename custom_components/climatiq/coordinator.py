@@ -1189,6 +1189,14 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     result["mpc_decision"] = self.native.mpc.diagnostics
                     if unit["climate"] in plans:
                         result["mpc_plan"] = plans[unit["climate"]]
+                    if unit.get("fan_feedback"):
+                        result["fan_feedback"] = {
+                            "entity": unit["fan_feedback"],
+                            **self.native.mpc.feedback.get(
+                                unit["climate"],
+                                {"status": "collecting", "reason": "no_reading"},
+                            ),
+                        }
             for room, unit, profile in zip(
                 results, config["units"], profiles, strict=True
             ):
