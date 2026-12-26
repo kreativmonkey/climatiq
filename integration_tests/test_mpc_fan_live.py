@@ -126,10 +126,12 @@ async def test_quiet_block_prevents_trial_and_raise(hass, fan_plant, freezer):
     mpc.fan_response = {}
     now = dt_util.utcnow()
     profile = {"mode": "heat", "setpoint_c": 22}
-    # Without a proven effect a raise is never a planner option.
-    assert _fan_choices(native, 0, profile, unit, now) == {}
+    # Without a proven effect only the conventional assist is offered.
+    assert _fan_choices(native, 0, profile, unit, now) == {40: "40%"}
+    assert "fan_proven" not in unit
     mpc.fan_response = proven()
     assert _fan_choices(native, 0, profile, unit, now) == {40: "40%"}
+    assert unit["fan_proven"] == [40]
     assert mpc.fan_trial_due(0, unit, now)["reason"] == "proven"
     (sensor,) = hass.data["climatiq"]
     sensor.comfort_records.append(
@@ -145,7 +147,7 @@ async def test_quiet_block_prevents_trial_and_raise(hass, fan_plant, freezer):
 
 @pytest.mark.parametrize("fan_plant", [TRIAL], indirect=True)
 @pytest.mark.parametrize(
-    "veto", ["window", "noise", "draft", "defrost", "ceiling", "floor", "unproven"]
+    "veto", ["window", "noise", "draft", "defrost", "ceiling", "floor"]
 )
 async def test_mpc_fan_raise_vetoes(hass, fan_plant, freezer, veto):
     from custom_components.climatiq.mpc import _fan_choices
@@ -171,8 +173,6 @@ async def test_mpc_fan_raise_vetoes(hass, fan_plant, freezer, veto):
         )
     if veto == "defrost":
         fan.inhibited = True
-    if veto == "unproven":
-        native.mpc.fan_response = proven(n=2)
     config = {**fan.config}
     if veto == "window":
         config["fan_end_hour"] = 1
@@ -292,3 +292,210 @@ async def test_unproven_fan_results_plan_identically(hass, fan_plant, freezer):
             meters(hass)
             await observe(hass, entry, freezer, 240, room)
     assert any(plan for _, plan in compared)
+
+
+async def to_probe(hass, entry, freezer, writes):
+    """Run until the trial writes its probe. Returns the write count before."""
+    mpc = entry.runtime_data.native.mpc
+    meters(hass)
+    hass.states.async_set(ROOM, "22.0", ROOM_ATTRS)
+    await refresh(hass, entry)
+    started = None
+    for _ in range(30):
+        meters(hass)
+        await observe(hass, entry, freezer, 120, "22.0")
+        if fr.locked(mpc.fan_response, CLIMATE) and started is None:
+            started = len(writes)
+        if writes[-1:] == [UP]:
+            return started
+    raise AssertionError("no probe")
+
+
+async def probing(hass, entry, freezer, writes):
+    started = await to_probe(hass, entry, freezer, writes)
+    await echo(hass, entry, "40%")
+    meters(hass)
+    await observe(hass, entry, freezer, 60, "22.0")
+    assert fr.phase(entry.runtime_data.native.mpc.fan_response, CLIMATE) == "probe"
+    return started
+
+
+@pytest.mark.parametrize("fan_plant", [TRIAL], indirect=True)
+async def test_correction_mid_probe_returns_fan_first(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    started = await probing(hass, entry, freezer, writes)
+    # Past the shared change interval of the probe write, still mid-probe.
+    for _ in range(4):
+        meters(hass)
+        await observe(hass, entry, freezer, 240, "22.0")
+    assert fr.phase(entry.runtime_data.native.mpc.fan_response, CLIMATE) == "probe"
+    with (
+        patch(
+            "custom_components.climatiq.native.control",
+            return_value={"index": 0, "from_c": 22, "to_c": 22.5},
+        ),
+        patch("custom_components.climatiq.native._safe_step", return_value=True),
+    ):
+        meters(hass)
+        await observe(hass, entry, freezer, 60, "22.0")
+        # The raised fan goes back before any setpoint correction.
+        assert writes[started:] == [UP, DOWN]
+        mpc = entry.runtime_data.native.mpc
+        assert mpc.fan_response[CLIMATE]["last"]["reason"] == "correction"
+        await echo(hass, entry, "20%")
+        meters(hass)
+        await observe(hass, entry, freezer, 60, "22.0")
+    assert not fr.locked(mpc.fan_response, CLIMATE)
+    assert all(w[0] != "set_fan_mode" for w in writes[started + 2 :])
+
+
+@pytest.mark.parametrize("fan_plant", [TRIAL], indirect=True)
+async def test_restart_after_probe_written_returns_fan(hass, fan_plant, freezer):
+    from copy import deepcopy
+
+    entry, writes, _, _ = fan_plant
+    mpc = entry.runtime_data.native.mpc
+    meters(hass)
+    hass.states.async_set(ROOM, "22.0", ROOM_ATTRS)
+    await refresh(hass, entry)
+    baseline = None
+    for _ in range(30):
+        meters(hass)
+        await observe(hass, entry, freezer, 120, "22.0")
+        stored = await mpc.store.async_load()
+        if baseline is None and fr.phase(stored.get("fan_response", {}), CLIMATE):
+            baseline = deepcopy(stored)
+        if writes[-1:] == [UP]:
+            break
+    assert fr.phase(baseline["fan_response"], CLIMATE) == "baseline"
+    # Every phase change is saved before the write.
+    stored = await mpc.store.async_load()
+    assert fr.phase(stored["fan_response"], CLIMATE) == "probe_pending"
+    await echo(hass, entry, "40%")
+    # Lose the later phases, as if Home Assistant stopped before saving them.
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await mpc.store.async_save(baseline)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    count = len(writes)
+    meters(hass)
+    await observe(hass, entry, freezer, 60, "22.0")
+    assert writes[count:] == [DOWN]
+    mpc = entry.runtime_data.native.mpc
+    assert mpc.fan_response[CLIMATE]["last"]["reason"] == "restart"
+
+
+@pytest.mark.parametrize("fan_plant", [TRIAL], indirect=True)
+async def test_unconfirmed_probe_ends_trial_without_return(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    started = await to_probe(hass, entry, freezer, writes)
+    for _ in range(4):
+        meters(hass)
+        await observe(hass, entry, freezer, 120, "22.0")
+    mpc = entry.runtime_data.native.mpc
+    assert writes[started:] == [UP]
+    assert not fr.locked(mpc.fan_response, CLIMATE)
+    assert mpc.fan_response[CLIMATE]["last"]["reason"] == "unconfirmed"
+
+
+@pytest.mark.parametrize("fan_plant", [TRIAL], indirect=True)
+async def test_unconfirmed_return_is_retried_until_confirmed(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    started = await probing(hass, entry, freezer, writes)
+    mpc = entry.runtime_data.native.mpc
+    for _ in range(20):
+        meters(hass)
+        await observe(hass, entry, freezer, 120, "22.1")
+        if writes[-1:] == [DOWN]:
+            break
+    assert writes[started:] == [UP, DOWN]
+    # No echo: the readback expires and the unit pauses, but the trial keeps
+    # owning the hand-back and writes it again once control resumes.
+    for _ in range(20):
+        meters(hass)
+        await observe(hass, entry, freezer, 240, "22.1")
+        assert fr.phase(mpc.fan_response, CLIMATE) == "returning"
+        if writes[started:].count(DOWN) == 2:
+            break
+    assert writes[started:].count(DOWN) == 2
+    await echo(hass, entry, "20%")
+    meters(hass)
+    await observe(hass, entry, freezer, 60, "22.1")
+    assert not fr.locked(mpc.fan_response, CLIMATE)
+
+
+@pytest.mark.parametrize("fan_plant", [TRIAL], indirect=True)
+async def test_unit_switched_off_mid_trial_waits_to_return(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    started = await probing(hass, entry, freezer, writes)
+    native = entry.runtime_data.native
+    state = hass.states.get(CLIMATE)
+    hass.states.async_set(CLIMATE, "off", dict(state.attributes))
+    await hass.async_block_till_done()
+    for _ in range(3):
+        meters(hass)
+        await observe(hass, entry, freezer, 120, "22.0")
+    assert writes[started:] == [UP]
+    assert fr.phase(native.mpc.fan_response, CLIMATE) == "returning"
+    assert native.mpc.fan_response[CLIMATE]["last"]["reason"] == "off"
+    # Back in heat and released by the user: the fan returns.
+    hass.states.async_set(CLIMATE, "heat", dict(state.attributes))
+    await hass.async_block_till_done()
+    native.data["paused"].pop(CLIMATE, None)
+    native.data.get("held", {}).pop(CLIMATE, None)
+    for _ in range(3):
+        meters(hass)
+        await observe(hass, entry, freezer, 120, "22.0")
+        if writes[-1:] == [DOWN]:
+            break
+    assert writes[started:] == [UP, DOWN]
+
+
+CHAIN = {
+    **TRIAL,
+    "config": {**TRIAL["config"], "fan_max_percent": 60, "fan_exploration": False},
+}
+
+
+@pytest.mark.parametrize("fan_plant", [CHAIN], indirect=True)
+async def test_chained_planned_raises_return_to_users_level(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    native = entry.runtime_data.native
+    meters(hass)
+    hass.states.async_set(ROOM, "21.6", ROOM_ATTRS)
+    await refresh(hass, entry)
+    fan = native.fan
+    for before, level in (("20%", "40%"), ("40%", "60%")):
+        step = {"action": "mpc", "before": before, "room_c": 21.6}
+        await fan._issue(CLIMATE, level, step, dt_util.utcnow(), native.snapshot())
+        assert writes[-1] == ("set_fan_mode", {"entity_id": CLIMATE, "fan_mode": level})
+        await echo(hass, entry, level)
+        assert native.data["fan_owned"]["before"] == "20%"
+    # A planned level blocks trials, then noise feedback returns to 20 %.
+    (sensor,) = hass.data["climatiq"]
+    sensor.comfort_records.append(
+        {"climate": CLIMATE, "feedback": "too_loud", "at": dt_util.utcnow().isoformat()}
+    )
+    meters(hass)
+    await observe(hass, entry, freezer, 60, "21.6")
+    assert writes[-1] == DOWN
+    await echo(hass, entry, "20%")
+    assert not native.data.get("fan_owned")
+    assert CLIMATE not in native.data["paused"]
+
+
+@pytest.mark.parametrize(
+    "fan_plant", [{**RAISED, "config": {**TRIAL["config"]}}], indirect=True
+)
+async def test_planned_level_blocks_trials(hass, fan_plant, freezer):
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    hass.states.async_set(ROOM, "22.0", ROOM_ATTRS)
+    await refresh(hass, entry)
+    native = entry.runtime_data.native
+    own(native, "mpc", age=60)
+    unit = {**native.mpc.reference_frame["units"][0], "locked": False}
+    assert native.mpc.fan_trial_due(0, unit, dt_util.utcnow()) == {
+        "due": False,
+        "reason": "planned_level",
+    }

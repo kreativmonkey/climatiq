@@ -285,8 +285,18 @@ def _advance(path, move, predict, state, slot, export, terminal, secondary=0):
         score += 0.04 * abs(delta)
         if u["mode"] == "heat" and not u.get("quiet"):
             score += STEP_HOURS * 0.18 * (u["fan"] / 100) ** 2
+        # Quarters since this unit's fan level changed, for effects measured
+        # over a limited duration. Unknown unless the plan or caller set it.
+        if i == index and "fan" in change:
+            quarters = 1
+        elif u.get("fan_quarters") is not None:
+            quarters = u["fan_quarters"] + 1
+        else:
+            quarters = None
         # No forecast of the next ventilation stage. Use the measured impulse once.
-        units.append({**u, "room_c": t, "trend": delta, "air_k_h": 0})
+        units.append(
+            {**u, "room_c": t, "trend": delta, "air_k_h": 0, "fan_quarters": quarters}
+        )
 
     return _Path(
         cold_slots=tuple(cold_slots),

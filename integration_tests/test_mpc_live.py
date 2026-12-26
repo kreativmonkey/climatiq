@@ -899,8 +899,106 @@ ASSIST = {"config": CONFIG, "attrs": {"temperature": 22}}
 
 
 @pytest.mark.parametrize("fan_plant", [ASSIST], indirect=True)
-@pytest.mark.parametrize("outcome", ["proven", "useless"])
+@pytest.mark.parametrize("outcome", ["target", "timeout", "useless"])
 async def test_mpc_compares_fan_and_setpoint(hass, fan_plant, freezer, outcome):
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    hass.states.async_set(ROOM, "21.65", ROOM_ATTRS)
+    await refresh(hass, entry)
+
+    def predict(state, current, actions):
+        u = actions[0]
+        raised = u["fan"] == 40
+        boost = u["setpoint_c"] > 22
+        gain = 0.36 if raised and outcome != "useless" else 0.21 if boost else 0
+        return {
+            "rooms_c": [min(22.1, u["room_c"] + gain)],
+            "power_w": 390 + boost * 250 + raised * 30,
+            "confidence": 0.95,
+        }
+
+    with patch(
+        "custom_components.climatiq.core.mpc_learning.predict", side_effect=predict
+    ):
+        await observe(hass, entry, freezer, 154, "21.66")
+    native = entry.runtime_data.native
+    options = native.mpc.reference_frame["units"][0]["options"]
+    assert {"fan": 40} in options and {"setpoint_c": 22.5} in options
+    if outcome == "useless":
+        assert writes == [
+            ("set_temperature", {"entity_id": CLIMATE, "temperature": 22.5})
+        ]
+        return
+    assert writes == [UP]
+    await echo(hass, entry, "40%")
+    assert (await native.store.async_load())["fan_owned"]["mpc_target_c"] == 22
+    await observe(hass, entry, freezer, 164, "21.82")
+    assert writes == [UP]
+    if outcome == "target":
+        await observe(hass, entry, freezer, 119, "22.01")
+    else:
+        for seconds in (244, 247, 251):
+            meters(hass)
+            await observe(hass, entry, freezer, seconds, "21.92")
+    assert writes == [UP, DOWN]
+
+
+@pytest.mark.parametrize("fan_plant", [ASSIST], indirect=True)
+@pytest.mark.parametrize(
+    "veto",
+    [
+        "window",
+        "noise",
+        "draft",
+        "defrost",
+        "negative",
+        "negative_old_meter",
+        "ceiling",
+        "floor",
+    ],
+)
+async def test_mpc_fan_vetoes(hass, fan_plant, freezer, veto):
+    from custom_components.climatiq.mpc import _fan_choices
+
+    entry, _, _, _ = fan_plant
+    meters(hass)
+    await refresh(hass, entry)
+    native = entry.runtime_data.native
+    fan = native.fan
+    unit = {**native.mpc.reference_frame["units"][0], "room_c": 21.8}
+    now = dt_util.utcnow()
+    profile = {"mode": "heat", "setpoint_c": 22}
+    assert _fan_choices(native, 0, profile, unit, now) == {40: "40%"}
+    if veto in ("noise", "draft"):
+        (sensor,) = hass.data["climatiq"]
+        sensor.comfort_records.append(
+            {
+                "climate": CLIMATE,
+                "feedback": "too_loud" if veto == "noise" else "draft",
+                "at": now.isoformat(),
+            }
+        )
+    if veto == "defrost":
+        fan.inhibited = True
+    if veto.startswith("negative"):
+        key = fan._trial_key(CLIMATE, "20%", "40%", profile)
+        fan.ledger["evidence"][key] = {"result": "negative", "attempts": 1}
+        if veto == "negative_old_meter":
+            fan.watts = None
+    config = {**fan.config}
+    if veto == "window":
+        config["fan_end_hour"] = 1
+    if veto == "floor":
+        config["fan_min_percent"] = 40
+    if veto == "ceiling":
+        config["fan_max_percent"] = 20
+    with patch.object(fan, "config", config):
+        assert not _fan_choices(native, 0, profile, unit, now)
+
+
+@pytest.mark.parametrize("fan_plant", [ASSIST], indirect=True)
+@pytest.mark.parametrize("outcome", ["proven", "useless"])
+async def test_mpc_compares_proven_fan_and_setpoint(hass, fan_plant, freezer, outcome):
     """A proven fan level competes with the setpoint and stays until MPC lowers it."""
     entry, writes, _, _ = fan_plant
     meters(hass)

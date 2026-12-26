@@ -12,7 +12,7 @@ from homeassistant.util import dt as dt_util
 from . import DOMAIN, cadence, fan_trials, quiet
 from .api import BackendError, fan_plan, supports_report_interval, without_cadence
 from .comfort import timestamp
-from .fan_levels import next_level, quiet_feedback
+from .fan_levels import _percent, next_level, quiet_feedback
 
 _LOGGER = logging.getLogger(__name__)
 DURATION = timedelta(minutes=15)
@@ -196,6 +196,25 @@ class FanControl:
             self._quiet(entity, now),
         )
 
+    def _returnable(self, entity, target, current):
+        """Hand back to an adjacent lower level, or to any lower explicit level
+        after chained planned raises."""
+        if self._next(entity, target) == current:
+            return True
+        owned = self.parent.data.get("fan_owned") or {}
+        low, high = _percent(target), _percent(current)
+        modes = _modes(self.parent.hass.states.get(entity)) or ()
+        return (
+            owned.get("entity") == entity
+            and owned.get("action") == "mpc"
+            and owned.get("before") == target
+            and low is not None
+            and high is not None
+            and low < high
+            and target in modes
+            and current in modes
+        )
+
     def _next(self, entity, current):
         unit = self.parent.units[self.parent.devices.index(entity)]
         if (
@@ -216,10 +235,11 @@ class FanControl:
         stamp = now.timestamp()
         self.stable.pop(entity, None)
         owned = data.get("fan_owned")
+        prior = owned
         if (
             owned
             and owned["entity"] == entity
-            and owned["action"] == "mpc"
+            and owned["action"] in MPC_ACTIONS
             and confirmed
             and pending
             and "fan" not in pending
@@ -284,6 +304,14 @@ class FanControl:
                 "settings": settings.copy(),
                 "at": stamp,
             }
+            if (
+                step["action"] == "mpc"
+                and prior
+                and prior["entity"] == entity
+                and prior["action"] == "mpc"
+            ):
+                # Chained planned raises hand back to the user's level.
+                data["fan_owned"]["before"] = prior["before"]
             _LOGGER.info(
                 "Fan %s confirmed on %s at %s", step["action"], entity, settings[2]
             )
@@ -379,7 +407,7 @@ class FanControl:
                     )
                 )
             )
-            or (returning and self._next(entity, target) != original)
+            or (returning and not self._returnable(entity, target, original))
         ):
             if step["action"] == "explore":
                 data["fan_learning"] = prior_ledger
@@ -549,7 +577,7 @@ class FanControl:
             parent._paused(entity)
             or entity in parent.restoring
             or parent.data["observed"].get(entity) != owned["settings"]
-            or self._next(entity, owned["before"]) != owned["settings"][2]
+            or not self._returnable(entity, owned["before"], owned["settings"][2])
         ):
             info["reason"] = "return_blocked"
             return False

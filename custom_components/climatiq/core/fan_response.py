@@ -26,6 +26,8 @@ FLAT_K = 0.05  # |trend| in K per quarter counts as roughly flat
 SPACING_S = 3 * 3600  # at most one trial start per three hours
 DAILY = 4  # and four per day
 OUTDOOR_BIN_K = 5  # weather bins, as for the legacy fan trials
+POWER_MIN_SAMPLES = 5  # meter readings per compared phase
+POWER_MAX_ERROR_SHARE = 0.1  # standard error of the difference vs. baseline power
 MAX_COUNT = 10**6
 
 
@@ -176,8 +178,8 @@ def start(state, entity, unit, *, to, outdoor, now_ts, others):
         "start": now_ts,
         "others": [list(o) for o in others],
         "power_valid": True,
-        "baseline_w": [0.0, 0],
-        "probe_w": [0.0, 0],
+        "baseline_w": [0.0, 0.0, 0],
+        "probe_w": [0.0, 0.0, 0],
     }
 
 
@@ -194,6 +196,7 @@ def _finish(dev, outcome, reason, now_ts, **extra):
 
 
 def abort(state, entity, reason, now_ts):
+    """End a trial without a result. A raised fan stays owned until it is back."""
     dev = _device(state, entity)
     if not dev or not dev["trial"]:
         return None
@@ -206,26 +209,43 @@ def abort(state, entity, reason, now_ts):
     return None
 
 
-def set_counterfactual(state, entity, room_c):
-    """The joint model's room at the probe end, had the fan stayed at the old level."""
-    dev = _device(state, entity)
-    if (
-        dev
-        and dev["trial"]
-        and dev["trial"]["phase"] == "probe"
-        and _number(room_c, -20, 60)
-    ):
-        dev["trial"]["counterfactual_c"] = room_c
-
-
-def needs_counterfactual(state, entity):
+def _prediction(state, entity, phase, key):
     dev = _device(state, entity)
     return bool(
         dev
         and dev["trial"]
-        and dev["trial"]["phase"] == "probe"
-        and "counterfactual_c" not in dev["trial"]
+        and dev["trial"]["phase"] == phase
+        and key not in dev["trial"]
     )
+
+
+def needs_baseline_prediction(state, entity):
+    """The joint model's room one quarter after the baseline start is missing."""
+    return _prediction(state, entity, "baseline", "baseline_pred_c")
+
+
+def set_baseline_prediction(state, entity, room_c):
+    if needs_baseline_prediction(state, entity) and _number(room_c, -20, 60):
+        state[entity]["trial"]["baseline_pred_c"] = room_c
+
+
+def needs_counterfactual(state, entity):
+    return _prediction(state, entity, "probe", "counterfactual_c")
+
+
+def set_counterfactual(state, entity, room_c):
+    """The joint model's room at the probe end, had the fan stayed at the old level."""
+    if needs_counterfactual(state, entity) and _number(room_c, -20, 60):
+        state[entity]["trial"]["counterfactual_c"] = room_c
+
+
+def phase(state, entity):
+    dev = _device(state, entity)
+    return dev["trial"]["phase"] if dev and dev["trial"] else None
+
+
+def _known(fan):
+    return type(fan) in (int, float) and fan > 0
 
 
 def step(
@@ -240,24 +260,46 @@ def step(
     window=True,
     manual=False,
 ):
-    """Advance a running trial. Returns "probe", "return" or None for the caller."""
+    """Advance a running trial. Returns "probe", "return" or None for the caller.
+
+    ``manual``: the controller paused this unit after a change it did not make.
+    It ends a baseline. Once the fan is raised only a third fan level counts as
+    a manual change: a pause, an unknown reading or a switched-off unit leave
+    the trial waiting to return the fan, however long that takes.
+    """
     dev = _device(state, entity)
     if not dev or not dev["trial"]:
         return None
     trial = dev["trial"]
-    phase = trial["phase"]
-    if phase == "returning":
-        if unit["fan"] == trial["from"] or now_ts - trial["returned"] >= CONFIRM_S:
+    current, low, high = unit["fan"], trial["from"], trial["to"]
+    stage = trial["phase"]
+    if stage in ("probe_pending", "probe", "returning"):
+        if current == low and stage != "probe_pending":
+            # Back at the original level, by us or anyone else.
+            if stage == "probe":
+                _finish(dev, "aborted", "interrupted", now_ts)
             dev["trial"] = None
             return None
-        # Repeat until the echo arrives; the single writer drops duplicates.
-        return "return"
-    level = trial["to"] if phase == "probe" else trial["from"]
+        if _known(current) and current not in (low, high):
+            return (
+                abort(state, entity, "manual", now_ts)
+                if stage != "returning"
+                else _drop(dev)
+            )
+        if stage == "returning":
+            return "return" if unit["mode"] == "heat" else None
+    elif current == high:
+        # A raised fan in the baseline: a probe written before a restart.
+        return abort_raised(state, entity, "restart", now_ts)
+    elif manual or (_known(current) and current != low):
+        return abort(state, entity, "manual", now_ts)
+    elif not _known(current):
+        return abort(state, entity, "unavailable", now_ts)
     reason = (
-        "manual"
-        if manual or (phase != "probe_pending" and unit["fan"] != level)
+        "off"
+        if unit["mode"] != "heat"
         else "setpoint"
-        if unit["mode"] != "heat" or unit["setpoint_c"] != trial["setpoint_c"]
+        if unit["setpoint_c"] != trial["setpoint_c"]
         else "band"
         if not unit["min_c"] <= unit["room_c"] <= unit["max_c"]
         else "quiet"
@@ -267,37 +309,45 @@ def step(
         else None
     )
     if reason:
-        return abort(state, entity, reason, now_ts)
+        action = abort(state, entity, reason, now_ts)
+        return action if unit["mode"] == "heat" else None
     if [list(o) for o in others] != trial["others"]:
         trial["power_valid"] = False
-    if phase == "baseline":
+    if stage == "baseline":
         _sample(trial, "baseline_w", power)
         if now_ts - trial["start"] >= BASELINE_S:
+            predicted = trial.get("baseline_pred_c")
+            trial["bias_k"] = (
+                unit["room_c"] - predicted if predicted is not None else None
+            )
             trial.update(phase="probe_pending", requested=now_ts)
             return "probe"
         return None
-    if phase == "probe_pending":
-        if unit["fan"] == trial["to"]:
+    if stage == "probe_pending":
+        if current == high:
             trial.update(phase="probe", probe_at=now_ts, probe_room=unit["room_c"])
-            _sample(trial, "probe_w", power)
         elif now_ts - trial["requested"] >= CONFIRM_S:
+            if current == low:
+                # The unit never took the probe: nothing to hand back.
+                _finish(dev, "aborted", "unconfirmed", now_ts)
+                dev["trial"] = None
+                return None
             return abort(state, entity, "unconfirmed", now_ts)
         else:
             return "probe"
         return None
-    _sample(trial, "probe_w", power)
+    if now_ts - trial["probe_at"] >= PROBE_S - BASELINE_S:
+        # The compressor has settled: compare the last quarter with the baseline.
+        _sample(trial, "probe_w", power)
     if now_ts - trial["probe_at"] < PROBE_S:
         return None
-    counterfactual = trial.get("counterfactual_c")
-    if counterfactual is None:
+    counterfactual, bias = trial.get("counterfactual_c"), trial.get("bias_k")
+    if counterfactual is None or bias is None:
         return abort(state, entity, "no_counterfactual", now_ts)
-    rate = (unit["room_c"] - counterfactual) / (PROBE_S / 900)
-    base, probe = trial["baseline_w"], trial["probe_w"]
-    watts = (
-        round(probe[0] / probe[1] - base[0] / base[1], 1)
-        if trial["power_valid"] and base[1] and probe[1]
-        else None
-    )
+    # Remove the model's own error, measured over the baseline quarter.
+    quarters = PROBE_S / 900
+    rate = (unit["room_c"] - counterfactual) / quarters - bias
+    watts = _power(trial)
     head = unit.get("head_c")
     offset = round(head - unit["room_c"], 3) if _number(head, -20, 60) else None
     _record(dev, trial, rate, watts)
@@ -309,18 +359,50 @@ def step(
         rate_k=rate,
         power_w=watts,
         head_offset_k=offset,
-        fan=trial["to"],
+        fan=high,
     )
     dev["trial"] = {**trial, "phase": "returning", "returned": now_ts}
     return "return"
 
 
+def abort_raised(state, entity, reason, now_ts):
+    dev = state[entity]
+    _finish(dev, "aborted", reason, now_ts)
+    dev["trial"] = {**dev["trial"], "phase": "returning", "returned": now_ts}
+    return "return"
+
+
+def _drop(dev):
+    """A manual fan level after the trial ended: the user owns the fan now."""
+    dev["trial"] = None
+    return None
+
+
 def _sample(trial, key, power):
     if _number(power, 0, 50000):
-        total, count = trial[key]
-        trial[key] = [total + power, count + 1]
+        total, squares, count = trial[key]
+        trial[key] = [total + power, squares + power * power, count + 1]
     else:
         trial["power_valid"] = False
+
+
+def _power(trial):
+    """Mean power difference, or None when it is not precise enough to count."""
+    if not trial["power_valid"]:
+        return None
+    stats = []
+    for key in ("baseline_w", "probe_w"):
+        total, squares, count = trial[key]
+        if count < POWER_MIN_SAMPLES:
+            return None
+        mean = total / count
+        variance = max(0.0, squares / count - mean * mean) * count / (count - 1)
+        stats.append((mean, variance / count))
+    (base, base_var), (probe, probe_var) = stats
+    error = (base_var + probe_var) ** 0.5
+    if error > POWER_MAX_ERROR_SHARE * max(base, 1.0):
+        return None
+    return round(probe - base, 1)
 
 
 def _record(dev, trial, rate, watts):
@@ -335,33 +417,32 @@ def _record(dev, trial, rate, watts):
 
 
 def effect(state, entity, low, high, outdoor):
-    """Proven effect of raising ``low`` to ``high`` in this weather, else None."""
+    """Proven effect of raising ``low`` to ``high`` in this weather, else None.
+
+    Both the room and the power effect must be proven: consumption is always
+    part of the decision, so an unmeasured cost never counts as free.
+    """
     dev = _device(state, entity)
     if not dev or not _number(outdoor, -60, 60):
         return None
     record = dev["results"].get(_pair(low, high), {}).get(_bin(outdoor))
-    if not record or record[0] < MIN_RESULTS:
+    if not record or record[0] < MIN_RESULTS or record[2] < MIN_RESULTS:
         return None
-    return {
-        "n": record[0],
-        "rate_k": record[1],
-        "power_w": record[3] if record[2] >= MIN_RESULTS else None,
-    }
+    return {"n": record[0], "rate_k": record[1], "power_w": record[3]}
 
 
 def _relative(state, entity, ladder, outdoor, level):
     """Effect of ``level`` relative to the lowest level of its proven chain."""
     if level not in ladder:
         return None
-    i = ladder.index(level)
     rate = watts = 0.0
-    j = i
+    j = ladder.index(level)
     while j > 0:
         proven = effect(state, entity, ladder[j - 1], ladder[j], outdoor)
         if not proven:
             break
         rate += proven["rate_k"]
-        watts += proven["power_w"] or 0.0
+        watts += proven["power_w"]
         j -= 1
     return ladder[j], rate, watts
 
@@ -372,10 +453,12 @@ def wrap(state, predict, ladders):
     ``ladders``: ``{entity: [fan levels in percent, ascending]}``. Returns
     ``predict`` itself while no device has any proven level pair, so plans
     stay identical. Otherwise a unit whose planned fan has a proven chain is
-    forecast at the chain's lowest level plus the measured effects.
+    forecast at the chain's lowest level plus the measured power effect. The
+    measured room effect applies only for as long as it was measured: the
+    probe's quarters after a raise (``fan_quarters`` in the frame).
     """
     proven = any(
-        record[0] >= MIN_RESULTS
+        record[0] >= MIN_RESULTS and record[2] >= MIN_RESULTS
         for entity in ladders
         if (dev := _device(state, entity))
         for bins in dev["results"].values()
@@ -383,6 +466,7 @@ def wrap(state, predict, ladders):
     )
     if not proven:
         return predict
+    measured = PROBE_S // 900
 
     def predictor(model, frame, actions):
         outdoor = frame.get("outdoor_c")
@@ -397,6 +481,9 @@ def wrap(state, predict, ladders):
             if not chain or chain[0] == a["fan"]:
                 continue
             reference, rate, watts = chain
+            age = 0 if a["fan"] != u["fan"] else u.get("fan_quarters")
+            if age is None or age >= measured:
+                rate = 0.0
             changes[i] = (rate, watts)
             planned[i] = {**a, "fan": reference}
             if u["fan"]:

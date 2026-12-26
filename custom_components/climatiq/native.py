@@ -1663,7 +1663,14 @@ class NativeControl:
                     # MPC schedules its own fan trials; no legacy exploration.
                     return
                 entity = self.devices[index]
-                if waiting or self._paused(entity) or not self._fresh(index):
+                # A fan hand-back is not a new change: like the legacy return
+                # it ignores the shared interval, but never a pause.
+                handback = self.mpc.fan_action == "return"
+                if (
+                    (waiting and not (handback and not self.data["pending"]))
+                    or self._paused(entity)
+                    or not self._fresh(index)
+                ):
                     return
                 if "quiet" in change:
                     await self.fan.issue_quiet(
@@ -1678,8 +1685,18 @@ class NativeControl:
                 if label is not None:
                     before = self.data["observed"][entity][2]
                     raising = self.fan._next(entity, before) == label
-                    # A trial probe, a trial hand-back, or a planned level.
-                    action = self.mpc.fan_action or ("mpc" if raising else "quieter")
+                    proven = self.mpc.reference_frame["units"][index].get(
+                        "fan_proven", ()
+                    )
+                    # A trial probe or hand-back, a proven planned level, or
+                    # the conventional assist for a level without evidence.
+                    action = self.mpc.fan_action or (
+                        "quieter"
+                        if not raising
+                        else "mpc"
+                        if change["fan"] in proven
+                        else "assist"
+                    )
                     owned = self.data.get("fan_owned") or {}
                     if action == "return" and (
                         owned.get("entity") != entity or owned.get("before") != label
@@ -1694,6 +1711,10 @@ class NativeControl:
                             "room_c": profiles[index]["samples"][-1][1],
                         }
                     )
+                    if action == "assist":
+                        step["mpc_target_c"] = self.mpc.reference_frame["units"][index][
+                            "target_c"
+                        ]
                     await self.fan._issue(entity, label, step, now, snapshot)
                     return
                 command = {

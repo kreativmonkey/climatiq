@@ -12,7 +12,7 @@ from statistics import mean
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from . import DOMAIN, cadence, mpc_forecast, quiet
+from . import DOMAIN, cadence, fan_trials, mpc_forecast, quiet
 from .comfort import BUCKET_HOURS
 from .core import (
     device_response,
@@ -90,7 +90,9 @@ def _level(label):
 
 
 def _fan_choices(native, i, p, u, now):
-    """Adjacent fan levels. Raising needs a proven effect from MPC trials."""
+    """Adjacent fan levels. A raise with a proven effect is a planned level;
+    otherwise the conventional assist applies, exactly as without fan learning.
+    """
     entity = u["entity"]
     fan = native.fan
     if (
@@ -104,12 +106,13 @@ def _fan_choices(native, i, p, u, now):
     choices = {}
     mpc = getattr(native, "mpc", None)
     target = fan._next(entity, current)
+    eligible = fan._eligible(i, p, now) in ("stabilizing", "observing")
     if (
         target
         and _level(target)
         and _level(current)
         and mpc is not None
-        and fan._eligible(i, p, now) in ("stabilizing", "observing")
+        and eligible
         and fan_response.effect(
             mpc.fan_response,
             entity,
@@ -119,6 +122,17 @@ def _fan_choices(native, i, p, u, now):
         )
     ):
         choices[_level(target)] = target
+        u["fan_proven"] = [_level(target)]
+    elif u["room_c"] < u["target_c"] and eligible:
+        last = native.data.get("fan_assists", {}).get(entity, {})
+        if target and _level(target) and now.timestamp() >= last.get("retry_at", 0):
+            key = fan._trial_key(entity, current, target, p)
+            # Trial metering expires after 75 s, earlier than the MPC meter.
+            # Still honor negative evidence throughout the five-minute window.
+            if key is None and fan.outdoor is not None:
+                key = f"{entity}:{current}>{target}:{int(fan.outdoor // 5)}:{p['setpoint_c']:g}"
+            if fan_trials.status(fan.ledger, key)["last_result"] != "negative":
+                choices[_level(target)] = target
     owned = native.data.get("fan_owned") or {}
     # A planned level stays until the planner lowers it again.
     planned = owned.get("entity") == entity and owned.get("action") == "mpc"
@@ -325,6 +339,7 @@ class PredictiveControl:
         # Learned fan effects and running MPC fan trials, per head.
         self.fan_response = {}
         self.fan_action = None
+        self.fan_dirty = False
         self.profile_seeded_quarters = 0
         self._profile_lock = asyncio.Lock()
         self.responses = {}
@@ -745,6 +760,10 @@ class PredictiveControl:
             or not native._fresh(i)
         ):
             return {"due": False, "reason": "unavailable"}
+        owned = native.data.get("fan_owned")
+        if owned and owned.get("action") == "mpc":
+            # One owned fan per system: never trade a planned level for a trial.
+            return {"due": False, "reason": "planned_level"}
         current = native.data["observed"][entity][2]
         upper = fan._next(entity, current)
         return fan_response.due(
@@ -758,13 +777,13 @@ class PredictiveControl:
             quiet=fan._quiet(entity, now, trial=True),
         )
 
-    def _counterfactual(self, frame, i, level):
-        """Room after two quarters had the trial unit kept its old fan level."""
+    def _counterfactual(self, frame, i, level, quarters=fan_response.PROBE_S // 900):
+        """Room after some quarters had the trial unit kept its old fan level."""
         predict = device_response.wrap(self.device_response, mpc_learning.predict)
         units = [dict(u) for u in frame["units"]]
         units[i]["fan"] = level
         current = {**frame, "units": units}
-        for _ in range(fan_response.PROBE_S // 900):
+        for _ in range(quarters):
             result = predict(self.model, current, current["units"])
             if not result:
                 return None
@@ -799,6 +818,7 @@ class PredictiveControl:
             entity = u["entity"]
             if not fan_response.locked(state, entity):
                 continue
+            before = fan_response.phase(state, entity)
             if command and command["index"] == i:
                 # A conventional correction takes this unit back.
                 action = fan_response.abort(state, entity, "correction", ts)
@@ -833,11 +853,16 @@ class PredictiveControl:
                 fan_response.set_counterfactual(
                     state, entity, self._counterfactual(frame, i, trial["from"])
                 )
+            if fan_response.phase(state, entity) != before:
+                self.fan_dirty = True
             if trial:
                 u["locked"] = True
             if action == "return" and trial and u["fan"] == trial["from"]:
                 action = None
-            if action and trial and not busy:
+            # Handing a raised fan back outranks a correction, which follows
+            # in the next cycle. Only an outstanding write delays it.
+            blocked = native.data["pending"] if action == "return" else busy
+            if action and trial and not blocked:
                 level = trial["to"] if action == "probe" else trial["from"]
                 label = self._labels(entity).get(level)
                 if label:
@@ -862,9 +887,23 @@ class PredictiveControl:
                     now_ts=ts,
                     others=others(i),
                 )
+                # The model's own error over the baseline quarter, removed later.
+                fan_response.set_baseline_prediction(
+                    state, u["entity"], self._counterfactual(frame, i, due["from"], 1)
+                )
+                self.fan_dirty = True
                 u["locked"] = True
                 return None
         return None
+
+    def _fan_ages(self, frame):
+        """Quarters since the planner set each unit's current fan level."""
+        owned = self.native.data.get("fan_owned") or {}
+        for u in frame["units"]:
+            age = None
+            if owned.get("entity") == u["entity"] and owned.get("action") == "mpc":
+                age = max(0, int((frame["ts"] - owned["at"]) // 900))
+            u["fan_quarters"] = age
 
     def _fan_summary(self, frame, now):
         if self.native.fan.config.get("fan_control") is not True:
@@ -915,6 +954,11 @@ class PredictiveControl:
                 except Exception:
                     _LOGGER.debug("Skipping MPC fan trial", exc_info=True)
                     trial = None
+                self._fan_ages(frame)
+                if self.fan_dirty:
+                    # Every trial phase survives a restart.
+                    self.fan_dirty = False
+                    await self.save()
                 if not priority and frame["power_fresh"]:
                     for i, (p, u) in enumerate(zip(units, frame["units"], strict=True)):
                         labels[i] = _options(
