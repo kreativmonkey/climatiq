@@ -249,7 +249,7 @@ async def test_device_response_diagnostics_and_store_round_trip(
     assert broken.device_response == {} and broken.model == after.model
 
 
-def validated_response():
+def learned_response(kind="deadband"):
     import random
 
     from custom_components.climatiq.core import device_response as dr
@@ -257,20 +257,23 @@ def validated_response():
     from integration_tests.test_mpc_device_response import A, plant
 
     state = {}
-    plant(state, random.Random(7), 200)
+    plant(state, random.Random(7), 200, kind=kind)
     state = {CLIMATE: {**state[A], "source": ROOM}}
-    assert dr.status(state, CLIMATE) == "validated"
-    assert dr.residual(state, CLIMATE, 24.0, 22.1, 40) != 0
+    if kind == "deadband":
+        assert dr.status(state, CLIMATE) == "validated"
+        assert dr.residual(state, CLIMATE, 24.0, 22.1, 40) != 0
+    else:
+        assert dr.status(state, CLIMATE) in ("rejected", "unresolved")
     return state
 
 
 @pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
-async def test_validated_device_response_changes_no_control(hass, fan_plant, freezer):
-    """PR1 learns only. A validated state must leave plans and commands alone."""
+async def test_unvalidated_device_response_changes_no_control(hass, fan_plant, freezer):
+    """Learned offsets without a validated threshold leave plans and commands alone."""
     from custom_components.climatiq.mpc import PredictiveControl
 
     entry, writes, _, _ = fan_plant
-    learned = validated_response()
+    learned = learned_response("linear")
     original = PredictiveControl.decide
     compared = []
 
@@ -303,7 +306,86 @@ async def test_validated_device_response_changes_no_control(hass, fan_plant, fre
     assert writes == [DOWN]
     assert any(selection for selection, _, _ in compared)
     mpc = entry.runtime_data.native.mpc
+    assert mpc.diagnostics["device_response"][CLIMATE]["status"] == "rejected"
+    assert "response_targets" not in mpc.reference_frame["units"][0]
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+@pytest.mark.parametrize("offered", [True, False])
+async def test_adapter_accepts_only_offered_response_jumps(
+    hass, fan_plant, freezer, offered
+):
+    entry, writes, _, _ = fan_plant
+    mpc = entry.runtime_data.native.mpc
+    mpc.device_response = learned_response()
+    seen = []
+
+    def jump(model, frame, window, export, **kwargs):
+        unit = frame["units"][0]
+        targets = unit.get("response_targets", {})
+        seen.append(targets)
+        if offered:
+            target = targets["strong"]
+        else:
+            target = next(
+                v
+                for v in (27.5, 28.5, 29.5)
+                if {"setpoint_c": v} not in unit["options"]
+            )
+        return {
+            "index": 0,
+            "change": {"setpoint_c": target},
+            "power_w": [500] * 8,
+            "rooms_c": [[22.2]] * 8,
+            "steps": [],
+            "reason": "more_heat",
+            "confidence": 1,
+        }
+
+    with patch("custom_components.climatiq.core.mpc_policy.plan", side_effect=jump):
+        meters(hass)
+        hass.states.async_set(ROOM, "22.11", ROOM_ATTRS)
+        await refresh(hass, entry)
+        await observe(hass, entry, freezer, 240, "22.22")
+    targets = seen[-1]
+    assert set(targets) <= {"hold", "gentle", "strong"} and "strong" in targets
+    assert abs(targets["strong"] - 24) > 1
+    setpoints = [w for w in writes if w[0] == "set_temperature"]
+    if offered:
+        assert setpoints == [
+            (
+                "set_temperature",
+                {"entity_id": CLIMATE, "temperature": targets["strong"]},
+            )
+        ]
+        assert mpc.diagnostics["response_target"] == "strong"
+    else:
+        assert not setpoints
+        assert mpc.diagnostics["reason"] == "planner_error"
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_validated_response_reaches_plan_and_diagnostics(
+    hass, fan_plant, freezer
+):
+    entry, writes, _, _ = fan_plant
+    mpc = entry.runtime_data.native.mpc
+    mpc.device_response = learned_response()
+    meters(hass)
+    hass.states.async_set(ROOM, "22.11", ROOM_ATTRS)
+    await refresh(hass, entry)
+    await observe(hass, entry, freezer, 240, "22.22")
+    assert mpc.diagnostics["status"] == "active"
     assert mpc.diagnostics["device_response"][CLIMATE]["status"] == "validated"
+    # The day plan still completes: a learned slope is never extrapolated.
+    assert mpc.diagnostics["horizon_hours"] == 24
+    assert "horizon_fallback" not in mpc.diagnostics
+    (sensor,) = hass.data["climatiq"]
+    plan = hass.states.get(sensor.entity_id).attributes["mpc_plan"]
+    assert len(plan["drive_k"]) == len(plan["setpoint_c"]) == 30
+    assert all(isinstance(v, float) for v in plan["drive_k"])
+    assert set(plan["response_targets"]) <= {"hold", "gentle", "strong"}
+    assert set(plan["response_targets_used"]) <= set(plan["response_targets"])
 
 
 @pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)

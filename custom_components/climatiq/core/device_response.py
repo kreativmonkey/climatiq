@@ -13,7 +13,7 @@ State: ``{entity: device}``, JSON-serialisable. Rolling scores decay with a
 time constant of WINDOW heated quarters instead of storing raw quarters.
 """
 
-from math import isfinite, sqrt
+from math import ceil, floor, isfinite, sqrt
 
 SCHEMA = 3
 # Wide enough that a learned threshold is not imposed by the grid.
@@ -31,6 +31,9 @@ HEAD_FRESH_S = 900
 MAX_RESIDUAL = 0.65
 MAX_COUNT = 10**6
 MAX_DRIVE = 20.0
+# Planner response targets: learned residual of 0.2 and 0.6 K per hour.
+GENTLE_K = 0.05
+STRONG_K = 0.15
 
 
 def _number(x, lo, hi):
@@ -139,6 +142,15 @@ def _valid_device(dev):
         )
         and type(dev.get("shared", False)) is bool
         and (
+            "range" not in dev
+            or (
+                isinstance(dev["range"], list)
+                and len(dev["range"]) == 2
+                and _number(dev["range"][0], -MAX_DRIVE, MAX_DRIVE)
+                and _number(dev["range"][1], dev["range"][0], MAX_DRIVE)
+            )
+        )
+        and (
             run is None
             or (
                 isinstance(run, dict)
@@ -245,6 +257,8 @@ def _train(dev, e, target):
     for key, value in (("base", abs(target)), ("corrected", corrected), ("line", line)):
         totals[key] = DECAY * totals[key] + value
     dev["last"] = [round(v, 5) for v in (e, abs(target), corrected, line)]
+    low, high = dev.get("range", (e, e))
+    dev["range"] = [round(min(low, e), 5), round(max(high, e), 5)]
 
 
 def _status(dev):
@@ -358,13 +372,111 @@ def residual(state, entity, setpoint, room, fan):
     In K over one finished MPC quarter (900–960 s, as the base model learns),
     not normalised to an hourly rate.
     """
+    dev = _validated(state, entity)
+    return _residual(dev, setpoint, room, fan) if dev else 0.0
+
+
+def _validated(state, entity):
     dev = _device(state, entity)
-    if not dev or _status(dev) != "validated":
+    return dev if dev and _status(dev) == "validated" else None
+
+
+def _residual(dev, setpoint, room, fan):
+    # Never extrapolate a slope beyond the drives this device was trained on.
+    # States restored from before the range was recorded wait for one quarter.
+    if "range" not in dev:
         return 0.0
     best = _best(dev)
-    e = drive(state, entity, setpoint, room, fan)
-    e = _clip(e, -MAX_DRIVE, MAX_DRIVE)
+    e = _clip(setpoint - (room + (_offset(dev, fan) or 0.0)), *dev["range"])
     return _predict(dev["fits"][best], _hinge(e, THETAS[best]))
+
+
+def threshold(state, entity):
+    """Learned drive in K at which the unit starts to heat, None unless validated."""
+    dev = _validated(state, entity)
+    return THETAS[_best(dev)] if dev else None
+
+
+def wrap(state, predict):
+    """Add validated residuals to a room predictor for the planner.
+
+    Returns ``predict`` itself when no device is validated, so plans stay
+    identical. Corrections apply only to heads heating before and during the
+    quarter, as learned, and average over heads sharing one room sensor.
+    """
+    devices = {
+        entity: dev
+        for entity in (state if isinstance(state, dict) else ())
+        if (dev := _validated(state, entity))
+    }
+    if not devices:
+        return predict
+
+    def predictor(model, frame, actions):
+        result = predict(model, frame, actions)
+        if not result:
+            return result
+        try:
+            return _corrected(result, frame, actions)
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            # A learned correction must never cost the base forecast.
+            return result
+
+    def _corrected(result, frame, actions):
+        probes = {}
+        for u, a in zip(frame["units"], actions, strict=True):
+            dev = devices.get(u["entity"])
+            heating = dev and u["mode"] == a["mode"] == "heat"
+            change = (
+                _residual(dev, a["setpoint_c"], u["room_c"], a["fan"])
+                if heating
+                else 0.0
+            )
+            probes.setdefault(u.get("temperature") or u["entity"], []).append(change)
+        rooms = [
+            t + sum(changes) / len(changes)
+            for t, u in zip(result["rooms_c"], frame["units"], strict=True)
+            for changes in (probes[u.get("temperature") or u["entity"]],)
+        ]
+        return {**result, "rooms_c": rooms}
+
+    return predictor
+
+
+def _snap(value, low, high, step, origin, below=False):
+    """First grid setting at or above value (or strictly below), within range."""
+    first = ceil((low - origin) / step - 1e-9)
+    last = floor((high - origin) / step + 1e-9)
+    if first > last:
+        return None
+    k = ceil((value - origin) / step - 1e-9) - below
+    return round(origin + _clip(k, first, last) * step, 4)
+
+
+def targets(state, entity, room, fan, *, low, high, step, origin):
+    """Response setpoints on the device grid, {} unless validated.
+
+    ``hold``: the highest setting whose drive stays below the threshold.
+    ``gentle``/``strong``: the lowest settings whose learned residual reaches
+    GENTLE_K or STRONG_K per quarter. The full device range is available.
+    """
+    dev = _validated(state, entity)
+    if not dev or not step or step <= 0 or low > high:
+        return {}
+    best = _best(dev)
+    theta = THETAS[best]
+    c, _, b = dev["fits"][best]["w"]
+    base = room + (_offset(dev, fan) or 0.0)
+    hold = _snap(base + theta, low, high, step, origin, below=True)
+    if hold is None:
+        return {}
+    out = {"hold": hold}
+    if b > 0:
+        for name, rate in (("gentle", GENTLE_K), ("strong", STRONG_K)):
+            # Strictly past the threshold, then far enough for the learned rate.
+            drive = max(theta + 1e-6, theta + (rate - c) / b)
+            out[name] = _snap(base + drive, low, high, step, origin)
+    return out
 
 
 def summary(state, entity):
