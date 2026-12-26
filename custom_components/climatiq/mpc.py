@@ -14,9 +14,15 @@ from homeassistant.util import dt as dt_util
 
 from . import DOMAIN, cadence, fan_trials, mpc_forecast, quiet
 from .comfort import BUCKET_HOURS
-from .core import device_response, mpc_learning, mpc_policy, response_score
+from .core import (
+    device_response,
+    fan_response,
+    mpc_learning,
+    mpc_policy,
+    response_score,
+)
 from .economic_slots import slots
-from .fan_control import _modes, _trend
+from .fan_control import _modes, _trend, _window
 from .fan_levels import _percent
 from .learning import _read_seed
 
@@ -84,17 +90,40 @@ def _level(label):
 
 
 def _fan_choices(native, i, p, u, now):
+    """Adjacent fan levels. A raise with a proven effect is a planned level;
+    otherwise the conventional assist applies, exactly as without fan learning.
+    """
     entity = u["entity"]
     fan = native.fan
-    if fan.config.get("fan_control") is not True or not u["fan"] or fan.inhibited:
+    if (
+        fan.config.get("fan_control") is not True
+        or not u["fan"]
+        or fan.inhibited
+        or u.get("locked")
+    ):
         return {}
     current = native.data["observed"][entity][2]
     choices = {}
-    if u["room_c"] < u["target_c"] and fan._eligible(i, p, now) in (
-        "stabilizing",
-        "observing",
+    mpc = getattr(native, "mpc", None)
+    target = fan._next(entity, current)
+    eligible = fan._eligible(i, p, now) in ("stabilizing", "observing")
+    if (
+        target
+        and _level(target)
+        and _level(current)
+        and mpc is not None
+        and eligible
+        and fan_response.effect(
+            mpc.fan_response,
+            entity,
+            _level(current),
+            _level(target),
+            mpc.inputs[1] if mpc.inputs else None,
+        )
     ):
-        target = fan._next(entity, current)
+        choices[_level(target)] = target
+        u["fan_proven"] = [_level(target)]
+    elif u["room_c"] < u["target_c"] and eligible:
         last = native.data.get("fan_assists", {}).get(entity, {})
         if target and _level(target) and now.timestamp() >= last.get("retry_at", 0):
             key = fan._trial_key(entity, current, target, p)
@@ -104,7 +133,10 @@ def _fan_choices(native, i, p, u, now):
                 key = f"{entity}:{current}>{target}:{int(fan.outdoor // 5)}:{p['setpoint_c']:g}"
             if fan_trials.status(fan.ledger, key)["last_result"] != "negative":
                 choices[_level(target)] = target
-    if u["target_c"] <= u["room_c"] <= u["max_c"] + 0.3:
+    owned = native.data.get("fan_owned") or {}
+    # A planned level stays until the planner lowers it again.
+    planned = owned.get("entity") == entity and owned.get("action") == "mpc"
+    if planned or u["target_c"] <= u["room_c"] <= u["max_c"] + 0.3:
         for label in _modes(native.hass.states.get(entity)) or ():
             if _level(label) and fan._next(entity, label) == current:
                 choices[_level(label)] = label
@@ -157,7 +189,8 @@ def _setpoint_options(u, p, can_lower, economic, targets, ceiling=None):
 def _options(native, i, p, u, now, command, learned=None):
     """Bound even a faulty plan to one reversible, authorized device step."""
     if (
-        p["blocked"]
+        u.get("locked")
+        or p["blocked"]
         or p["mode"] != "heat"
         or not u["fresh"]
         or not native._fresh(i)
@@ -302,8 +335,11 @@ class PredictiveControl:
         self.config = native.entry.data
         self.store = mpc_store(self.hass, native.entry.entry_id)
         self.model, self.history = {}, {}
-        # Learned per head, audited only. No control decision reads it yet.
         self.device_response = {}
+        # Learned fan effects and running MPC fan trials, per head.
+        self.fan_response = {}
+        self.fan_action = None
+        self.fan_dirty = False
         self.profile_seeded_quarters = 0
         self._profile_lock = asyncio.Lock()
         self.responses = {}
@@ -370,6 +406,9 @@ class PredictiveControl:
                         if self.model
                         else {}
                     )
+                    self.fan_response = self._restore_response(
+                        saved.get("fan_response"), fan_response.restore
+                    )
                     self.imported = (
                         self.model.get("samples", 0)
                         if initial
@@ -395,10 +434,10 @@ class PredictiveControl:
             _LOGGER.exception("MPC restore failed, retaining native heating control")
 
     @staticmethod
-    def _restore_response(learned):
-        """Audit-only state. Drop invalid devices, never fail setup."""
+    def _restore_response(learned, restore=device_response.restore):
+        """Learned per-head state. Drop invalid devices, never fail setup."""
         try:
-            restored = device_response.restore(learned)
+            restored = restore(learned)
         except Exception:
             _LOGGER.debug("Discarding device response state", exc_info=True)
             return {}
@@ -429,6 +468,7 @@ class PredictiveControl:
                         "imported": self.imported,
                         "forecast": self.history,
                         "device_response": self.device_response,
+                        "fan_response": self.fan_response,
                         "sources": sources(self.config),
                     }
                 )
@@ -693,12 +733,202 @@ class PredictiveControl:
         if step.get("confirmed"):
             room["preheat_price"] = step["price"]
 
+    def _labels(self, entity):
+        """Percent labels within the configured fan range, by level."""
+        config = self.native.fan.config
+        low = config.get("fan_min_percent", 20)
+        high = config.get("fan_max_percent", 40)
+        return {
+            _level(label): label
+            for label in _modes(self.hass.states.get(entity)) or ()
+            if _level(label) and low <= _level(label) <= high
+        }
+
+    def fan_trial_due(self, i, u, now):
+        """Whether a fan trial for this unit should start now, and why not."""
+        native, entity = self.native, u["entity"]
+        fan = native.fan
+        if fan.config.get("fan_control") is not True:
+            return {"due": False, "reason": "fan_control_off"}
+        # Trials need the user's consent to fan learning trials.
+        if fan.config.get("fan_exploration") is not True:
+            return {"due": False, "reason": "trials_off"}
+        if (
+            fan.inhibited
+            or entity not in native.allowed
+            or native._paused(entity)
+            or not native._fresh(i)
+        ):
+            return {"due": False, "reason": "unavailable"}
+        owned = native.data.get("fan_owned")
+        if owned and owned.get("action") == "mpc":
+            # One owned fan per system: never trade a planned level for a trial.
+            return {"due": False, "reason": "planned_level"}
+        current = native.data["observed"][entity][2]
+        upper = fan._next(entity, current)
+        return fan_response.due(
+            self.fan_response,
+            entity,
+            {**u, "fan": _level(current)},
+            upper=_level(upper) if upper else None,
+            outdoor=self.inputs[1],
+            now_ts=now.timestamp(),
+            window=_window(fan.config, now, fan_response.TRIAL_S),
+            quiet=fan._quiet(entity, now, trial=True),
+        )
+
+    def _counterfactual(self, frame, i, level, quarters=fan_response.PROBE_S // 900):
+        """Room after some quarters had the trial unit kept its old fan level."""
+        predict = device_response.wrap(self.device_response, mpc_learning.predict)
+        units = [dict(u) for u in frame["units"]]
+        units[i]["fan"] = level
+        current = {**frame, "units": units}
+        for _ in range(quarters):
+            result = predict(self.model, current, current["units"])
+            if not result:
+                return None
+            units = [
+                {**u, "room_c": t, "trend": t - u["room_c"]}
+                for u, t in zip(current["units"], result["rooms_c"], strict=True)
+            ]
+            current = {**current, "units": units, "ts": current["ts"] + 900}
+        return current["units"][i]["room_c"]
+
+    def _fan_trial(self, frame, now, priority, command):
+        """Advance or start one fan trial. Lock its unit in the frame.
+
+        Returns (index, level, label, action) when the trial needs a fan write.
+        """
+        native = self.native
+        fan = native.fan
+        if fan.config.get("fan_control") is not True:
+            return None
+        state, ts = self.fan_response, frame["ts"]
+        units = frame["units"]
+
+        def others(i):
+            return [
+                [u["entity"], u["mode"], u["setpoint_c"], u["fan"]]
+                for j, u in enumerate(units)
+                if j != i
+            ]
+
+        busy = priority or command or native.data["pending"]
+        for i, u in enumerate(units):
+            entity = u["entity"]
+            if not fan_response.locked(state, entity):
+                continue
+            before = fan_response.phase(state, entity)
+            if command and command["index"] == i:
+                # A conventional correction takes this unit back.
+                action = fan_response.abort(state, entity, "correction", ts)
+            else:
+                action = fan_response.step(
+                    state,
+                    entity,
+                    u,
+                    now_ts=ts,
+                    power=frame["power_w"] if frame["power_fresh"] else None,
+                    others=others(i),
+                    quiet=fan._quiet(entity, now, trial=True),
+                    window=_window(fan.config, now),
+                    manual=native._paused(entity) or entity not in native.allowed,
+                )
+            last = state[entity].get("last") or {}
+            if (
+                action == "return"
+                and last.get("outcome") == "completed"
+                and last.get("at") == ts
+                and last.get("head_offset_k") is not None
+            ):
+                device_response.learn_offset(
+                    self.device_response,
+                    entity,
+                    u.get("temperature"),
+                    last["fan"],
+                    last["head_offset_k"],
+                )
+            trial = state[entity]["trial"]
+            if fan_response.needs_counterfactual(state, entity):
+                fan_response.set_counterfactual(
+                    state, entity, self._counterfactual(frame, i, trial["from"])
+                )
+            if fan_response.phase(state, entity) != before:
+                self.fan_dirty = True
+            if trial:
+                u["locked"] = True
+            if action == "return" and trial and u["fan"] == trial["from"]:
+                action = None
+            # Handing a raised fan back outranks a correction, which follows
+            # in the next cycle. Only an outstanding write delays it.
+            blocked = native.data["pending"] if action == "return" else busy
+            if action and trial and not blocked:
+                level = trial["to"] if action == "probe" else trial["from"]
+                label = self._labels(entity).get(level)
+                if label:
+                    return (
+                        i,
+                        level,
+                        label,
+                        "mpc_trial" if action == "probe" else "return",
+                    )
+            return None
+        if busy:
+            return None
+        for i, u in enumerate(units):
+            due = self.fan_trial_due(i, u, now)
+            if due["due"]:
+                fan_response.start(
+                    state,
+                    u["entity"],
+                    {**u, "fan": due["from"]},
+                    to=due["to"],
+                    outdoor=self.inputs[1],
+                    now_ts=ts,
+                    others=others(i),
+                )
+                # The model's own error over the baseline quarter, removed later.
+                fan_response.set_baseline_prediction(
+                    state, u["entity"], self._counterfactual(frame, i, due["from"], 1)
+                )
+                self.fan_dirty = True
+                u["locked"] = True
+                return None
+        return None
+
+    def _fan_ages(self, frame):
+        """Quarters since the planner set each unit's current fan level."""
+        owned = self.native.data.get("fan_owned") or {}
+        for u in frame["units"]:
+            age = None
+            if owned.get("entity") == u["entity"] and owned.get("action") == "mpc":
+                age = max(0, int((frame["ts"] - owned["at"]) // 900))
+            u["fan_quarters"] = age
+
+    def _fan_summary(self, frame, now):
+        if self.native.fan.config.get("fan_control") is not True:
+            return {}
+        try:
+            return {
+                u["entity"]: {
+                    **fan_response.summary(
+                        self.fan_response, u["entity"], self.inputs[1]
+                    ),
+                    "next": self.fan_trial_due(i, u, now),
+                }
+                for i, u in enumerate(frame["units"])
+            }
+        except Exception:
+            _LOGGER.debug("Skipping fan response diagnostics", exc_info=True)
+            return {}
+
     async def decide(self, units, command, priority):
         """Return (index, change, fan label) or None for native fallback."""
         if not self.loaded or self.inputs is None:
             self.diagnostics = {"status": "fallback", "reason": "storage"}
             return None
         now, _, raw, _ = self.inputs
+        self.fan_action = None
         self.diagnostics = {
             "status": "fallback",
             "reason": "inputs",
@@ -719,6 +949,16 @@ class PredictiveControl:
                 if window and not window[0].get("flat"):
                     for room in frame["units"]:
                         self._confirmed_preheat(room, frame["ts"])
+                try:
+                    trial = self._fan_trial(frame, now, priority, command)
+                except Exception:
+                    _LOGGER.debug("Skipping MPC fan trial", exc_info=True)
+                    trial = None
+                self._fan_ages(frame)
+                if self.fan_dirty:
+                    # Every trial phase survives a restart.
+                    self.fan_dirty = False
+                    await self.save()
                 if not priority and frame["power_fresh"]:
                     for i, (p, u) in enumerate(zip(units, frame["units"], strict=True)):
                         labels[i] = _options(
@@ -738,11 +978,31 @@ class PredictiveControl:
                     await self.publish()
                     return None
                 self._score(self.responses, result, frame["ts"])
+                if trial:
+                    i, level, label, action = trial
+                    self.fan_action = action
+                    self.diagnostics = {
+                        "status": "active",
+                        "reason": "fan_trial",
+                        "entity": self.native.devices[i],
+                        "change": {"fan": level},
+                        "samples": self.model.get("samples", 0),
+                        "fan_response": self._fan_summary(frame, now),
+                    }
+                    await self.publish()
+                    return i, {"fan": level}, label
                 plan = {}
                 if not priority and frame["power_w"] is not None:
                     try:
-                        predictor = device_response.wrap(
-                            self.device_response, mpc_learning.predict
+                        predictor = fan_response.wrap(
+                            self.fan_response,
+                            device_response.wrap(
+                                self.device_response, mpc_learning.predict
+                            ),
+                            {
+                                u["entity"]: sorted(self._labels(u["entity"]))
+                                for u in frame["units"]
+                            },
                         )
                     except Exception:
                         _LOGGER.debug("Ignoring device response", exc_info=True)
@@ -825,6 +1085,7 @@ class PredictiveControl:
                     for u in frame["units"]
                 },
                 "device_response": responses,
+                "fan_response": self._fan_summary(frame, now),
                 # Day control is still validated against the joint model alone.
                 **(
                     {"day_horizon_basis": "base_model"}

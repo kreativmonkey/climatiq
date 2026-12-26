@@ -369,6 +369,15 @@ def _device(state, entity):
     return dev if _valid_device(dev) else None
 
 
+def learn_offset(state, entity, source, fan, sample):
+    """Add one head-minus-room sample at ``fan``, e.g. from a settled fan trial."""
+    dev = _device(state, entity)
+    if dev is None or dev["source"] != source:
+        dev = state[entity] = _new(source)
+    if _number(sample, -8, 8) and _number(fan, 0, 100):
+        _learn_offset(dev, fan, sample)
+
+
 def offset(state, entity, fan):
     """Learned head minus room in K. Nearest proven fan bin, else 0."""
     dev = _device(state, entity)

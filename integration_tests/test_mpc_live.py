@@ -996,6 +996,67 @@ async def test_mpc_fan_vetoes(hass, fan_plant, freezer, veto):
         assert not _fan_choices(native, 0, profile, unit, now)
 
 
+@pytest.mark.parametrize("fan_plant", [ASSIST], indirect=True)
+@pytest.mark.parametrize("outcome", ["proven", "useless"])
+async def test_mpc_compares_proven_fan_and_setpoint(hass, fan_plant, freezer, outcome):
+    """A proven fan level competes with the setpoint and stays until MPC lowers it."""
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    hass.states.async_set(ROOM, "21.65", ROOM_ATTRS)
+    await refresh(hass, entry)
+    native = entry.runtime_data.native
+    rate = 0.0 if outcome == "useless" else 0.36
+    native.mpc.fan_response = {
+        CLIMATE: {
+            "schema": 1,
+            "source": ROOM,
+            "starts": [],
+            "trial": None,
+            "results": {"20>40": {"2": [3, rate, 3, 30.0]}},
+            "last": None,
+        }
+    }
+
+    def predict(state, current, actions):
+        u = actions[0]
+        boost = u["setpoint_c"] > 22
+        gain = 0.21 if boost else 0
+        return {
+            "rooms_c": [min(22.1, u["room_c"] + gain)],
+            "power_w": 390 + boost * 250,
+            "confidence": 0.95,
+        }
+
+    with patch(
+        "custom_components.climatiq.core.mpc_learning.predict", side_effect=predict
+    ):
+        await observe(hass, entry, freezer, 154, "21.66")
+        options = native.mpc.reference_frame["units"][0]["options"]
+        assert {"fan": 40} in options and {"setpoint_c": 22.5} in options
+        if outcome == "useless":
+            assert writes == [
+                ("set_temperature", {"entity_id": CLIMATE, "temperature": 22.5})
+            ]
+            return
+        assert writes == [UP]
+        await echo(hass, entry, "40%")
+        assert (await native.store.async_load())["fan_owned"]["action"] == "mpc"
+        # After the shared 15-minute interval the planned level is offered
+        # for lowering, even below target, and never handed back on a timer.
+        for seconds in (244, 247, 251, 240):
+            meters(hass)
+            await observe(hass, entry, freezer, seconds, "21.92")
+            options = native.mpc.reference_frame["units"][0]["options"]
+            if {"fan": 20} in options or writes != [UP]:
+                break
+        if writes == [UP]:
+            assert {"fan": 20} in options
+            assert native.data["fan_owned"]["action"] == "mpc"
+        else:
+            assert writes == [UP, DOWN]
+            assert native.mpc.diagnostics["change"] == {"fan": 20}
+
+
 @pytest.mark.parametrize("invalid", [None, "bad", 25])
 async def test_conventional_assist_returns_at_lower_limit(
     hass, fan_plant, freezer, invalid
