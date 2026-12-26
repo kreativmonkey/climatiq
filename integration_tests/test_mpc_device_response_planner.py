@@ -123,22 +123,47 @@ def test_wrapped_predictor_adds_residual_per_step(validated):
 def test_jump_bounded_by_device_grid_and_range(validated):
     theta = dr.threshold(validated, A)
     assert abs(theta - 1.0) <= 0.25
+    offset = dr.offset(validated, A, 20)
+    top = 21.0 + offset + validated[A]["range"][1]
     targets = dr.targets(validated, A, 21.0, 20, low=16, high=30, step=0.5, origin=16)
     assert set(targets) == {"hold", "gentle", "strong"}
-    assert targets["hold"] < targets["gentle"] < targets["strong"]
+    assert targets["hold"] < targets["gentle"] < targets["strong"] <= top
     assert all((v - 16) % 0.5 == 0 for v in targets.values())
-    # Hold sits just below the threshold, both heating points above it.
+    # Hold sits just below the threshold.
     assert dr.drive(validated, A, targets["hold"], 21.0, 20) < theta
     assert dr.drive(validated, A, targets["hold"] + 0.5, 21.0, 20) >= theta
-    assert dr.drive(validated, A, targets["gentle"], 21.0, 20) > theta
-    # A whole-degree grid from an odd minimum, clipped to the device range.
+    # Consumption first: the lowest setting that reaches each learned rate,
+    # or the highest trained setting when none does.
+    highest = (top - 16) // 0.5 * 0.5 + 16
+    for name, rate in (("gentle", dr.GENTLE_K), ("strong", dr.STRONG_K)):
+        value = targets[name]
+        if dr.residual(validated, A, value, 21.0, 20) < rate:
+            assert name == "strong" and value == highest
+            continue
+        below = value - 0.5
+        assert (
+            dr.drive(validated, A, below, 21.0, 20) <= theta
+            or dr.residual(validated, A, below, 21.0, 20) < rate
+        )
+    # A rate the trained range cannot reach: gentle takes the lowest heating
+    # setting and strong the highest trained one, never the device maximum.
+    weak = deepcopy(validated)
+    best = dr._best(weak[A])
+    weak[A]["fits"][best]["w"] = [0.0, 0.0, 0.001]
+    capped = dr.targets(weak, A, 21.0, 20, low=16, high=30, step=0.5, origin=16)
+    assert capped["gentle"] == capped["hold"] + 0.5
+    assert capped["strong"] == highest and capped["strong"] < 30
+    assert dr.ceiling(weak, A, 21.0, 20) == pytest.approx(top)
+    assert dr.ceiling({}, A, 21.0, 20) is None
+    # The device range only bounds from outside, on its own grid.
     coarse = dr.targets(validated, A, 21.0, 20, low=17, high=25, step=1, origin=17)
-    assert all((v - 17) % 1 == 0 and 17 <= v <= 25 for v in coarse.values())
-    assert coarse["strong"] == 25
+    assert all((v - 17) % 1 == 0 and 17 <= v <= min(25, top) for v in coarse.values())
+    narrow = dr.targets(validated, A, 21.0, 20, low=16, high=24.5, step=0.5, origin=16)
+    assert max(narrow.values()) <= 24.5
     cold = dr.targets(validated, A, 10.0, 20, low=17, high=30, step=1, origin=17)
-    assert cold["hold"] == 17
+    assert cold == {"hold": 17}
     hot = dr.targets(validated, A, 28.0, 20, low=16, high=30, step=0.5, origin=16)
-    assert set(hot.values()) == {30}
+    assert hot == {"hold": 30}
     # The policy accepts only offered, in-range jumps.
     unit = frame_for(21.0, 22.0, targets=targets)["units"][0]
     assert mpc_policy._valid_change(unit, {"setpoint_c": targets["strong"]})
@@ -146,6 +171,53 @@ def test_jump_bounded_by_device_grid_and_range(validated):
     assert not mpc_policy._valid_change(
         {**unit, "response_targets": {"strong": 31}}, {"setpoint_c": 31}
     )
+
+
+def test_trained_range_is_robust_and_decays(validated):
+    from integration_tests.test_mpc_device_response import quarter
+
+    state = deepcopy(validated)
+    low, high = state[A]["range"]
+
+    def heat(drive, ts):
+        room = 21.0
+        dr.observe(
+            state,
+            quarter(
+                ts,
+                [
+                    (
+                        dict(
+                            entity=A,
+                            setpoint=room + 2 + drive,
+                            fan=20,
+                            room=room,
+                            head=room + 2,
+                        ),
+                        0.0,
+                        0.0,
+                    )
+                ],
+            ),
+        )
+
+    # One manual 30 °C quarter barely moves the bound.
+    heat(7.0, 1e9)
+    assert state[A]["range"][1] - high <= 0.1
+    edge = 21.0 + dr.offset(state, A, 20) + state[A]["range"][1]
+    assert dr.residual(state, A, 30.0, 21.0, 20) == pytest.approx(
+        dr.residual(state, A, edge, 21.0, 20)
+    )
+    # Sustained operation there extends it.
+    for k in range(40):
+        heat(5.0, 1e9 + 900 * (k + 1))
+    assert state[A]["range"][1] > 4.5
+    # And it fades again once operation stays lower.
+    extended = state[A]["range"][1]
+    for k in range(300):
+        heat(0.5, 2e9 + 900 * k)
+    assert state[A]["range"][1] < extended - 1
+    assert state[A]["range"][0] <= state[A]["range"][1]
 
 
 def test_adapter_rejects_jump_not_in_options(validated):
@@ -168,6 +240,16 @@ def test_adapter_rejects_jump_not_in_options(validated):
     assert moves == [{"setpoint_c": 22.5}]
     coarse = [c for _, c in mpc_policy._moves(path, frame["units"], coarse=True) if c]
     assert {"setpoint_c": targets["hold"]} in coarse
+    # Hours later in the beam, never a lower target than the current setting:
+    # can_lower was only checked for the measured state.
+    later = deepcopy(path)
+    later.frame["units"][0]["setpoint_c"] = targets["strong"]
+    coarse = [
+        c["setpoint_c"]
+        for _, c in mpc_policy._moves(later, frame["units"], coarse=True)
+        if "setpoint_c" in c
+    ]
+    assert targets["hold"] not in coarse and targets["gentle"] not in coarse
 
 
 def test_can_lower_uses_learned_threshold_with_fallback(validated):
@@ -219,14 +301,14 @@ MIDDLE = (LOW + HIGH) / 2
 
 
 class DeadbandPlant:
-    def __init__(self, room=21.6):
-        self.room, self.output, self.ts = room, 0.0, 1.7e9
+    def __init__(self, room=21.6, lag=LAG):
+        self.room, self.output, self.ts, self.lag = room, 0.0, 1.7e9, lag
         self.history = [room] * 4
 
     def tick(self, setpoint):
         """Five minutes. Heat only once the setpoint clears head + THETA."""
         demand = GAIN * max(0.0, setpoint - (self.room + OFFSET) - THETA)
-        self.output += (demand - self.output) / (LAG * 3)
+        self.output += (demand - self.output) / (self.lag * 3)
         self.room += (self.output - LOSS * (self.room - OUTDOOR)) / 3
         self.ts += 300
         self.history = [*self.history[1:], self.room]
@@ -272,10 +354,11 @@ def trained():
     return model, response
 
 
-def closed_loop(model, response, hours=12):
+def closed_loop(model, response, hours=12, lag=LAG):
     """The live pipeline per quarter: options, plan, one command, keep learning."""
     model, response = deepcopy(model), deepcopy(response)
-    unit, setpoint, rooms, setpoints = DeadbandPlant(), 24.0, [], []
+    unit, setpoint, rooms, setpoints = DeadbandPlant(lag=lag), 24.0, [], []
+    energy, ceilings = 0.0, []
     for _ in range(hours * 4):
         frame = unit.frame(setpoint)
         room = frame["units"][0]
@@ -291,7 +374,10 @@ def closed_loop(model, response, hours=12):
             response, A, room["room_c"], 20, low=16, high=30, step=0.5, origin=16
         )
         lower = _can_lower(setpoint, room["head_c"], dr.threshold(response, A))
-        room["options"], offered = _setpoint_options(room, room, lower, False, targets)
+        limit = dr.ceiling(response, A, room["room_c"], 20)
+        room["options"], offered = _setpoint_options(
+            room, room, lower, False, targets, limit
+        )
         if offered:
             room["response_targets"] = offered
         plan = mpc_policy.plan(
@@ -303,14 +389,18 @@ def closed_loop(model, response, hours=12):
             hours=2,
         )
         if plan["change"]:
+            if limit is not None and plan["change"]["setpoint_c"] > setpoint:
+                # Every raise stays inside the drives trained at that moment.
+                ceilings.append((plan["change"]["setpoint_c"], limit))
             setpoint = plan["change"]["setpoint_c"]
         for _ in range(3):
             if result := mpc_learning.observe(model, unit.frame(setpoint)):
                 dr.observe(response, result)
+            energy += unit.frame(setpoint)["power_w"] * 300 / 3.6e6
             unit.tick(setpoint)
         rooms.append(unit.room)
         setpoints.append(setpoint)
-    return rooms, setpoints
+    return rooms, setpoints, energy, ceilings
 
 
 def creep(setpoints):
@@ -327,20 +417,39 @@ def creep(setpoints):
     return longest
 
 
+def jumps(setpoints):
+    return sum(abs(b - a) > 1 for a, b in zip(setpoints, setpoints[1:]))
+
+
 def test_deadband_plant_closed_loop_no_limit_cycle(trained):
     model, response = trained
-    rooms, setpoints = closed_loop(model, response)
+    rooms, setpoints, energy, ceilings = closed_loop(model, response)
     settled, steps = rooms[12:], setpoints[12:]
     spread = max(settled) - min(settled)
     assert spread <= 0.6, (spread, setpoints)
     assert creep(steps) <= 2, setpoints
     assert LOW <= min(settled) and max(settled) <= HIGH
     assert abs(sum(settled) / len(settled) - MIDDLE) <= 0.25
+    # Within the trained drives, few jumps, and no extra consumption.
+    assert all(setpoint <= ceiling + 1e-9 for setpoint, ceiling in ceilings), ceilings
+    assert jumps(setpoints) <= 8, setpoints
     # Without the learned response, the same planner and model cycle.
-    plain_rooms, plain_setpoints = closed_loop(model, {})
+    plain_rooms, plain_setpoints, plain_energy, _ = closed_loop(model, {})
     plain = plain_rooms[12:]
     assert max(plain) - min(plain) >= spread + 0.3, (spread, max(plain) - min(plain))
     assert creep(plain_setpoints[12:]) > 2
+    assert energy <= plain_energy, (energy, plain_energy)
+
+
+@pytest.mark.parametrize("lag", [3, 9])
+def test_closed_loop_tolerates_a_different_plant_lag(trained, lag):
+    model, response = trained
+    rooms, setpoints, _, ceilings = closed_loop(model, response, lag=lag)
+    settled = rooms[12:]
+    assert max(settled) - min(settled) <= 0.6, (lag, setpoints)
+    assert LOW <= min(settled) and max(settled) <= HIGH
+    assert all(setpoint <= ceiling + 1e-9 for setpoint, ceiling in ceilings)
+    assert jumps(setpoints) <= 8
 
 
 def test_residual_never_extrapolates_beyond_trained_drives(validated):
@@ -373,3 +482,79 @@ def test_room_plans_trace_drive_and_targets(validated):
     assert trace["response_targets"] == targets
     assert trace["response_targets_used"] == ["strong"]
     assert "drive_k" not in _room_plans(frame, plan)[A]
+
+
+def test_shared_probe_averages_with_unvalidated_sibling(validated):
+    """Intended: the joint model predicts one temperature per probe.
+
+    A validated head's correction is shared by every head on that probe; an
+    unvalidated sibling contributes zero, so it halves the effect of two heads.
+    """
+    frame = frame_for(21.0, 26.0)
+    sibling = {**frame["units"][0], "entity": "climate.b", "setpoint_c": 22.0}
+    frame["units"].append(sibling)
+    actions = frame["units"]
+    alone = dr.residual(validated, A, 26.0, 21.0, 20)
+    rooms = dr.wrap(validated, synthetic_base)({}, frame, actions)["rooms_c"]
+    plain = synthetic_base({}, frame, actions)["rooms_c"]
+    assert rooms[0] == pytest.approx(plain[0] + alone / 2)
+    assert rooms[1] == pytest.approx(plain[1] + alone / 2)
+    # On its own probe the sibling is untouched.
+    sibling["temperature"] = "sensor.b"
+    rooms = dr.wrap(validated, synthetic_base)({}, frame, actions)["rooms_c"]
+    assert rooms[1] == synthetic_base({}, frame, actions)["rooms_c"][1]
+
+
+def test_planning_time_with_four_validated_units(validated, monkeypatch):
+    import time
+
+    from custom_components.climatiq.core import response_score
+
+    names = [f"climate.{c}" for c in "abcd"]
+    learned = {name: {**validated[A], "source": f"sensor.{name[8:]}"} for name in names}
+    units = []
+    for k, name in enumerate(names):
+        room = 21.0 + 0.3 * k
+        targets = dr.targets(
+            learned, name, room, 20, low=16, high=30, step=0.5, origin=16
+        )
+        unit = {
+            **frame_for(room, 23.0)["units"][0],
+            "entity": name,
+            "temperature": f"sensor.{name[8:]}",
+        }
+        unit["options"], offered = _setpoint_options(unit, unit, True, False, targets)
+        unit["response_targets"] = offered
+        units.append(unit)
+    frame = {"ts": 1.7e9, "power_w": 400.0, "outdoor_c": 5.0, "units": units}
+    # The widest search: a validated day horizon keeps five paths per hour.
+    monkeypatch.setattr(
+        response_score, "day_accuracy", lambda *_: {"day_horizon_reason": "validated"}
+    )
+    slots = SLOTS * 12
+    started = time.monotonic()
+    result = mpc_policy.plan(
+        {}, frame, slots, None, predictor=dr.wrap(learned, mpc_learning.predict)
+    )
+    elapsed = time.monotonic() - started
+    print(f"four validated units: {elapsed:.3f} s, {result['evaluations']} evaluations")
+    # The hourly extension has its own budget; the two-hour plan always completes.
+    assert result["horizon_hours"] in (2, 24)
+    assert elapsed < 0.85 and "horizon_fallback" not in result
+
+
+def test_raise_steps_stop_at_trained_ceiling(validated):
+    unit = frame_for(21.0, 26.0)["units"][0]
+    profile = {"step_c": 0.5, "device_min_c": 16, "device_max_c": 30}
+    limit = dr.ceiling(validated, A, 21.0, 20)
+    options, _ = _setpoint_options(unit, profile, True, False, {}, limit)
+    assert ({"setpoint_c": 26.5} in options) == (26.5 <= limit)
+    options, _ = _setpoint_options(
+        {**unit, "setpoint_c": 30.0 - 0.5}, profile, True, False, {}, limit
+    )
+    assert options == []
+    # Without a validated response only the device range applies.
+    options, _ = _setpoint_options(
+        {**unit, "setpoint_c": 29.5}, profile, True, False, {}
+    )
+    assert options == [{"setpoint_c": 30.0}]

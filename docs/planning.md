@@ -70,14 +70,16 @@ Many indoor units regulate on their own return-air sensor. At low fan speed it c
 
 `mpc_decision.device_response` shows, for each unit, the proven offsets per fan speed with their quarter counts, the threshold, the level and both slopes (`c`, `a`, `b`), the status and the mean error of the joint model, the corrected prediction and the straight line.
 
-**Planning with a validated response.** Only a `validated` unit changes MPC. Its learned correction is added to the joint model's forecast for every planned quarter in which the unit keeps heating. ClimatIQ uses the planned room temperature, setpoint and fan speed of that quarter. The correction never extends a slope beyond the drives the unit was trained on. Units sharing a room sensor average their corrections, as the joint model does. Other units plan exactly as before.
+**Planning with a validated response.** Only a `validated` unit changes MPC. Its learned correction is added to the joint model's forecast for every planned quarter in which the unit keeps heating. ClimatIQ uses the planned room temperature, setpoint and fan speed of that quarter. The correction never extends a slope beyond the drives the unit was trained on. That range follows the drives of recent heating quarters. A single unusual quarter, such as a manual 30 °C setting, barely widens it, while sustained operation extends it and old extremes fade. Units sharing a room sensor average their corrections, because the joint model predicts one temperature per sensor. An unvalidated head on the same sensor adds no correction of its own, so it halves a validated sibling's effect. Other units plan exactly as before.
 
 MPC can also jump straight to three learned setpoints instead of creeping in half-degree steps through the dead band:
 
 - **hold**: the highest setting that stays below the threshold, so the unit keeps idling;
-- **gentle** and **strong**: the lowest settings at which the learned correction reaches 0.2 or 0.6 K per hour.
+- **gentle** and **strong**: the lowest settings within the trained range at which the learned correction reaches 0.2 or 0.6 K per hour. Consumption comes first. If the trained range cannot reach a rate, **gentle** is the lowest heating setting and **strong** the highest trained one.
 
-Each target sits on the device grid within its minimum and maximum. No further jump limit applies, because the setpoint is an actuator across the whole device range. The planner compares these targets with the normal steps and with holding. Lowering still respects the limit below. MPC executes a jump only if it was offered for this unit in the current cycle. The emergency correction keeps its fixed 1 K rule.
+Each target sits on the device grid. The device minimum and maximum are only outer limits: the setpoint is an actuator across the whole device range, but MPC never raises beyond the settings it has learned from. Normal raising steps for such a unit stop there too. The planner compares these targets with the normal steps and with holding. Lowering still respects the limit below. Later hours of the day plan only consider targets above the setting reached at that point, because the targets and the lowering limit apply to the measured state. MPC executes a jump only if it was offered for this unit in the current cycle. The emergency correction keeps its fixed 1 K rule.
+
+Day control is still validated against the joint model alone, without the learned correction. `mpc_decision.day_horizon_basis` reports `base_model` while a unit's response is validated.
 
 Each room's `mpc_plan` then adds `drive_k`, the planned setpoint above the unit's own reading for each step. It also lists the offered `response_targets` and those the plan uses (`response_targets_used`). `mpc_decision.response_target` names the target behind the executed jump.
 

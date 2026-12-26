@@ -120,10 +120,11 @@ def _can_lower(setpoint, head, theta):
     return head is None or setpoint > head + (theta or 0) - 1
 
 
-def _setpoint_options(u, p, can_lower, economic, targets):
+def _setpoint_options(u, p, can_lower, economic, targets, ceiling=None):
     """Adjacent device steps plus validated response targets on the device grid.
 
-    Returns the options and the response targets among them by name.
+    Returns the options and the response targets among them by name. With
+    a validated response, raising stops at the highest trained setting.
     """
     room, target, middle, step = (
         u["room_c"],
@@ -140,6 +141,8 @@ def _setpoint_options(u, p, can_lower, economic, targets):
         and target - step >= low
     ):
         values.append(target - step)
+    if ceiling is not None:
+        high = min(high, ceiling)
     if (room < middle or (room == middle and economic)) and target + step <= high:
         values.append(target + step)
     # The setpoint is an actuator across the device range. The planner weighs
@@ -196,13 +199,14 @@ def _options(native, i, p, u, now, command, learned=None):
                 step=step,
                 origin=p["device_min_c"],
             )
+            limit = device_response.ceiling(learned, entity, room, u["fan"])
         except Exception:
             _LOGGER.debug("Ignoring device response targets", exc_info=True)
-            targets = {}
+            targets, limit = {}, None
         economic = (
             room == u["target_c"] and native.entry.data.get("economic_control") is True
         )
-        options, offered = _setpoint_options(u, p, can_lower, economic, targets)
+        options, offered = _setpoint_options(u, p, can_lower, economic, targets, limit)
         u["options"].extend(options)
         if offered:
             u["response_targets"] = offered
@@ -808,6 +812,7 @@ class PredictiveControl:
             await self.publish(plan, window)
             if not plan:
                 return None
+            responses = self._response_summary(frame["units"])
             self.diagnostics = {
                 "status": "active",
                 "samples": self.model.get("samples", 0),
@@ -819,7 +824,13 @@ class PredictiveControl:
                     u["entity"]: mpc_learning.air_correction(self.model, u)
                     for u in frame["units"]
                 },
-                "device_response": self._response_summary(frame["units"]),
+                "device_response": responses,
+                # Day control is still validated against the joint model alone.
+                **(
+                    {"day_horizon_basis": "base_model"}
+                    if any(v.get("status") == "validated" for v in responses.values())
+                    else {}
+                ),
                 "entity": self.native.devices[i] if i is not None else None,
                 **_target_used(frame, i, change),
                 **{

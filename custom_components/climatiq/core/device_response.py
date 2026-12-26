@@ -34,6 +34,11 @@ MAX_DRIVE = 20.0
 # Planner response targets: learned residual of 0.2 and 0.6 K per hour.
 GENTLE_K = 0.05
 STRONG_K = 0.15
+# Trained drive range: decaying 5 % and 95 % quantiles. A step of 0.1 K moves
+# a bound outward by 0.095 K per quarter beyond it and inward by 0.005 K per
+# quarter inside, so one outlier cannot widen it and old extremes fade.
+RANGE_QUANTILE = 0.05
+RANGE_STEP_K = 0.1
 
 
 def _number(x, lo, hi):
@@ -257,8 +262,22 @@ def _train(dev, e, target):
     for key, value in (("base", abs(target)), ("corrected", corrected), ("line", line)):
         totals[key] = DECAY * totals[key] + value
     dev["last"] = [round(v, 5) for v in (e, abs(target), corrected, line)]
-    low, high = dev.get("range", (e, e))
-    dev["range"] = [round(min(low, e), 5), round(max(high, e), 5)]
+    dev["range"] = _track_range(dev.get("range"), e)
+
+
+def _track_range(bounds, e):
+    if bounds is None:
+        return [round(e, 5), round(e, 5)]
+    low, high = bounds
+    q, step = RANGE_QUANTILE, RANGE_STEP_K
+    low += step * (-(1 - q) if e < low else q)
+    high += step * ((1 - q) if e > high else -q)
+    if low > high:
+        low = high = (low + high) / 2
+    return [
+        round(_clip(low, -MAX_DRIVE, MAX_DRIVE), 5),
+        round(_clip(high, -MAX_DRIVE, MAX_DRIVE), 5),
+    ]
 
 
 def _status(dev):
@@ -457,26 +476,48 @@ def targets(state, entity, room, fan, *, low, high, step, origin):
     """Response setpoints on the device grid, {} unless validated.
 
     ``hold``: the highest setting whose drive stays below the threshold.
-    ``gentle``/``strong``: the lowest settings whose learned residual reaches
-    GENTLE_K or STRONG_K per quarter. The full device range is available.
+    ``gentle``/``strong``: the lowest setting inside the trained drives whose
+    learned residual reaches GENTLE_K or STRONG_K per quarter. Consumption
+    comes first. If none does, ``gentle`` takes the lowest heating setting and
+    ``strong`` the highest trained one. The device range only bounds from
+    outside.
     """
     dev = _validated(state, entity)
     if not dev or not step or step <= 0 or low > high:
         return {}
     best = _best(dev)
     theta = THETAS[best]
-    c, _, b = dev["fits"][best]["w"]
     base = room + (_offset(dev, fan) or 0.0)
     hold = _snap(base + theta, low, high, step, origin, below=True)
     if hold is None:
         return {}
     out = {"hold": hold}
-    if b > 0:
-        for name, rate in (("gentle", GENTLE_K), ("strong", STRONG_K)):
-            # Strictly past the threshold, then far enough for the learned rate.
-            drive = max(theta + 1e-6, theta + (rate - c) / b)
-            out[name] = _snap(base + drive, low, high, step, origin)
+    if "range" not in dev:
+        return out
+    # Grid settings strictly above the threshold, up to the trained drives.
+    first = max(
+        ceil((base + theta - origin) / step + 1e-9), ceil((low - origin) / step - 1e-9)
+    )
+    last = min(
+        floor((base + dev["range"][1] - origin) / step + 1e-9),
+        floor((high - origin) / step + 1e-9),
+    )
+    grid = [round(origin + k * step, 4) for k in range(first, last + 1)]
+    for name, rate in (("gentle", GENTLE_K), ("strong", STRONG_K)):
+        enough = [g for g in grid if _residual(dev, g, room, fan) >= rate]
+        if enough:
+            out[name] = enough[0]
+        elif grid:
+            out[name] = grid[0] if name == "gentle" else grid[-1]
     return out
+
+
+def ceiling(state, entity, room, fan):
+    """Highest setpoint inside the trained drives, None unless validated."""
+    dev = _validated(state, entity)
+    if not dev or "range" not in dev:
+        return None
+    return room + (_offset(dev, fan) or 0.0) + dev["range"][1]
 
 
 def summary(state, entity):

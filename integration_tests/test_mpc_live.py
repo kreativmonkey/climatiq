@@ -377,6 +377,7 @@ async def test_validated_response_reaches_plan_and_diagnostics(
     await observe(hass, entry, freezer, 240, "22.22")
     assert mpc.diagnostics["status"] == "active"
     assert mpc.diagnostics["device_response"][CLIMATE]["status"] == "validated"
+    assert mpc.diagnostics["day_horizon_basis"] == "base_model"
     # The day plan still completes: a learned slope is never extrapolated.
     assert mpc.diagnostics["horizon_hours"] == 24
     assert "horizon_fallback" not in mpc.diagnostics

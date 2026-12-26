@@ -94,9 +94,10 @@ def _coarse_options(unit, original):
             yield change
     if not unit.get("quiet") and unit["fan"] != original["fan"]:
         yield {"fan": original["fan"]}
-    # Learned response targets remain reachable from any later setting.
+    # Later in the beam only upward targets: can_lower and the room the
+    # targets were computed for apply to the measured state alone.
     for target in (original.get("response_targets") or {}).values():
-        if target != unit["setpoint_c"]:
+        if target > unit["setpoint_c"]:
             yield {"setpoint_c": target}
 
 
