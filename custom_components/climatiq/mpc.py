@@ -14,7 +14,7 @@ from homeassistant.util import dt as dt_util
 
 from . import DOMAIN, cadence, fan_trials, mpc_forecast, quiet
 from .comfort import BUCKET_HOURS
-from .core import mpc_learning, mpc_policy, response_score
+from .core import device_response, mpc_learning, mpc_policy, response_score
 from .economic_slots import slots
 from .fan_control import _modes, _trend
 from .fan_levels import _percent
@@ -207,6 +207,8 @@ class PredictiveControl:
         self.config = native.entry.data
         self.store = mpc_store(self.hass, native.entry.entry_id)
         self.model, self.history = {}, {}
+        # Learned per head, audited only. No control decision reads it yet.
+        self.device_response = {}
         self.profile_seeded_quarters = 0
         self._profile_lock = asyncio.Lock()
         self.responses = {}
@@ -233,6 +235,8 @@ class PredictiveControl:
         await backup.async_save(deepcopy(payload))
         _LOGGER.warning("Saved invalid MPC state to %s and reset the model", backup.key)
         self.model = {}
+        # Residuals are relative to the base model, so they restart with it.
+        self.device_response = {}
         self.imported = 0
         self.responses = {}
         self.response_metrics = response_score.summary({})
@@ -266,6 +270,11 @@ class PredictiveControl:
                         await self._reset_invalid(saved)
                         saved = {**saved, "model": {}, "imported": 0, "responses": {}}
                     self.model = saved["model"]
+                    self.device_response = (
+                        self._restore_response(saved.get("device_response"))
+                        if self.model
+                        else {}
+                    )
                     self.imported = (
                         self.model.get("samples", 0)
                         if initial
@@ -290,6 +299,29 @@ class PredictiveControl:
         except Exception:
             _LOGGER.exception("MPC restore failed, retaining native heating control")
 
+    @staticmethod
+    def _restore_response(learned):
+        """Audit-only state. Drop invalid devices, never fail setup."""
+        try:
+            restored = device_response.restore(learned)
+        except Exception:
+            _LOGGER.debug("Discarding device response state", exc_info=True)
+            return {}
+        if learned and restored != learned:
+            _LOGGER.debug("Discarded invalid device response records")
+        return restored
+
+    def _response_summary(self, units):
+        """Diagnostics must not cost a command."""
+        try:
+            return {
+                u["entity"]: device_response.summary(self.device_response, u["entity"])
+                for u in units
+            }
+        except Exception:
+            _LOGGER.debug("Skipping device response diagnostics", exc_info=True)
+            return {}
+
     async def save(self):
         if not self.loaded or not (self.model or self.history):
             return
@@ -301,6 +333,7 @@ class PredictiveControl:
                         "responses": self.responses,
                         "imported": self.imported,
                         "forecast": self.history,
+                        "device_response": self.device_response,
                         "sources": sources(self.config),
                     }
                 )
@@ -476,6 +509,9 @@ class PredictiveControl:
                     ),
                     "trend": _trend(samples),
                     "reported_ts": sensor.last_reported.timestamp(),
+                    # The unit's own probe, observed only for device_response.
+                    "head_c": p.get("head_c"),
+                    "head_ts": device.last_reported.timestamp(),
                     "fresh": cadence.fresh(p),
                     "air_k_h": self.air.get(entity, {}).get("adjustment_k_h", 0),
                     "air_source": self.air.get(entity, {}).get("source_id", ""),
@@ -516,7 +552,16 @@ class PredictiveControl:
         if not mpc_learning.valid_state(model, self.native.devices):
             raise mpc_learning.InvalidModel("Invalid MPC model")
         result = mpc_learning.observe(model, frame)
-        return model, result
+        learned = self.device_response
+        if result:
+            # Audit-only learning must never veto the base model or control.
+            try:
+                learned = deepcopy(learned)
+                device_response.observe(learned, result)
+            except Exception:
+                learned = {}
+                _LOGGER.debug("Discarding device response state", exc_info=True)
+        return model, result, learned
 
     def _track_deviations(self, units, now):
         """Only observed recovery clears the original prediction deadline."""
@@ -583,9 +628,11 @@ class PredictiveControl:
                     for i, (p, u) in enumerate(zip(units, frame["units"], strict=True)):
                         labels[i] = _options(self.native, i, p, u, now, command)
                 try:
-                    self.model, result = await self.hass.async_add_executor_job(
-                        self._observe, frame
-                    )
+                    (
+                        self.model,
+                        result,
+                        self.device_response,
+                    ) = await self.hass.async_add_executor_job(self._observe, frame)
                 except mpc_learning.InvalidModel:
                     await self._reset_invalid(
                         {"model": self.model, "sources": sources(self.config)}
@@ -668,6 +715,7 @@ class PredictiveControl:
                     u["entity"]: mpc_learning.air_correction(self.model, u)
                     for u in frame["units"]
                 },
+                "device_response": self._response_summary(frame["units"]),
                 "entity": self.native.devices[i] if i is not None else None,
                 **{
                     k: plan[k]

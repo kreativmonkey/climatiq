@@ -23,6 +23,7 @@ CORE = (
     "core/reference_plant.py",
     "core/reference_report.py",
     "core/mpc_learning.py",
+    "core/device_response.py",
     "core/heating.py",
     "core/occupancy.py",
 )
