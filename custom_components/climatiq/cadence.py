@@ -67,7 +67,7 @@ def _cluster(gaps, members, share=0):
 
     share additionally requires that fraction of all gaps in the cluster.
     """
-    gaps = [gap for gap in gaps if MIN_GAP_S <= gap <= MAX_INTERVAL_S]
+    gaps = sorted(gap for gap in gaps if MIN_GAP_S <= gap <= MAX_INTERVAL_S)
     needed = max(members, share * len(gaps))
     for low in gaps:
         cluster = [gap for gap in gaps if low <= gap <= GAP * low]
@@ -213,7 +213,7 @@ def recorder_profile(stamps):
     For on_change sensors T is the cadence while the value changes (a ramp);
     the silence judgement, not T, decides about their quiet periods.
     """
-    runs = stamps if stamps and isinstance(stamps[0], list) else [stamps]
+    runs = stamps if stamps and isinstance(stamps[0], (list, tuple)) else [stamps]
     gaps = sorted(gap for run in runs for gap in _gaps(run))
     interval = _cluster(gaps, 3, MIN_CLUSTER_SHARE)
     if interval is None:

@@ -519,3 +519,26 @@ def test_live_startup_reads_do_not_override_the_seed():
     for k in range(1, 4):
         tracker.observe(sensor(77 + 180 * k), at(77 + 180 * k + 1), room=True)
     assert tracker.typical() == pytest.approx(180)
+
+
+def live_tracker(intervals, seed=None):
+    tracker = QualityTracker()
+    if seed:
+        tracker.seed("sensor.room", seed)
+    t = 0.0
+    tracker.observe(sensor(t), at(t + 1), room=True)
+    for interval in intervals:
+        t += interval
+        tracker.observe(sensor(t), at(t + 1), room=True)
+    return tracker
+
+
+def test_live_cadence_is_the_base_interval_in_any_arrival_order():
+    # A missed report first, then mostly regular reports with a few misses.
+    tracker = live_tracker([600] + [300] * 26 + [600] * 5)
+    assert tracker.typical() == pytest.approx(300)
+
+
+def test_live_cadence_without_seed_falls_back_to_the_median():
+    tracker = live_tracker([40, 400, 1500])
+    assert tracker.typical() == 400
