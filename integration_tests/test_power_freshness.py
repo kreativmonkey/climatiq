@@ -101,33 +101,58 @@ def judge(tracker, plant, state, now, devices=None):
     return tracker.observe(state, at(now), learned=True, **context)
 
 
+# A steady compressor: small, irregular report-to-report jitter.
+JITTER = ((-980, "507"), (-943, "501"), (-853, "507"), (-808, "503"), (-658, "507"))
+JITTER += ((-598, "501"), (-388, "507"), (-348, "501"), (-290, "505"), (-212, "501"))
+
+
 def started(spans=SEEN, value="507"):
-    """A seeded meter after its startup value and one real report at 30 s."""
+    """A seeded meter after its startup value, some jitter, and a real report
+    of `value` at 30 s."""
     tracker, plant = seeded(spans), PlantChange()
     tracker.expect_restore()  # set up while HA starts
-    judge(tracker, plant, meter(0, "501"), 0)
+    judge(tracker, plant, meter(-1000, "501"), -1000)
+    for seconds, jitter in JITTER:
+        judge(tracker, plant, meter(seconds, jitter), seconds)
     first = judge(tracker, plant, meter(30, value), 30)
     assert first["startup_value"] is False
     return tracker, plant
 
 
-def stop_answered(tracker, plant, t, answer=40):
-    """The unit stops at t; the meter answers after `answer` seconds."""
-    judge(tracker, plant, meter(30), t - 30, [device(t - 30)])
-    judge(tracker, plant, meter(30), t, [device(t, action="idle")])
-    judge(
-        tracker,
-        plant,
-        meter(t + answer, "12"),
-        t + answer + 5,
-        [device(t, action="idle")],
-    )
-    # And starts again, answered as well.
+def stop_answered(tracker, plant, t, answer=40, unit=CLIMATE):
+    """The unit stops at t; the meter answers with a real step after
+    `answer` seconds; the unit starts 600 s later, answered as well. The
+    meter's last report (507 W) before t is at t - 3600 or earlier."""
+    last = plant._reports[-1]
+    held = meter(last[0] - START.timestamp(), f"{last[1]:g}")
+    judge(tracker, plant, held, t - 30, [device(t - 30, entity=unit)])
+    idle = [device(t, action="idle", entity=unit)]
+    judge(tracker, plant, held, t, idle)
+    judge(tracker, plant, meter(t + answer, "12"), t + answer + 5, idle)
     start = t + 600
-    devices = [device(start)]
+    devices = [device(start, entity=unit)]
     judge(tracker, plant, meter(t + answer, "12"), start, devices)
     judge(tracker, plant, meter(start + answer, "507"), start + answer + 5, devices)
     return start + answer
+
+
+def taught(answers=3):
+    """The meter has reliably answered `answers` stops and starts."""
+    tracker, plant = started()
+    t = 600
+    for _ in range(answers):
+        t = stop_answered(tracker, plant, t + 1200)
+    return tracker, plant, t
+
+
+def unanswered_stop(tracker, plant, state, t, reply=None):
+    """The unit stops at t; the meter stays silent or only jitters."""
+    judge(tracker, plant, state, t - 30, [device(t - 30)])
+    idle = [device(t, action="idle")]
+    if reply is not None:
+        state = meter(t + 40, reply)
+        judge(tracker, plant, state, t + 45, idle)
+    return state, idle
 
 
 def test_silent_on_change_meter_stays_plausible_while_the_plant_is_unchanged():
@@ -160,26 +185,29 @@ def test_silence_beyond_the_learned_quiet_max_is_stale():
     ],
 )
 def test_only_compressor_activity_flips_need_a_meter_answer(before, after):
-    tracker, plant = started()
-    t = stop_answered(tracker, plant, 600)  # stops are known to be answered
-    judge(tracker, plant, meter(t), t + 60, [device(t + 60, *before)])
+    tracker, plant, last = taught()
+    state, t = meter(last), last + 600
+    if before[1] != "heating":  # reach the idle state, answered by the meter
+        judge(tracker, plant, state, t + 60, [device(t + 60, *before)])
+        state = meter(t + 90, "12")
+    judge(tracker, plant, state, t + 100, [device(t + 60, *before)])
+    assert plant.pending is False
     moved = [device(t + 120, *after, setpoint=22.5, fan_mode="60%")]
     for now in (t + 150, t + 3000):
-        result = judge(tracker, plant, meter(t), now, moved)
-        assert (result["status"], result["reason"]) == ("stable", "stable_context")
+        result = judge(tracker, plant, state, now, moved)
+        assert result["status"] in ("fresh", "stable")
         assert plant.pending is False
 
 
-def test_an_answered_kind_of_flip_without_answer_is_suspicious():
-    tracker, plant = started()
-    t = stop_answered(tracker, plant, 600) + 3600
-    judge(tracker, plant, meter(t - 3600), t - 30, [device(t - 30)])
-    idle = [device(t, action="idle")]
-    waiting = judge(tracker, plant, meter(t - 3600), t + 30, idle)
+def test_a_reliably_answered_kind_of_flip_without_answer_is_suspicious():
+    tracker, plant, last = taught()
+    t = last + 3600
+    state, idle = unanswered_stop(tracker, plant, meter(last), t)
+    waiting = judge(tracker, plant, state, t + 30, idle)
     # Within the reaction window: still a control value, no learning label.
     assert waiting["status"] == "stable"
     assert plant.pending is True
-    late = judge(tracker, plant, meter(t - 3600), t + plant.window_s + 30, idle)
+    late = judge(tracker, plant, state, t + plant.window_s + 30, idle)
     assert (late["status"], late["reason"]) == ("stale", "change_expected")
     answer = meter(t + plant.window_s + 40, "12")
     back = judge(tracker, plant, answer, t + plant.window_s + 45, idle)
@@ -187,8 +215,53 @@ def test_an_answered_kind_of_flip_without_answer_is_suspicious():
     assert plant.pending is False
 
 
+def test_too_few_answers_never_make_silence_suspicious():
+    tracker, plant, last = taught(answers=2)
+    t = last + 3600
+    state, idle = unanswered_stop(tracker, plant, meter(last), t)
+    late = judge(tracker, plant, state, t + plant.window_s + 30, idle)
+    assert (late["status"], late["reason"]) == ("stable", "stable_context")
+    assert plant.pending is False
+
+
+def test_jitter_is_no_answer_and_dead_band_flips_make_the_kind_unreliable():
+    """hvac_action derived from setpoint vs temperature flips in the dead
+    band without any power change; the meter only jitters. At most one stale
+    episode per kind, then such silence is no longer evidence."""
+    tracker, plant, last = taught()
+    t = last + 3600
+    state, idle = unanswered_stop(tracker, plant, meter(last), t, reply="501")
+    assert judge(tracker, plant, state, t + 60, idle)["status"] == "fresh"
+    assert plant.pending is True  # a 6 W jitter does not answer a stop
+    late = judge(tracker, plant, state, t + 3000, idle)
+    assert (late["status"], late["reason"]) == ("stale", "change_expected")
+    # The unit flips back: net zero, the open stop cancels out.
+    back = judge(tracker, plant, state, t + 3030, [device(t + 3010)])
+    assert back["status"] == "stable" and plant.pending is False
+    # The next dead-band stop: 3 of 4 stops answered, no longer suspicious.
+    t += 2 * 3600
+    state, idle = unanswered_stop(tracker, plant, state, t)
+    quiet = judge(tracker, plant, state, t + plant.window_s + 30, idle)
+    assert (quiet["status"], quiet["reason"]) == ("stable", "stable_context")
+    assert plant.summary()["stop_answers"] == "3/5"
+
+
+def test_a_flip_that_reverses_before_the_next_report_cancels_out():
+    """Short cycling: active -> idle -> active between two meter reports."""
+    tracker, plant, last = taught()
+    t = last + 3600
+    state, idle = unanswered_stop(tracker, plant, meter(last), t)
+    judge(tracker, plant, state, t + 60, idle)
+    back = [device(t + 120)]
+    judge(tracker, plant, state, t + 150, back)
+    assert plant.pending is False
+    late = judge(tracker, plant, state, t + 120 + plant.window_s + 30, back)
+    assert (late["status"], late["reason"]) == ("stable", "stable_context")
+    assert plant.summary()["stop_answers"] == "3/3"
+
+
 def test_a_flip_the_meter_never_answered_is_learned_as_silent():
-    """Until the meter has answered a stop, a silent stop is confirmation, not
+    """Until the meter has answered stops, a silent stop is confirmation, not
     a fault; only inside the reaction window is the label withheld."""
     tracker, plant = started()
     judge(tracker, plant, meter(30), 600, [device(600)])
@@ -202,48 +275,80 @@ def test_a_flip_the_meter_never_answered_is_learned_as_silent():
 
 def polled(tracker, plant, t, last, meter_at=None):
     """The unit is polled every 120 s up to t - 120 in the old state; the
-    meter optionally reports once in between."""
+    meter optionally steps down once in between."""
+    state = meter(last)
     for poll in range(t - 1200, t - 119, 120):
         if meter_at is not None and poll >= meter_at > poll - 120:
-            last = meter(meter_at, "509")
-        judge(tracker, plant, last, poll, [device(t - 3000, reported=poll)])
-    return last
+            state = meter(meter_at, "12")
+        judge(tracker, plant, state, poll, [device(t - 3000, reported=poll)])
+    return state
 
 
 def test_only_a_report_after_the_last_old_state_answers_the_change():
-    """A polled climate entity may show a stop after the meter did; a report
+    """A polled climate entity may show a stop after the meter did; a step
     before the unit's last report in the old state is no answer."""
-    tracker, plant = started()
-    t = stop_answered(tracker, plant, 600) + 3600
-    # The meter reports 10 min before the stop: it may have died there.
-    last = polled(tracker, plant, t, meter(t - 3600), meter_at=t - 600)
+    tracker, plant, last = taught()
+    t = last + 3600
+    # The meter steps 10 min before the stop: unrelated, it may die there.
+    state = polled(tracker, plant, t, last, meter_at=t - 600)
     idle = [device(t, action="idle")]
-    assert judge(tracker, plant, last, t + 30, idle)["status"] == "stable"
+    assert judge(tracker, plant, state, t + 30, idle)["status"] == "stable"
     assert plant.pending is True
-    late = judge(tracker, plant, last, t + plant.window_s + 30, idle)
+    late = judge(tracker, plant, state, t + plant.window_s + 30, idle)
     assert (late["status"], late["reason"]) == ("stale", "change_expected")
-    # A meter report after the unit's last old-state poll answers it.
-    tracker, plant = started()
-    t = stop_answered(tracker, plant, 600) + 3600
-    polled(tracker, plant, t, meter(t - 3600))
+    # A meter step after the unit's last old-state poll answers it.
+    tracker, plant, last = taught()
+    t = last + 3600
+    polled(tracker, plant, t, last)
     idle = [device(t, action="idle")]
     result = judge(tracker, plant, meter(t - 60, "12"), t + plant.window_s + 30, idle)
     assert result["status"] in ("fresh", "stable")
     assert plant.pending is False
 
 
+def test_units_flipping_together_keep_their_own_pending_flips():
+    tracker, plant, last = taught()
+    t = last + 3600
+    other = "climate.other"
+    both = [device(t - 30), device(t - 30, entity=other)]
+    judge(tracker, plant, meter(last), t - 30, both)
+    # Both units stop in one cycle; one meter step answers both.
+    stopped = [device(t, action="idle"), device(t, action="idle", entity=other)]
+    judge(tracker, plant, meter(last), t + 10, stopped)
+    assert plant.summary()["pending_flips"] == 2
+    judge(tracker, plant, meter(t + 40, "12"), t + 45, stopped)
+    assert plant.summary()["pending_flips"] == 0
+    # One unit starts, the other only later; the first step answers only one.
+    first = [device(t + 600), device(t, action="idle", entity=other)]
+    judge(tracker, plant, meter(t + 40, "12"), t + 600, first)
+    judge(tracker, plant, meter(t + 640, "300"), t + 645, first)
+    second = [device(t + 600), device(t + 1000, entity=other)]
+    judge(tracker, plant, meter(t + 640, "300"), t + 1005, second)
+    assert plant.summary()["pending_flips"] == 1
+    assert plant.pending is True
+
+
 def test_unknown_units_are_left_out_of_the_judgement():
-    tracker, plant = started()
-    t = stop_answered(tracker, plant, 600) + 3600
+    tracker, plant, last = taught()
+    t = last + 3600
     other = device(t, "unavailable", None, entity="climate.other")
-    judge(tracker, plant, meter(t - 3600), t - 30, [device(t - 30), other])
+    judge(tracker, plant, meter(last), t - 30, [device(t - 30), other])
     idle = [device(t, action="idle"), other]
-    late = judge(tracker, plant, meter(t - 3600), t + plant.window_s + 30, idle)
+    late = judge(tracker, plant, meter(last), t + plant.window_s + 30, idle)
     assert (late["status"], late["reason"]) == ("stale", "change_expected")
     # The unknown unit never caps the silence at the 30 min bootstrap.
     tracker, plant = started()
     still = [device(3600), other]
     assert judge(tracker, plant, meter(30), 2 * 3600, still)["status"] == "stable"
+
+
+def test_units_without_hvac_action_leave_the_plant_context_inert():
+    tracker, plant = started()
+    silent = SimpleNamespace(**vars(device(600)))
+    silent.attributes = {"temperature": 24}
+    judge(tracker, plant, meter(30), 600, [silent])
+    assert plant.summary()["units"] == 1
+    assert plant.summary()["units_with_activity"] == 0
 
 
 def test_reaction_window_is_learned_from_answered_changes():
@@ -384,8 +489,8 @@ def set_action(hass, action):
 
 async def run(hass, entry, freezer, minutes, events=None, real_report=True):
     """The meter comes back from an outage with its restored 501 W, then
-    (optionally) one real 507 W report; everything else keeps reporting
-    every 120 s."""
+    (optionally) jitters irregularly around a steady 507 W; everything else
+    keeps reporting every 120 s."""
     events = dict(events or {})
     hass.states.async_set(OUTDOOR, "10", ROOM_ATTRS)
     hass.states.async_set(METER, "400", WATTS)
@@ -397,7 +502,11 @@ async def run(hass, entry, freezer, minutes, events=None, real_report=True):
     await refresh(hass, entry)
     freezer.tick(timedelta(seconds=30))
     if real_report:
-        events.setdefault(0, lambda: hass.states.async_set(METER, "507", WATTS))
+        for gap, value in ((37, "503"), (90, "505"), (45, "501"), (150, "499")):
+            for pause, jitter in ((gap, value), (60 + gap // 3, "507")):
+                hass.states.async_set(METER, jitter, WATTS)
+                await refresh(hass, entry)
+                freezer.tick(timedelta(seconds=pause))
     elapsed = 0
     while elapsed <= minutes * 60:
         if elapsed in events:
@@ -439,6 +548,7 @@ async def test_silent_on_change_meter_keeps_mpc_and_fan_supplied(
     assert meter_frame["power_fresh"] is True
     assert fan_watts == 507
     assert shown["status"] == "stable" and shown["reason"] == "stable_context"
+    assert shown["plant_context"]["units_with_activity"] == 1
 
 
 @pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
@@ -455,14 +565,15 @@ async def test_restored_value_after_outage_is_a_control_value_but_no_label(
 
 
 def learned_stop(hass):
-    """The meter has answered a stop and a start before the long silence."""
-    return {
-        240: lambda: set_action(hass, "idle"),
-        360: lambda: hass.states.async_set(METER, "12", WATTS),
-        480: lambda: set_action(hass, "heating"),
-        600: lambda: hass.states.async_set(METER, "507", WATTS),
-        46 * 60: lambda: set_action(hass, "idle"),
-    }
+    """The meter has reliably answered three stops and starts, then the unit
+    stops at 46 min and the meter stays silent."""
+    events = {46 * 60: lambda: set_action(hass, "idle")}
+    for start in (240, 840, 1440):
+        events[start] = lambda: set_action(hass, "idle")
+        events[start + 120] = lambda: hass.states.async_set(METER, "12", WATTS)
+        events[start + 240] = lambda: set_action(hass, "heating")
+        events[start + 360] = lambda: hass.states.async_set(METER, "507", WATTS)
+    return events
 
 
 @pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
@@ -471,7 +582,7 @@ async def test_unanswered_stop_withholds_labels_then_drops_power(
 ):
     entry, *_ = fan_plant
     await seed_meter(hass, entry)
-    await run(hass, entry, freezer, 50, learned_stop(hass))
+    await run(hass, entry, freezer, 48, learned_stop(hass))
     quality, _, meter_frame, fan_watts, _ = outcome(hass, entry)
     # Inside the reaction window: control keeps 507 W, learning does not.
     assert (quality["status"], quality["reason"]) == ("last_known", "awaiting_response")

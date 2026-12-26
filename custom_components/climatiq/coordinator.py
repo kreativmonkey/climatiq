@@ -647,6 +647,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         )
         quality = tracker.observe(state, now, learned=True, **context)
         quality["reaction_window_s"] = round(self.plant_change.window_s, 3)
+        quality["plant_context"] = self.plant_change.summary()
         value = _thermal_reading(self.hass, source, now, "power", None)
         if state is not None and (
             state.attributes.get("restored") or state.attributes.get("assumed_state")
@@ -1013,6 +1014,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                         "typical_interval_s",
                         "quiet_max_s",
                         "reaction_window_s",
+                        "plant_context",
                     )
                 }
             result.update(self.learning.diagnostics(key, payload["outdoor_c"]))

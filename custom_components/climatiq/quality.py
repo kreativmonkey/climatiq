@@ -653,18 +653,23 @@ def _activity(device):
 class PlantChange:
     """The plant's own operating state as context for an on-change power meter.
 
-    Only a flip of output activity (hvac_action active <-> idle/off) moves
+    Only a flip of output activity (hvac_action active <-> idle/off) can move
     the compressor power; mode, setpoint and fan changes without such a flip
-    (heat -> off while idle, a dead-band setpoint move) leave it unchanged,
-    and the meter then rightly stays silent. A flip is answered by a meter
-    report after the unit's last report still showing the old state (the
-    flip happened after that; a polled entity may show it after the meter),
-    at most the unit's polling skew before the flip: its learned median report
+    leave it unchanged. Flips are tracked per unit. A flip that reverses
+    before it is answered cancels out (short cycling, net zero).
+    A flip is answered by a meter step in its direction (a stop lowers the
+    power) larger than twice the meter's median report-to-report change, so
+    jitter is no answer. The step counts when reported after the unit's last
+    report still showing the old state (as last seen; HA keeps no older one),
+    at most the unit's polling skew before the flip: a polled entity may show
+    the flip after the meter. The skew is the unit's learned median report
     gap, or the meter's fresh limit while unknown.
     While a flip is unanswered, the held value is no current observation
-    (pending: no learning label). After the reaction window, an unanswered
-    flip is suspicious only for a kind (start/stop) the meter has answered
-    before; a kind it never answered is learned as one it stays silent on.
+    (pending: no learning label). After the reaction window it counts as
+    unanswered; silence is suspicious only for a kind (start/stop) the meter
+    answered reliably before: at least three of its recent flips and 80 %.
+    hvac_action may be derived from setpoint vs temperature and flip without
+    any power change; such flips make the kind unreliable, never suspicious.
     The window is 1.5 x the longest answer lag, at least the meter's fresh
     limit, once three lags are known; 30 min until then. Units in an unknown
     state are left out. One instance per meter; no HA access or persistence.
@@ -672,10 +677,15 @@ class PlantChange:
 
     def __init__(self):
         self._units = {}
-        self._change = None
-        self._reported = None
+        self._flips = {}
+        self._reports = deque(maxlen=2 * CADENCE_WINDOW)
+        self._steps = deque(maxlen=CADENCE_WINDOW)
         self._lags = deque(maxlen=CADENCE_WINDOW)
-        self._answered = set()
+        self._outcomes = {
+            True: deque(maxlen=CADENCE_WINDOW),
+            False: deque(maxlen=CADENCE_WINDOW),
+        }
+        self._known_units = self._active_units = 0
         self.window_s = LAST_KNOWN_MAX_AGE_S
         self.pending = False
 
@@ -691,14 +701,51 @@ class PlantChange:
             and _stamp(getattr(device, "last_updated", None)) is not None
         )
 
+    def _reliable(self, kind):
+        outcomes = self._outcomes[kind]
+        answered = sum(outcomes)
+        return answered >= MIN_INTERVALS and answered >= FIXED_SHARE * len(outcomes)
+
+    def summary(self):
+        """JSON-safe diagnostics: is there any activity signal at all?"""
+        return {
+            "units": self._known_units,
+            "units_with_activity": self._active_units,
+            "start_answers": f"{sum(self._outcomes[True])}/{len(self._outcomes[True])}",
+            "stop_answers": f"{sum(self._outcomes[False])}/{len(self._outcomes[False])}",
+            "pending_flips": len(self._flips),
+        }
+
+    def _held(self, earliest):
+        """The meter value in effect at earliest (last report not after it)."""
+        held = None
+        for reported, value in self._reports:
+            if reported > earliest:
+                break
+            held = value
+        return held
+
     def observe(self, devices, meter, now_datetime, typical=None):
         """Return QualityTracker.observe context: forecast_available (some
-        unit's state is known) and change_expected (an unanswered flip).
-        Sets self.pending while a flip is newer than the meter's answer."""
+        unit's state is known) and change_expected (an unanswered flip of a
+        reliably answered kind). Sets self.pending while a flip is open."""
         now = _stamp(now_datetime)
+        reported = _stamp(getattr(meter, "last_reported", None))
+        value = _number(getattr(meter, "state", None))
+        if (
+            reported is not None
+            and value is not None
+            and (not self._reports or reported > self._reports[-1][0])
+        ):
+            if self._reports and value != self._reports[-1][1]:
+                self._steps.append(abs(value - self._reports[-1][1]))
+            self._reports.append((reported, value))
         known = [d for d in devices or () if self._known(d)] if now else []
+        self._known_units = len(known)
+        self._active_units = 0
         for device in known:
             active = _activity(device)
+            self._active_units += active is not None
             updated = _stamp(device.last_updated)
             seen = _stamp(getattr(device, "last_reported", None)) or updated
             previous = self._units.get(device.entity_id)
@@ -706,26 +753,30 @@ class PlantChange:
             if previous and seen - previous[1] >= cadence.MIN_GAP_S:
                 gaps.append(seen - previous[1])
             if previous and None not in (previous[0], active) and previous[0] != active:
-                at = min(now, updated)
-                skew = (
-                    median(gaps)
-                    if len(gaps) >= MIN_INTERVALS
-                    else cadence.fresh_s(typical)
-                )
-                # After the last report in the old state, within the skew.
-                self._change = (at, active, max(min(previous[1], at), at - skew))
+                if device.entity_id in self._flips:
+                    # Reversed before any answer: net zero.
+                    del self._flips[device.entity_id]
+                else:
+                    at = min(now, updated)
+                    skew = (
+                        median(gaps)
+                        if len(gaps) >= MIN_INTERVALS
+                        else cadence.fresh_s(typical)
+                    )
+                    earliest = max(min(previous[1], at), at - skew)
+                    held = self._held(earliest)
+                    if held is not None:
+                        self._flips[device.entity_id] = {
+                            "at": at,
+                            "kind": active,
+                            "earliest": earliest,
+                            "held": held,
+                            "counted": False,
+                            "suspicious": False,
+                        }
             self._units[device.entity_id] = (active, seen, gaps)
         for entity in set(self._units) - {d.entity_id for d in known}:
             del self._units[entity]
-        reported = _stamp(getattr(meter, "last_reported", None))
-        if reported is not None and reported != self._reported:
-            self._reported = reported
-        if self._change and reported is not None and reported > self._change[2]:
-            at, kind, _ = self._change
-            self._answered.add(kind)
-            if at <= reported <= at + LAST_KNOWN_MAX_AGE_S:
-                self._lags.append(reported - at)
-            self._change = None
         self.window_s = (
             min(
                 LAST_KNOWN_MAX_AGE_S,
@@ -734,12 +785,33 @@ class PlantChange:
             if len(self._lags) >= MIN_INTERVALS
             else LAST_KNOWN_MAX_AGE_S
         )
+        step = 2 * median(self._steps) if len(self._steps) >= MIN_PATTERN else 0
+        latest = self._reports[-1] if self._reports else None
         expected = self.pending = False
-        if self._change and known:
-            at, kind, _ = self._change
-            if now - at > self.window_s:
-                expected = kind in self._answered
-                self.pending = expected
-            else:
+        for entity, flip in list(self._flips.items()):
+            moved = latest[1] - flip["held"] if latest else 0
+            if (
+                latest
+                and latest[0] > flip["earliest"]
+                and (moved if flip["kind"] else -moved) > step
+            ):
+                if not flip["counted"]:
+                    self._outcomes[flip["kind"]].append(True)
+                    lag = latest[0] - flip["at"]
+                    if 0 <= lag <= LAST_KNOWN_MAX_AGE_S:
+                        self._lags.append(lag)
+                del self._flips[entity]
+                continue
+            if now - flip["at"] <= self.window_s:
                 self.pending = True
+                continue
+            if not flip["counted"]:
+                # Judged on earlier evidence; this silence counts from now on.
+                flip["suspicious"] = self._reliable(flip["kind"])
+                self._outcomes[flip["kind"]].append(False)
+                flip["counted"] = True
+            if flip["suspicious"] and known:
+                expected = self.pending = True
+            else:
+                del self._flips[entity]
         return {"forecast_available": bool(known), "change_expected": expected}
