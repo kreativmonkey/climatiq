@@ -114,6 +114,9 @@ def _moves(path, initial, coarse=False):
     count = 0
     for i in sorted(range(len(units)), key=urgency, reverse=True):
         u, original = units[i], initial[i]
+        # A fan trial owns this unit: hold every setting until it hands back.
+        if original.get("locked"):
+            continue
         if coarse:
             options = _coarse_options(u, original)
         else:
