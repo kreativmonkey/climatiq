@@ -499,3 +499,71 @@ async def test_planned_level_blocks_trials(hass, fan_plant, freezer):
         "due": False,
         "reason": "planned_level",
     }
+
+
+async def noise(hass, entry, freezer):
+    (sensor,) = hass.data["climatiq"]
+    sensor.comfort_records.append(
+        {"climate": CLIMATE, "feedback": "too_loud", "at": dt_util.utcnow().isoformat()}
+    )
+    meters(hass)
+    await observe(hass, entry, freezer, 60, "21.6")
+
+
+@pytest.mark.parametrize("fan_plant", [CHAIN], indirect=True)
+async def test_planned_then_assist_raise_returns_to_users_level(
+    hass, fan_plant, freezer
+):
+    entry, writes, _, _ = fan_plant
+    native = entry.runtime_data.native
+    meters(hass)
+    hass.states.async_set(ROOM, "21.6", ROOM_ATTRS)
+    await refresh(hass, entry)
+    for action, before, level in (("mpc", "20%", "40%"), ("assist", "40%", "60%")):
+        step = {"action": action, "before": before, "room_c": 21.6}
+        await native.fan._issue(
+            CLIMATE, level, step, dt_util.utcnow(), native.snapshot()
+        )
+        assert writes[-1] == ("set_fan_mode", {"entity_id": CLIMATE, "fan_mode": level})
+        await echo(hass, entry, level)
+    assert native.data["fan_owned"]["action"] == "assist"
+    assert native.data["fan_owned"]["before"] == "20%"
+    await noise(hass, entry, freezer)
+    assert writes[-1] == DOWN
+    await echo(hass, entry, "20%")
+    assert not native.data.get("fan_owned") and CLIMATE not in native.data["paused"]
+
+
+@pytest.mark.parametrize("fan_plant", [CHAIN], indirect=True)
+async def test_assist_then_planned_raise_returns_to_users_level(
+    hass, fan_plant, freezer
+):
+    entry, writes, _, _ = fan_plant
+    native = entry.runtime_data.native
+    meters(hass)
+    hass.states.async_set(ROOM, "21.6", ROOM_ATTRS)
+    await refresh(hass, entry)
+    step = {"action": "assist", "before": "20%", "room_c": 21.6, "mpc_target_c": 22}
+    await native.fan._issue(CLIMATE, "40%", step, dt_util.utcnow(), native.snapshot())
+    await echo(hass, entry, "40%")
+    # While the assist owns the fan the MPC does not plan, so it cannot add a
+    # planned raise on top; even if it chooses one, nothing is written.
+    native.mpc.fan_response = proven()
+    with patch(
+        "custom_components.climatiq.core.mpc_policy.plan",
+        return_value={
+            "index": 0,
+            "change": {"fan": 60},
+            "power_w": [500] * 8,
+            "rooms_c": [[21.7]] * 8,
+            "steps": [],
+            "reason": "more_heat",
+            "confidence": 1,
+        },
+    ):
+        meters(hass)
+        await observe(hass, entry, freezer, 60, "21.6")
+    assert writes == [UP]
+    assert native.data["fan_owned"]["before"] == "20%"
+    await noise(hass, entry, freezer)
+    assert writes[-1] == DOWN

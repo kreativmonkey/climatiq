@@ -20,6 +20,8 @@ DURATION = timedelta(minutes=15)
 # planning, and neither returns after the legacy 15 minutes.
 MPC_ACTIONS = ("mpc", "mpc_trial")
 TRIAL_DEADLINE_S = 2700
+# Raises that can follow one another on the MPC path; the earliest level wins.
+CHAINED = (*MPC_ACTIONS, "assist")
 
 
 def _window(config, now, remaining=0):
@@ -206,7 +208,7 @@ class FanControl:
         modes = _modes(self.parent.hass.states.get(entity)) or ()
         return (
             owned.get("entity") == entity
-            and owned.get("action") == "mpc"
+            and owned.get("action") in CHAINED
             and owned.get("before") == target
             and low is not None
             and high is not None
@@ -305,12 +307,12 @@ class FanControl:
                 "at": stamp,
             }
             if (
-                step["action"] == "mpc"
+                step["action"] in CHAINED
                 and prior
                 and prior["entity"] == entity
-                and prior["action"] == "mpc"
+                and prior["action"] in CHAINED
             ):
-                # Chained planned raises hand back to the user's level.
+                # Chained raises on the MPC path hand back to the user's level.
                 data["fan_owned"]["before"] = prior["before"]
             _LOGGER.info(
                 "Fan %s confirmed on %s at %s", step["action"], entity, settings[2]
