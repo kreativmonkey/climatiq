@@ -407,10 +407,10 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             return
         for unit in units:
             interval, pattern, longest = cadence.recorder_profile(
-                [
-                    state.last_updated.timestamp()
+                cadence.report_segments(
+                    (state.last_updated.timestamp(), state.state)
                     for state in history.get(unit["temperature"], [])
-                ]
+                )
             )
             if interval is not None:
                 self.trackers.setdefault(
