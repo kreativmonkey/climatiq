@@ -16,6 +16,10 @@ from .fan_levels import next_level, quiet_feedback
 
 _LOGGER = logging.getLogger(__name__)
 DURATION = timedelta(minutes=15)
+# MPC fan actions: a scheduled trial and a planned level. Neither stops MPC
+# planning, and neither returns after the legacy 15 minutes.
+MPC_ACTIONS = ("mpc", "mpc_trial")
+TRIAL_DEADLINE_S = 2700
 
 
 def _window(config, now, remaining=0):
@@ -212,7 +216,19 @@ class FanControl:
         stamp = now.timestamp()
         self.stable.pop(entity, None)
         owned = data.get("fan_owned")
-        if owned and owned["entity"] == entity:
+        if (
+            owned
+            and owned["entity"] == entity
+            and owned["action"] == "mpc"
+            and confirmed
+            and pending
+            and "fan" not in pending
+            and settings
+            and settings[2] == owned["settings"][2]
+        ):
+            # The planner moved the setpoint of a unit whose fan it set.
+            owned["settings"] = settings.copy()
+        elif owned and owned["entity"] == entity:
             data.pop("fan_owned")
             if (
                 confirmed
@@ -353,7 +369,7 @@ class FanControl:
                         and not _window(
                             self.config,
                             check,
-                            1800 if step["action"] == "explore" else 900,
+                            1800 if step["action"] in ("explore", "mpc_trial") else 900,
                         )
                     )
                     or (
@@ -437,6 +453,8 @@ class FanControl:
         if (
             len(active) == 1
             and self.config.get("fan_exploration") is True
+            # MPC schedules its own trials while it controls the system.
+            and not parent.mpc
             and not self.inhibited
             and not command
             and not parent.advance
@@ -490,6 +508,14 @@ class FanControl:
         fresh = entity in parent.allowed and parent._fresh(i)
         room = p["samples"][-1][1] if fresh else None
         explore = owned["action"] == "explore"
+        planned = owned["action"] in MPC_ACTIONS
+        deadline = (
+            TRIAL_DEADLINE_S
+            if owned["action"] == "mpc_trial"
+            else None
+            if planned
+            else 900
+        )
         recovery = owned.get("mpc_target_c")
         if (
             type(recovery) not in (int, float)
@@ -498,11 +524,12 @@ class FanControl:
             recovery = p["min_c"]
         returning = (
             age < 0
-            or age >= 900
+            or (deadline is not None and age >= deadline)
             or (
                 not fresh
                 and (
                     explore
+                    or planned
                     or (
                         entity not in parent.holding and entity not in parent.last_known
                     )
@@ -513,8 +540,8 @@ class FanControl:
             or self._quiet(entity, now)
             or not _window(self.config, now)
             or (explore and summary["phase"] != "probe")
-            or (not explore and fresh and room >= recovery)
-            or bool(command)
+            or (not explore and not planned and fresh and room >= recovery)
+            or (bool(command) and not planned)
         )
         if not returning:
             return True
@@ -526,7 +553,7 @@ class FanControl:
         ):
             info["reason"] = "return_blocked"
             return False
-        if not explore:
+        if not explore and not planned:
             self._record_assist(
                 entity,
                 owned["before"],
@@ -538,6 +565,24 @@ class FanControl:
             )
         await self._issue(entity, owned["before"], {"action": "return"}, now, snapshot)
         return True
+
+    async def manage_mpc(self, profiles, now, snapshot):
+        """Hand back an MPC-owned fan on noise, fan hours, faults or a trial deadline.
+
+        Returns True when a return was requested.
+        """
+        data = self.parent.data
+        owned = data.get("fan_owned")
+        if (
+            self.config.get("fan_control") is not True
+            or not owned
+            or owned["action"] not in MPC_ACTIONS
+            or data["pending"]
+        ):
+            return False
+        self.diagnostics.setdefault(owned["entity"], {})
+        await self._manage(owned, profiles, None, now, snapshot, {"phase": None})
+        return data["pending"] is not None
 
     def _record_assist(self, entity, before, after, start_c, room, age, now):
         gain = round(room - start_c, 3) if room is not None else None

@@ -20,7 +20,7 @@ from homeassistant.util import dt as dt_util
 from . import DOMAIN, quiet
 from .api import BackendError, control
 from .economic import economic_step_valid
-from .fan_control import FanControl
+from .fan_control import MPC_ACTIONS, FanControl
 from .selection import DeviceSelection
 from .core.selection import needs_recovery
 from .selection_repairs import update_selection_issues
@@ -128,7 +128,7 @@ def _valid_fan_step(step, settings):
         and settings[0] == "heat"
         and _finite(settings[1])
         and isinstance(settings[2], str)
-        and step.get("action") in ("assist", "explore", "quieter")
+        and step.get("action") in ("assist", "explore", "quieter", *MPC_ACTIONS)
         and isinstance(step.get("before"), str)
         and step["before"] != settings[2]
         and _finite(step.get("room_c"))
@@ -256,7 +256,8 @@ def _valid_restored(data):
             ):
                 return False
         elif (
-            owned
+            # The planner may move a fan level it owns; nothing else may.
+            (owned and owned.get("action") not in MPC_ACTIONS)
             or not _valid_fan_step(step, settings)
             or data["observed"].get(pending.get("entity"))
             != [*settings[:2], step["before"]]
@@ -1576,7 +1577,7 @@ class NativeControl:
                 (command is None or (cold_owned and "hvac_mode" not in command))
                 and not self.heat_requests
                 and (not waiting or continuation)
-                and not self.data.get("fan_owned")
+                and (self.data.get("fan_owned") or {}).get("action") in (None, "mpc")
                 and not self.advance
                 and not self.advance_pending
                 and not any(u.get("economic_step") for u in units)
@@ -1622,11 +1623,15 @@ class NativeControl:
                         economic = False
             selection = None
             if self.mpc:
+                # An MPC fan level or trial hands back through the MPC itself.
+                if await self.fan.manage_mpc(profiles, now, snapshot):
+                    return
+                owned = self.data.get("fan_owned")
                 priority = bool(
                     requested
                     or continuation
                     or self.data["pending"]
-                    or self.data.get("fan_owned")
+                    or (owned and owned.get("action") not in MPC_ACTIONS)
                     or self.advance
                     or self.advance_pending
                     or (command and ("hvac_mode" in command or economic))
@@ -1655,17 +1660,7 @@ class NativeControl:
                     else {}
                 )
                 if index is None:
-                    if command:
-                        return
-                    if self.entry.data.get(
-                        "fan_exploration"
-                    ) is True and await self.fan.cycle(
-                        profiles, now, snapshot, None, waiting, False, explore_only=True
-                    ):
-                        self.mpc.diagnostics.update(
-                            status="fallback", reason="fan_trial"
-                        )
-                        self.mpc.forecast = {}
+                    # MPC schedules its own fan trials; no legacy exploration.
                     return
                 entity = self.devices[index]
                 if waiting or self._paused(entity) or not self._fresh(index):
@@ -1682,17 +1677,23 @@ class NativeControl:
                     return
                 if label is not None:
                     before = self.data["observed"][entity][2]
-                    step = {
-                        "action": "assist"
-                        if self.fan._next(entity, before) == label
-                        else "quieter",
-                        "before": before,
-                        "room_c": profiles[index]["samples"][-1][1],
-                    }
-                    if step["action"] == "assist":
-                        step["mpc_target_c"] = self.mpc.reference_frame["units"][index][
-                            "target_c"
-                        ]
+                    raising = self.fan._next(entity, before) == label
+                    # A trial probe, a trial hand-back, or a planned level.
+                    action = self.mpc.fan_action or ("mpc" if raising else "quieter")
+                    owned = self.data.get("fan_owned") or {}
+                    if action == "return" and (
+                        owned.get("entity") != entity or owned.get("before") != label
+                    ):
+                        action = "quieter"
+                    step = (
+                        {"action": "return"}
+                        if action == "return"
+                        else {
+                            "action": action,
+                            "before": before,
+                            "room_c": profiles[index]["samples"][-1][1],
+                        }
+                    )
                     await self.fan._issue(entity, label, step, now, snapshot)
                     return
                 command = {

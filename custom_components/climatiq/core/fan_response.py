@@ -132,6 +132,11 @@ def due(state, entity, unit, *, upper, outdoor, now_ts, window, quiet):
         reason = "no_level"
     elif not _number(outdoor, -60, 60):
         reason = "no_outdoor"
+    elif dev and (
+        (dev["results"].get(_pair(unit["fan"], upper), {}).get(_bin(outdoor)) or [0])[0]
+        >= MIN_RESULTS
+    ):
+        reason = "proven"
     elif not window:
         reason = "fan_hours"
     elif quiet:
@@ -147,9 +152,6 @@ def due(state, entity, unit, *, upper, outdoor, now_ts, window, quiet):
     if reason:
         return {"due": False, "reason": reason}
     if dev:
-        record = dev["results"].get(_pair(unit["fan"], upper), {}).get(_bin(outdoor))
-        if record and record[0] >= MIN_RESULTS:
-            return {"due": False, "reason": "proven"}
         recent = [t for t in dev["starts"] if 0 <= now_ts - t < 86400]
         if recent and now_ts - max(recent) < SPACING_S:
             return {"due": False, "reason": "spacing"}
@@ -247,7 +249,9 @@ def step(
     if phase == "returning":
         if unit["fan"] == trial["from"] or now_ts - trial["returned"] >= CONFIRM_S:
             dev["trial"] = None
-        return None
+            return None
+        # Repeat until the echo arrives; the single writer drops duplicates.
+        return "return"
     level = trial["to"] if phase == "probe" else trial["from"]
     reason = (
         "manual"
@@ -278,6 +282,8 @@ def step(
             _sample(trial, "probe_w", power)
         elif now_ts - trial["requested"] >= CONFIRM_S:
             return abort(state, entity, "unconfirmed", now_ts)
+        else:
+            return "probe"
         return None
     _sample(trial, "probe_w", power)
     if now_ts - trial["probe_at"] < PROBE_S:
