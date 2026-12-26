@@ -78,11 +78,17 @@ async def test_measured_trial_and_restore(hass, fan_plant, freezer, outcome):
             return meter[0]
 
     meter = [500]
+    coordinator = entry.runtime_data
+
+    def judged_meter(config, now):
+        coordinator.power = (meter[0], meter[0])
+
     with (
         patch(
             "custom_components.climatiq.coordinator._thermal_reading",
             side_effect=input_value,
         ),
+        patch.object(coordinator, "_judge_power", side_effect=judged_meter),
         patch("custom_components.climatiq.fan_control.fan_plan", side_effect=planner),
     ):
         await refresh(hass, entry)

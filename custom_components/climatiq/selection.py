@@ -96,14 +96,19 @@ class DeviceSelection:
         return True
 
     def _meter_ready(self, now):
+        """watts carries the coordinator's learned meter judgement; only the
+        outdoor sensor still uses a fixed report age here."""
         c = self.control
-        for name, age in (("power_sensor", 75), ("outdoor_temperature", 600)):
+        for name, age in (("power_sensor", None), ("outdoor_temperature", 600)):
             entity = c.entry.data.get(name)
             state = c.hass.states.get(entity) if entity else None
             if (
                 not _live(state)
                 or state.state in ("unknown", "unavailable")
-                or not 0 <= (now - state.last_reported).total_seconds() <= age
+                or (
+                    age is not None
+                    and not 0 <= (now - state.last_reported).total_seconds() <= age
+                )
             ):
                 return False
         return self.watts is not None

@@ -477,7 +477,10 @@ class PredictiveControl:
         except Exception:
             _LOGGER.exception("Could not save ClimatIQ MPC history")
 
-    def prepare(self, now, power, outdoor, plan, defrost):
+    def prepare(self, now, power, outdoor, plan, defrost, power_fresh=False):
+        """power is the coordinator's learned meter judgement (control value);
+        power_fresh says the value is a valid current observation for labels:
+        a fresh report or a plausibly held on-change value."""
         self.forecast = {}
         self.rollout = None
         self.diagnostics = {"status": "inactive"}
@@ -495,11 +498,7 @@ class PredictiveControl:
         self.meter = {
             "ts": now.timestamp(),
             "power_w": power if _verified(meter) else None,
-            "power_fresh": bool(
-                _verified(meter)
-                and power is not None
-                and 0 <= (now - meter.last_reported).total_seconds() <= 300
-            ),
+            "power_fresh": bool(_verified(meter) and power is not None and power_fresh),
         }
         self.inputs = (now, outdoor if _verified(external) else None, plan, defrost)
 

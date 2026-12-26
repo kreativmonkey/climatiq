@@ -12,7 +12,11 @@ missing a beat is suspicious; an on_change sensor's silence is plausible while
 no heartbeat is overdue, the expected change over the silent span (forecast or
 heating head, supplied by the caller) stays below one learned resolution step,
 and the silence is no longer than 1.5 times the longest quiet interval seen
-(at least 30 min, at most 6 h).
+(at least 30 min, at most 6 h). Quiet spans over 20 min are kept apart from
+the 32-interval history, so report bursts cannot push them out.
+The AC power meter uses the same learned judgement (learned=True). Its
+context is the plant's own operating state (PlantChange): an hvac mode or
+action change the meter does not answer makes its silence suspicious.
 For optional inputs, three typical report periods (at least 60 s) mark a
 report late (weight 0.5), never tighten the caller's stale limit.
 Frozen-room suspicion requires an observed hour of unchanged, fresh reports,
@@ -76,13 +80,15 @@ def classify(history, resolution=None):
     return "on_change", median(repeats) if len(repeats) >= 2 else None
 
 
-def quiet_max_s(history, seeded=None):
+def quiet_max_s(history, seeded=None, quiet=()):
     """Longest plausible silence: 1.5 x the longest interval seen, 30 min..6 h.
 
-    seeded is the longest Recorder gap; it counts until live history suffices.
+    quiet holds the live quiet spans; seeded is the longest Recorder gap. It
+    counts until live history suffices, or as long as few live quiet spans
+    exist: a burst of reports says nothing about how long the sensor may rest.
     """
-    longest = max((interval for interval, _ in history), default=0)
-    if seeded and len(history) < MIN_PATTERN:
+    longest = max([interval for interval, _ in history] + list(quiet), default=0)
+    if seeded and (len(history) < MIN_PATTERN or len(quiet) < MIN_PATTERN):
         longest = max(longest, seeded)
     return min(PATTERN_MAX_S, max(cadence.GAP * longest, cadence.MAX_INTERVAL_S))
 
@@ -97,8 +103,14 @@ def judge_silence(
     sibling_alive,
     cap,
     forecast_available=False,
+    change_expected=False,
 ):
-    """Silence beyond the freshness limit: ("plausible"|"suspicious", reason)."""
+    """Silence beyond the freshness limit: ("plausible"|"suspicious", reason).
+
+    forecast_available is True when context can tell whether a change is due
+    (a thermal forecast; for a power meter, a known plant operating state).
+    change_expected is that context's own verdict that a report is overdue.
+    """
     if pattern != "on_change":
         return "suspicious", "report_overdue"
     if heartbeat is not None and age > cadence.MISSED * heartbeat and not sibling_alive:
@@ -110,7 +122,7 @@ def judge_silence(
     if age > cap:
         return "suspicious", "silence_too_long"
     step = resolution or DEFAULT_RESOLUTION_K
-    if expected_change_k is not None and expected_change_k >= step:
+    if change_expected or (expected_change_k is not None and expected_change_k >= step):
         return "suspicious", "change_expected"
     return "plausible", "stable_context"
 
@@ -255,6 +267,7 @@ class QualityTracker:
         self._source = None
         self._intervals = deque(maxlen=CADENCE_WINDOW)
         self._history = deque(maxlen=CADENCE_WINDOW)
+        self._quiet = deque(maxlen=CADENCE_WINDOW)
         self._steps = deque(maxlen=CADENCE_WINDOW)
         self._silence = "none"
         self._reported = None
@@ -280,7 +293,7 @@ class QualityTracker:
     def _quiet_max(self):
         seeded = self._seed_longest
         mine = seeded and (self._source is None or self._source[0] == seeded[0])
-        return quiet_max_s(self._history, seeded[1] if mine else None)
+        return quiet_max_s(self._history, seeded[1] if mine else None, self._quiet)
 
     def typical(self):
         """Live cadence once real reports agree on one, else the seed, else
@@ -417,6 +430,8 @@ class QualityTracker:
         expected_change_k=None,
         sibling_alive=False,
         forecast_available=False,
+        learned=False,
+        change_expected=False,
     ):
         """Return JSON-safe quality; invalid configuration raises ValueError.
 
@@ -431,6 +446,8 @@ class QualityTracker:
         device keeps reporting.
         A frozen-room veto must check both status == "suspect" and
         reason == "frozen_with_response"; other suspect reasons are diagnostics.
+        learned=True judges a non-room input (the power meter) like a room
+        sensor: learned cadence and pattern instead of max_age_s.
         """
         now = _stamp(now_datetime)
         if now is None or type(max_age_s) not in (int, float):
@@ -438,14 +455,15 @@ class QualityTracker:
         limit = _number(max_age_s)
         if limit is None or not 1 <= limit <= MAX_OPTIONAL_AGE_S:
             raise ValueError("max_age_s must be in [1, 3600]")
-        self._room = room
+        learn = room or learned is True
+        self._room = learn
         self._silence = "none"
-        # Room limits derive from the learned cadence, never from max_age_s.
-        limit = cadence.fresh_s(self.typical()) if room else limit
-        horizon = LAST_KNOWN_MAX_AGE_S if room else limit
+        # Learned limits derive from the cadence, never from max_age_s.
+        limit = cadence.fresh_s(self.typical()) if learn else limit
+        horizon = LAST_KNOWN_MAX_AGE_S if learn else limit
         if self._now is not None and now < self._now:
             self.__init__()
-            self._room = room
+            self._room = learn
             self._now = now
             return self._result("suspect", None, None, limit, "clock_reversed")
         interrupted = self._now is not None and now - self._now > horizon
@@ -460,10 +478,10 @@ class QualityTracker:
             kept = (self._seed, self._seed_pattern, self._seed_longest)
             self.__init__()
             self._seed, self._seed_pattern, self._seed_longest = kept
-            self._room = room
+            self._room = learn
             self._source, self._now = source, now
             interrupted = True
-            limit = cadence.fresh_s(self.typical()) if room else limit
+            limit = cadence.fresh_s(self.typical()) if learn else limit
         value = _number(getattr(state, "state", None))
         reported = _stamp(getattr(state, "last_reported", None))
         changed = _stamp(getattr(state, "last_changed", None))
@@ -482,7 +500,7 @@ class QualityTracker:
             self._episode, self._broken = None, True
             return self._result("suspect", None, None, limit, "invalid_timestamps")
         age, changed_age = now - reported, now - changed
-        if room:
+        if learn:
             # Learn from every real report, also one first seen after the
             # freshness limit; staleness must never stop learning.
             if reported != self._reported and age <= horizon:
@@ -491,6 +509,9 @@ class QualityTracker:
                     moved = value != self._value
                     if cadence.MIN_GAP_S <= interval <= PATTERN_MAX_S:
                         self._history.append((interval, moved))
+                        # Only spans this long can raise quiet_max above 30 min.
+                        if interval > cadence.MAX_INTERVAL_S / cadence.GAP:
+                            self._quiet.append(interval)
                         now_c = _room_c(value, unit)
                         then_c = _room_c(self._value, unit)
                         if moved and None not in (now_c, then_c):
@@ -512,6 +533,7 @@ class QualityTracker:
                     sibling_alive=sibling_alive is True,
                     cap=self._quiet_max(),
                     forecast_available=forecast_available is True,
+                    change_expected=change_expected is True,
                 )
                 if self._silence == "plausible":
                     return self._result("stable", age, changed_age, limit, reason)
@@ -557,3 +579,86 @@ class QualityTracker:
             limit,
             "reported_unchanged" if changed < reported else "recent_report",
         )
+
+
+class PlantChange:
+    """The plant's own operating state as context for an on-change power meter.
+
+    A change of hvac mode or hvac action that the climate entities report
+    must move the compressor power, so the meter should answer it. A meter
+    report within the reaction window before or after the change counts (a
+    polled climate entity may show the change after the meter did). Setpoint
+    and fan changes are no evidence: inside a unit's dead band they leave the
+    power unchanged, and an on-change meter then rightly stays silent.
+    The reaction window is learned from answered changes (1.5 x the longest
+    lag, at least the meter's fresh limit); until three are seen it is the
+    30 min bootstrap. One instance per meter; no HA access, I/O or persistence.
+    """
+
+    def __init__(self):
+        self._signature = None
+        self._changed = None
+        self._reported = None
+        self._lags = deque(maxlen=CADENCE_WINDOW)
+        self.window_s = LAST_KNOWN_MAX_AGE_S
+
+    @staticmethod
+    def _known(device):
+        attrs = getattr(device, "attributes", None)
+        return (
+            isinstance(attrs, Mapping)
+            and not attrs.get("restored")
+            and not attrs.get("assumed_state")
+            and getattr(device, "state", None) not in (None, "unknown", "unavailable")
+            and _stamp(getattr(device, "last_updated", None)) is not None
+        )
+
+    def observe(self, devices, meter, now_datetime, typical=None):
+        """Return QualityTracker.observe context: forecast_available (the
+        plant state is known) and change_expected (an unanswered change)."""
+        now = _stamp(now_datetime)
+        devices = list(devices or ())
+        known = now is not None and bool(devices) and all(map(self._known, devices))
+        if known:
+            signature = {
+                d.entity_id: (d.state, d.attributes.get("hvac_action")) for d in devices
+            }
+            if self._signature is not None and signature != self._signature:
+                moved = [
+                    _stamp(d.last_updated)
+                    for d in devices
+                    if self._signature.get(d.entity_id) != signature[d.entity_id]
+                ]
+                self._changed = min(now, max(moved))
+            self._signature = signature
+        else:
+            # A change during an unknown state has no reliable time.
+            self._signature = None
+        reported = _stamp(getattr(meter, "last_reported", None))
+        if reported is not None and reported != self._reported:
+            changed = self._changed
+            if (
+                changed is not None
+                and self._reported is not None
+                and self._reported < changed <= reported
+                and reported - changed <= LAST_KNOWN_MAX_AGE_S
+            ):
+                self._lags.append(reported - changed)
+            self._reported = reported
+        self.window_s = (
+            min(
+                LAST_KNOWN_MAX_AGE_S,
+                max(cadence.fresh_s(typical), cadence.GAP * max(self._lags)),
+            )
+            if len(self._lags) >= MIN_INTERVALS
+            else LAST_KNOWN_MAX_AGE_S
+        )
+        changed = self._changed
+        expected = bool(
+            known
+            and changed is not None
+            and reported is not None
+            and reported < changed - self.window_s
+            and now - changed > self.window_s
+        )
+        return {"forecast_available": known, "change_expected": expected}

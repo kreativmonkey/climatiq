@@ -31,7 +31,12 @@ from .economic import compare
 from .habitat import Habitat
 from .learning import Learning
 from . import cadence
-from .quality import QualityTracker, SiblingEvidence, LAST_KNOWN_MAX_AGE_S
+from .quality import (
+    LAST_KNOWN_MAX_AGE_S,
+    PlantChange,
+    QualityTracker,
+    SiblingEvidence,
+)
 from .planning import Planning
 from .reference import Reference
 from .native import NativeControl, input_snapshot, shadow_assessment
@@ -104,8 +109,13 @@ def _thermal_reading(hass, entity_id, now, kind, max_age_s=OPTIONAL_MAX_AGE):
         return None
     age = (now - state.last_reported).total_seconds()
     # Labels must be close to the observation time, not carried-forward values.
+    # max_age_s=None: the caller judged the report's age (learned cadence).
     maximum_age = 60 if kind in ("room", "climate") else max_age_s
-    if not 0 <= age <= maximum_age or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+    if (
+        age < 0
+        or (maximum_age is not None and age > maximum_age)
+        or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE)
+    ):
         return None
     if kind in ("temperature", "room", "climate", "humidity"):
         return _reading(
@@ -176,6 +186,9 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         self.sibling_evidence = {}
         self.bridged = {}
         self.head_at_report = {}
+        self.plant_change = PlantChange()
+        # (control_w, label_w) from the learned power judgement of this cycle.
+        self.power = (None, None)
         self.optional_age = entry.data.get("optional_max_age_s", OPTIONAL_MAX_AGE)
         super().__init__(
             hass,
@@ -385,7 +398,10 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         from homeassistant.components.recorder.history import get_significant_states
 
         units = [u for u in self.config_entry.data["units"] if u.get("temperature")]
-        sensors = sorted({u["temperature"] for u in units})
+        meter = self.config_entry.data.get("power_sensor")
+        sensors = sorted(
+            {u["temperature"] for u in units} | ({meter} if meter else set())
+        )
         if not sensors:
             return
         end = dt_util.utcnow()
@@ -405,17 +421,18 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         except Exception:
             _LOGGER.debug("Recorder report history unavailable", exc_info=True)
             return
-        for unit in units:
+        keys = [(("room", u["climate"]), u["temperature"]) for u in units]
+        for key, sensor in keys + ([(("power", meter), meter)] if meter else []):
             interval, pattern, longest = cadence.recorder_profile(
                 cadence.report_segments(
                     (state.last_updated.timestamp(), state.state)
-                    for state in history.get(unit["temperature"], [])
+                    for state in history.get(sensor, [])
                 )
             )
             if interval is not None:
-                self.trackers.setdefault(
-                    ("room", unit["climate"]), QualityTracker()
-                ).seed(unit["temperature"], interval, pattern, longest)
+                self.trackers.setdefault(key, QualityTracker()).seed(
+                    sensor, interval, pattern, longest
+                )
 
     def clear_sensor_issues(self):
         for sensor in self.last_valid_report:
@@ -597,9 +614,62 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             ),
         }
 
+    def _judge_power(self, config, now):
+        """One learned judgement of the AC power meter for every path.
+
+        Sets self.power = (control_w, label_w). The meter's cadence and
+        pattern are learned (Recorder-seeded); silence of an on-change meter
+        stays valid while plausible: within the learned quiet span and no
+        plant operating change it failed to answer (quality.PlantChange).
+        Fresh or plausibly held values are valid observations for learning
+        labels too. While the pattern is still unknown, a report up to 30 min
+        old is used for control only (last_known), as for room sensors.
+        """
+        self.power = (None, None)
+        source = config.get("power_sensor")
+        if not source:
+            return None
+        state = self.hass.states.get(source)
+        tracker = self.trackers.setdefault(("power", source), QualityTracker())
+        context = self.plant_change.observe(
+            [self.hass.states.get(u["climate"]) for u in config["units"]],
+            state,
+            now,
+            tracker.typical(),
+        )
+        quality = tracker.observe(state, now, learned=True, **context)
+        quality["reaction_window_s"] = round(self.plant_change.window_s, 3)
+        value = _thermal_reading(self.hass, source, now, "power", None)
+        if state is not None and (
+            state.attributes.get("restored") or state.attributes.get("assumed_state")
+        ):
+            value = None
+            quality.update(status="missing", reason="restored")
+        elif value is None and quality["status"] not in ("missing", "suspect"):
+            quality.update(status="missing", reason="invalid_value")
+        label = value if quality["status"] in ("fresh", "stable") else None
+        control = label
+        if (
+            value is not None
+            and label is None
+            and quality["status"] == "stale"
+            and quality.get("pattern") == "unknown"
+            and not context["change_expected"]
+            and quality["age_s"] <= LAST_KNOWN_MAX_AGE_S
+        ):
+            quality.update(status="last_known", reason="assumed_unchanged")
+            control = value
+        if label is None:
+            quality["weight"] = 0.0
+        self.input_quality[source] = quality
+        self.power = (control, label)
+        return quality
+
     def _optional(self, source, now, kind):
         if not source:
             return None
+        if kind == "power":
+            return self.power[1]
         state = self.hass.states.get(source)
         q = self.trackers.setdefault(("optional", source), QualityTracker()).observe(
             state, now, max_age_s=self.optional_age
@@ -651,6 +721,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
 
     async def _async_thermal(self, config, now):
         """Keep optional ML inputs separate from all control and backend payloads."""
+        # Learning rows carry this timestamp; judge the meter at it.
+        self._judge_power(config, now)
         common = {
             "outdoor_c": self._optional(
                 config.get("outdoor_temperature"), now, "temperature"
@@ -792,6 +864,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             for sensor in self.hass.data.get(DOMAIN, ())
             if sensor.coordinator is self and self.native
         }
+        self._judge_power(config, now)
         rooms = []
         for unit in config["units"]:
             preference = preferences.get(unit["climate"], {})
@@ -833,9 +906,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                         "temperature",
                         1800,
                     ),
-                    _thermal_reading(
-                        self.hass, config.get("power_sensor"), now, "power", 300
-                    ),
+                    self.power[1],
                     self.planning.plan,
                     self.native,
                     self._air_frame(config, now),
@@ -908,13 +979,26 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             key = unit["climate"]
             if key in self.room_quality:
                 result["room_sensor_quality"] = self.room_quality[key]
+            power_quality = self.input_quality.get(config.get("power_sensor"))
+            if power_quality is not None:
+                result["power_quality"] = {
+                    k: power_quality.get(k)
+                    for k in (
+                        "status",
+                        "reason",
+                        "age_s",
+                        "pattern",
+                        "heartbeat_s",
+                        "typical_interval_s",
+                        "quiet_max_s",
+                        "reaction_window_s",
+                    )
+                }
             result.update(self.learning.diagnostics(key, payload["outdoor_c"]))
         economics = []
         if self.planning.configured and (self.native or self.shadow):
             current = dt_util.utcnow()
-            watts = _thermal_reading(
-                self.hass, config.get("power_sensor"), current, "power", 300
-            )
+            watts = self.power[0]
             economics = await compare(
                 self.hass,
                 config,
@@ -958,9 +1042,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     info.get("occupancy_plan", {}).get("mode") == "home"
                     for info in diagnostics
                 )
-                self.native.selection.watts = _thermal_reading(
-                    self.hass, config.get("power_sensor"), dt_util.utcnow(), "power", 75
-                )
+                self.native.selection.watts = self.power[1]
                 self.native.selection.inhibited = self.activity.get(
                     "defrost_state"
                 ) in ("possible", "active")
@@ -982,9 +1064,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 }
                 self.native.mpc.prepare(
                     current,
-                    _thermal_reading(
-                        self.hass, config.get("power_sensor"), current, "power", 1800
-                    ),
+                    self.power[0],
                     _thermal_reading(
                         self.hass,
                         config.get("outdoor_temperature"),
@@ -994,6 +1074,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     ),
                     self.planning.plan,
                     self.activity.get("defrost_state") in ("possible", "active"),
+                    power_fresh=self.power[1] is not None,
                 )
             if config.get("fan_control") is True:
                 fan = self.native.fan
@@ -1002,9 +1083,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     for u, p in zip(config["units"], profiles, strict=True)
                 }
                 current = dt_util.utcnow()
-                fan.watts = _thermal_reading(
-                    self.hass, config.get("power_sensor"), current, "power", 75
-                )
+                fan.watts = self.power[1]
                 fan.outdoor = _thermal_reading(
                     self.hass, config.get("outdoor_temperature"), current, "temperature"
                 )
