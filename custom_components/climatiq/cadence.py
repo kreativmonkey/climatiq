@@ -39,6 +39,9 @@ JITTER = 0.1
 MIN_FRESH_S = 60
 MIN_GAP_S = 10
 PHASE_TOLERANCE = 0.1
+# A Recorder cadence must explain a real share of the history, so a few
+# startup reads or bursts after restarts cannot define it.
+MIN_CLUSTER_SHARE = 0.1
 BOOTSTRAP_FRESH_S = 300
 # Plausibility bound for a learned interval; also the last-known horizon.
 MAX_INTERVAL_S = 30 * 60
@@ -59,12 +62,16 @@ def _gaps(stamps):
     return sorted(b - a for a, b in zip(ordered, ordered[1:]) if MIN_GAP_S <= b - a)
 
 
-def _cluster(gaps, members):
-    """Median of the lowest cluster [m, 1.5 m] with enough members."""
-    gaps = [gap for gap in gaps if MIN_GAP_S <= gap <= MAX_INTERVAL_S]
+def _cluster(gaps, members, share=0):
+    """Median of the lowest cluster [m, 1.5 m] with enough members.
+
+    share additionally requires that fraction of all gaps in the cluster.
+    """
+    gaps = sorted(gap for gap in gaps if MIN_GAP_S <= gap <= MAX_INTERVAL_S)
+    needed = max(members, share * len(gaps))
     for low in gaps:
         cluster = [gap for gap in gaps if low <= gap <= GAP * low]
-        if len(cluster) >= members:
+        if len(cluster) >= needed:
             return median(cluster)
     return None
 
@@ -153,14 +160,49 @@ def estimate(stamps):
     """Typical interval from Recorder rows (state changes only).
 
     Unchanged reports are not stored, so rows are k*T apart. Return the median
-    of the smallest cluster [m, 1.5 m] with at least three members; isolated
-    bursts, resends or attribute-only rows (< 10 s) cannot define the cadence.
+    of the smallest cluster [m, 1.5 m] with at least three members and 10 % of
+    all gaps; isolated bursts, resends or attribute-only rows (< 10 s) cannot
+    define the cadence.
     """
-    return _cluster(_gaps(stamps), 3)
+    return _cluster(_gaps(stamps), 3, MIN_CLUSTER_SHARE)
+
+
+def _number(state):
+    try:
+        value = float(state)
+    except (TypeError, ValueError):
+        return None
+    return value if value == value and abs(value) != float("inf") else None
+
+
+def report_segments(rows):
+    """Split Recorder rows [(stamp, state), ...] into runs of real reports.
+
+    A row that is not a number (unavailable, unknown after an HA or sensor
+    restart) ends a run, and the first value after it is dropped: it is the
+    restored or initially read value at an arbitrary phase, not a report on
+    the sensor's own schedule. Gaps are only measured inside a run.
+    """
+    segments, current, broken = [], [], False
+    for stamp, state in sorted(rows, key=lambda row: row[0]):
+        if _number(state) is None:
+            if current:
+                segments.append(current)
+            current, broken = [], True
+        elif broken:
+            broken = False
+        else:
+            current.append(stamp)
+    if current:
+        segments.append(current)
+    return segments
 
 
 def recorder_profile(stamps):
     """(interval, pattern, longest_gap) seed from Recorder change rows.
+
+    stamps is one list of change times or a list of runs from
+    report_segments; gaps never span two runs.
 
     longest_gap (capped at 6 h) bounds plausible silence right after a restart,
     before live history exists.
@@ -171,10 +213,11 @@ def recorder_profile(stamps):
     For on_change sensors T is the cadence while the value changes (a ramp);
     the silence judgement, not T, decides about their quiet periods.
     """
-    interval = estimate(stamps)
+    runs = stamps if stamps and isinstance(stamps[0], (list, tuple)) else [stamps]
+    gaps = sorted(gap for run in runs for gap in _gaps(run))
+    interval = _cluster(gaps, 3, MIN_CLUSTER_SHARE)
     if interval is None:
         return None, "unknown", None
-    gaps = _gaps(stamps)
     longest = min(PATTERN_MAX_S, max(gaps)) if gaps else None
     long = [gap for gap in gaps if gap > GAP * interval]
     if len(long) < 3:

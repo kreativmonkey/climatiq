@@ -283,10 +283,23 @@ class QualityTracker:
         return quiet_max_s(self._history, seeded[1] if mine else None)
 
     def typical(self):
+        """Live cadence once real reports agree on one, else the seed, else
+        the median of the live intervals.
+
+        A few startup reads or bursts right after a restart are no cadence:
+        live intervals count only as a consistent cluster (cadence._cluster).
+        """
         if len(self._intervals) >= MIN_INTERVALS:
-            return median(self._intervals)
+            live = cadence._cluster(
+                list(self._intervals), MIN_INTERVALS, cadence.MIN_CLUSTER_SHARE
+            )
+            if live is not None:
+                return live
         if self._seed and (self._source is None or self._source[0] == self._seed[0]):
             return self._seed[1]
+        # No seed to fall back to (a new sensor, not a restart): the median.
+        if len(self._intervals) >= MIN_INTERVALS:
+            return median(self._intervals)
         return None
 
     def pattern(self):

@@ -448,3 +448,97 @@ def test_head_alone_does_not_extend_plausible_silence_beyond_30_minutes():
     late = quiet(tracker, 1801, **head_only)
     assert (late["silence"], late["reason"]) == ("suspicious", "silence_too_long")
     assert quiet(tracker, 1801, **STABLE)["silence"] == "plausible"
+
+
+def restarted_rows(period, restarts, hours=24):
+    """Recorder rows of a fixed sensor with HA restarts in between.
+
+    Each restart writes unavailable, unknown and the restored value about a
+    minute later at an arbitrary phase; real reports then resume on the grid.
+    """
+    rows = []
+    t = 0.0
+    step = 0
+    while t < hours * 3600:
+        rows.append((t, f"{20 + (step % 3) * 0.01:.2f}"))
+        step += 1
+        t += period * (1 + step % 3)  # unchanged reports are not recorded
+    for index in range(restarts):
+        start = (index + 1) * hours * 3600 / (restarts + 1) + 17 * index
+        rows += [(start, "unavailable"), (start + 1.5, "unknown"), (start + 54, "20.5")]
+    return sorted(rows)
+
+
+@pytest.mark.parametrize("restarts", [0, 2, 5])
+@pytest.mark.parametrize("period", [300.1, 600])
+def test_recorder_profile_ignores_restart_artefacts(period, restarts):
+    segments = cadence.report_segments(restarted_rows(period, restarts))
+    interval, pattern, _ = cadence.recorder_profile(segments)
+    assert interval == pytest.approx(period)
+    assert pattern == "fixed"
+
+
+def test_report_segments_split_at_invalid_rows_and_drop_the_restored_value():
+    rows = [
+        (0, "20"),
+        (300, "20.1"),
+        (500, "unavailable"),
+        (501.5, "unknown"),
+        (554, "20.1"),  # restored value at an arbitrary phase
+        (600, "20.2"),
+        (900, "20.3"),
+        (1000, "nan"),
+        (1010, "20.3"),
+    ]
+    assert cadence.report_segments(rows) == [[0, 300], [600, 900]]
+
+
+def test_recorder_profile_ignores_startup_read_bursts():
+    """A cyclic 180 s sensor read several times right after each restart."""
+    rows, t = [], 0.0
+    while t < 24 * 3600:
+        rows.append((t, "22.7"))
+        t += 180
+    for index in range(5):
+        start = 3600 * (4 * index + 2) + 41
+        rows += [(start, "unavailable"), (start + 60, "22.7")]
+        rows += [(start + 60 + extra, "22.7") for extra in (12, 25, 42)]
+    interval, _, _ = cadence.recorder_profile(cadence.report_segments(rows))
+    assert interval == pytest.approx(180)
+
+
+def test_live_startup_reads_do_not_override_the_seed():
+    """Reads right after a restart are no cadence; the seed stays until real
+    reports agree on one."""
+    tracker = QualityTracker()
+    tracker.seed("sensor.room", 180, "fixed")
+    t = 0
+    for extra in (0, 13, 39, 77):  # startup reads, then the cyclic grid
+        tracker.observe(sensor(t + extra), at(t + extra + 1), room=True)
+    assert tracker.typical() == 180
+    for k in range(1, 4):
+        tracker.observe(sensor(77 + 180 * k), at(77 + 180 * k + 1), room=True)
+    assert tracker.typical() == pytest.approx(180)
+
+
+def live_tracker(intervals, seed=None):
+    tracker = QualityTracker()
+    if seed:
+        tracker.seed("sensor.room", seed)
+    t = 0.0
+    tracker.observe(sensor(t), at(t + 1), room=True)
+    for interval in intervals:
+        t += interval
+        tracker.observe(sensor(t), at(t + 1), room=True)
+    return tracker
+
+
+def test_live_cadence_is_the_base_interval_in_any_arrival_order():
+    # A missed report first, then mostly regular reports with a few misses.
+    tracker = live_tracker([600] + [300] * 26 + [600] * 5)
+    assert tracker.typical() == pytest.approx(300)
+
+
+def test_live_cadence_without_seed_falls_back_to_the_median():
+    tracker = live_tracker([40, 400, 1500])
+    assert tracker.typical() == 400

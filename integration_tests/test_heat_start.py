@@ -511,6 +511,35 @@ async def test_recorder_seeds_cadence_after_restart(hass, heat_plant):
     assert entry.runtime_data.room_quality[CLIMATE]["pattern"] == "fixed"
 
 
+async def test_recorder_seed_ignores_restart_rows(hass, heat_plant):
+    """unavailable/unknown and the restored value never define the cadence."""
+    from types import SimpleNamespace
+
+    entry, _, requests, _, _ = heat_plant
+    now = dt_util.utcnow()
+    ages = [600 * k for k in (40, 38, 37, 34, 33, 30, 29, 27, 26, 25, 20, 19)]
+    rows = [(age, "20") for age in ages]
+    for start in (45 * 600, 15 * 600 + 77, 10 * 600 + 13):
+        rows += [(start, "unavailable"), (start - 1.5, "unknown"), (start - 54, "20")]
+    rows = [
+        SimpleNamespace(last_updated=now - timedelta(seconds=age), state=state)
+        for age, state in sorted(rows, reverse=True)
+    ]
+    with (
+        patch("homeassistant.components.recorder.get_instance", return_value=hass),
+        patch(
+            "homeassistant.components.recorder.history.get_significant_states",
+            return_value={ROOM: rows},
+        ),
+    ):
+        await entry.runtime_data.seed_cadence()
+    entry.runtime_data.samples[CLIMATE].clear()
+    await refresh(hass, entry)
+    assert entry.runtime_data.room_quality[CLIMATE]["typical_interval_s"] == 600
+    assert requests[-1]["units"][0]["report_interval_s"] == 600
+    assert entry.runtime_data.room_quality[CLIMATE]["pattern"] == "fixed"
+
+
 async def test_recorder_seeds_an_on_change_pattern(hass, heat_plant):
     """After a restart a rare on_change sensor is not reported as silent."""
     from types import SimpleNamespace
