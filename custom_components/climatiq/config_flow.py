@@ -1145,7 +1145,13 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     taken.add(source)
             unit.pop("fan_feedback", None)
             if feedback := user_input.get("fan_feedback"):
-                if self._fan_feedback_valid(feedback, taken | {humidity}):
+                # One feedback per unit, and no room sensor of any unit.
+                claimed = taken | {humidity}
+                for other in self._units:
+                    claimed.update(
+                        (other.get("temperature"), other.get("fan_feedback"))
+                    )
+                if self._fan_feedback_valid(feedback, claimed):
                     unit["fan_feedback"] = feedback
                 else:
                     errors["fan_feedback"] = "invalid_fan_feedback"

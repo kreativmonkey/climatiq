@@ -210,6 +210,97 @@ def test_numeric_echo_is_no_delivery_evidence():
     assert out["status"] == "echo" and out["delivered"] is None
 
 
+def on_change(state, t, level, value, *, lag=20.0, mode="heat", gap=900):
+    """One command followed by a single on-change report ``lag`` s later."""
+    ff.observe(
+        state,
+        E,
+        source=SRC,
+        value=value,
+        reported_ts=t + lag,
+        now_ts=t + max(lag, 0) + 30,
+        mode=mode,
+        level=level,
+        command_ts=t,
+        context="active",
+    )
+    return t + gap
+
+
+def test_consistent_but_diverging_inverter_is_no_echo():
+    """18/31/47 % for 20/40/60 %: one value per level, but not the command."""
+    state, t = {}, T0
+    for k in range(12):
+        level = (20, 40, 60)[k % 3]
+        t = on_change(state, t, level, str({20: 18, 40: 31, 60: 47}[level]))
+    out = ff.assess(state, E, now_ts=t)
+    assert out["status"] != "echo"
+    # An exact affine code of the command (here a step number) is an echo.
+    state, t = {}, T0
+    for k in range(12):
+        level = (20, 40, 60)[k % 3]
+        t = on_change(state, t, level, str(level // 20), lag=0.5)
+    assert ff.assess(state, E, now_ts=t)["status"] == "echo"
+
+
+def test_inconsistent_or_spontaneous_values_are_no_echo():
+    speeds = {20: "speed 1", 40: "speed 2", 60: "speed 3"}
+    # The same command once answered with another value.
+    state, t = {}, T0
+    for k in range(9):
+        level = (20, 40, 60)[k % 3]
+        t = on_change(state, t, level, "speed 3" if k == 4 else speeds[level], lag=1)
+    assert ff.assess(state, E, now_ts=t)["status"] != "echo"
+    # A change without any command is evidence of a real sensor until it decays.
+    state, t = {}, T0
+    for k in range(9):
+        level = (20, 40, 60)[k % 3]
+        t = on_change(state, t, level, speeds[level], lag=1)
+    assert ff.assess(state, E, now_ts=t)["status"] == "echo"
+    ff.observe(
+        state,
+        E,
+        source=SRC,
+        value="speed 1",
+        reported_ts=t - 300,
+        now_ts=t,
+        mode="heat",
+        level=60,
+        context="active",
+    )
+    assert ff.assess(state, E, now_ts=t)["status"] != "echo"
+    for k in range(ff.HISTORY * 2):
+        level = (20, 40, 60)[k % 3]
+        t = on_change(state, t, level, speeds[level], lag=1)
+    assert ff.assess(state, E, now_ts=t)["status"] == "echo"
+
+
+def test_echo_with_switch_offs_is_still_an_echo():
+    """Off leaves a KNX speed report unchanged; that is no command response."""
+    speeds = {20: "speed 1", 40: "speed 2", 60: "speed 3"}
+    state, t = {}, T0
+    for k in range(20):
+        level = (20, 40, 60)[k % 3]
+        if k % 4 == 3:
+            # Switched off: the sensor reports its last value once more.
+            ff.observe(
+                state,
+                E,
+                source=SRC,
+                value=state[E]["last"][1],
+                reported_ts=t + 1,
+                now_ts=t + 30,
+                mode="off",
+                level=level,
+                command_ts=t,
+            )
+            t += 900
+            continue
+        t = on_change(state, t, level, speeds[level], lag=1)
+    out = ff.assess(state, E, now_ts=t)
+    assert out["status"] == "echo", (out, state[E]["echo"])
+
+
 def test_real_categorical_feedback_is_measured():
     """A text feedback that lags the command and shows idle while commanded."""
     state, t = {}, T0
@@ -317,15 +408,17 @@ def trial_unit(fan=20, room=22.0):
     }
 
 
-def run_trial(delivered):
+def run_trial(delivered, settle=0):
+    """``delivered``: judgement per probe tick, or a callable of the tick offset."""
+    judge = delivered if callable(delivered) else lambda t: delivered
     state = {}
     fr.start(state, E, trial_unit(), to=40, outdoor=3.0, now_ts=T0, others=())
     fr.set_baseline_prediction(state, E, 22.0)
     kw = {"others": (), "power": 400}
     for t in range(0, 900, 60):
-        fr.step(state, E, trial_unit(), now_ts=T0 + t, delivered=delivered, **kw)
+        fr.step(state, E, trial_unit(), now_ts=T0 + t, delivered=judge(t), **kw)
     assert fr.step(state, E, trial_unit(), now_ts=T0 + 900, **kw) == "probe"
-    fr.step(state, E, trial_unit(40), now_ts=T0 + 960, delivered=delivered, **kw)
+    fr.step(state, E, trial_unit(40), now_ts=T0 + 960, delivered=None, **kw)
     fr.set_counterfactual(state, E, 21.95)
     commands = []
     for t in range(1020, 2820, 60):
@@ -335,7 +428,7 @@ def run_trial(delivered):
                 E,
                 trial_unit(40, 22.1),
                 now_ts=T0 + t,
-                delivered=delivered,
+                delivered=None if t - 960 < settle else judge(t),
                 power=500,
                 others=(),
             )
@@ -361,6 +454,32 @@ def test_trial_counted_when_delivered_and_unchanged_without_evidence():
     # Without evidence the trial is exactly as before.
     assert "delivered" not in blind[E]["last"]
     assert blind[E]["results"]["20>40"]["0"][0] == 1
+
+
+def test_delivery_needs_enough_judged_ticks_and_a_clear_majority():
+    # Judged only after the settle time and in active heating (None otherwise):
+    # too few judged ticks give no judgement at all.
+    few, _ = run_trial(lambda t: False if t > 2700 else None)
+    assert few[E]["last"]["outcome"] == "completed"
+    assert "delivered" not in few[E]["last"]
+    # Not delivered needs at least two thirds of the judged ticks.
+    split, _ = run_trial(lambda t: (t // 60) % 2 == 0)
+    assert split[E]["last"]["outcome"] == "completed"
+    # A tie records no delivery.
+    assert "delivered" not in split[E]["last"]
+    mostly, _ = run_trial(lambda t: (t // 60) % 4 != 0)
+    assert mostly[E]["last"]["delivered"] is True
+    clear, _ = run_trial(lambda t: (t // 60) % 4 == 0)
+    assert clear[E]["last"]["outcome"] == "not_delivered"
+
+
+def test_corrupt_delivery_record_is_dropped_on_restore():
+    state, _ = run_trial(None)
+    fr.start(state, E, trial_unit(), to=40, outdoor=3.0, now_ts=T0 + 9e4, others=())
+    state[E]["trial"]["delivery"] = ["x", 1]
+    assert not fr.valid_state(state) and fr.restore(state) == {}
+    state[E]["trial"]["delivery"] = [2, 1]
+    assert fr.valid_state(state)
 
 
 # --- activity evidence for device response -----------------------------------

@@ -30,6 +30,8 @@ FEEDBACK = "sensor.synthetic_fan_vibration"
 FEEDBACK_ATTRS = {"unit_of_measurement": "m/s²", "state_class": "measurement"}
 WITH_FEEDBACK = {
     **TRIAL,
+    # Delivery is judged only while the unit reports active heating.
+    "attrs": {**TRIAL["attrs"], "hvac_action": "heating"},
     "config": {
         **TRIAL["config"],
         "units": [
@@ -200,6 +202,29 @@ async def test_echo_feedback_gives_no_delivery_evidence(hass, fan_plant, freezer
     assert last["outcome"] == "completed" and "delivered" not in last
     assert mpc.feedback[CLIMATE]["status"] == "echo"
     assert mpc.feedback[CLIMATE]["delivered"] is None
+
+
+@pytest.mark.parametrize("fan_plant", [WITH_FEEDBACK], indirect=True)
+async def test_echo_is_learned_through_decide(hass, fan_plant, freezer):
+    """Nothing injected: a KNX-like report of each fan change becomes an echo."""
+    entry, _, _, _ = fan_plant
+    mpc = entry.runtime_data.native.mpc
+    hass.states.async_set(FEEDBACK, "SPEED 1", FEEDBACK_ATTRS)
+    await observe(hass, entry, freezer, 60, "22.0", None)
+    for k in range(8):
+        mode = ("40%", "20%")[k % 2]
+        # Some time after the last look the unit confirms the setting and the
+        # bus repeats it at once: the lag counts from the unit's report.
+        freezer.tick(timedelta(seconds=30))
+        await echo(hass, entry, mode)
+        hass.states.async_set(FEEDBACK, f"SPEED {k % 2 and 1 or 2}", FEEDBACK_ATTRS)
+        for _ in range(4):
+            await observe(hass, entry, freezer, 120, "22.0", None)
+    judged = mpc.feedback[CLIMATE]
+    assert judged["status"] == "echo", (judged, mpc.fan_feedback[CLIMATE]["echo"])
+    assert judged["delivered"] is None and judged["acknowledged"] is True
+    # The measured lag is from the unit's own report of the new setting.
+    assert all(lag == 0 for _, lag, _ in mpc.fan_feedback[CLIMATE]["echo"])
 
 
 @pytest.mark.parametrize("fan_plant", [WITH_FEEDBACK], indirect=True)

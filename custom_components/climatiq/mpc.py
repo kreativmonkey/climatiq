@@ -346,6 +346,8 @@ class PredictiveControl:
         # judgement. Both stay empty without a configured feedback sensor.
         self.fan_feedback = {}
         self.feedback = {}
+        # When each head last reported a new mode or fan setting.
+        self.setting_ts = {}
         self.profile_seeded_quarters = 0
         self._profile_lock = asyncio.Lock()
         self.responses = {}
@@ -799,6 +801,7 @@ class PredictiveControl:
                     now_ts=ts,
                     mode=profile["mode"],
                     level=level,
+                    command_ts=self.setting_ts.get(entity),
                     context=self._context(entity, device, profile, level),
                 )
                 self.feedback[entity] = fan_feedback.assess(
@@ -808,9 +811,16 @@ class PredictiveControl:
                 self.feedback.pop(entity, None)
                 _LOGGER.debug("Skipping fan feedback", exc_info=True)
 
+    def note_settings(self, entity, old, new, state):
+        """Record the unit's own report time of a new mode or fan setting."""
+        if old and new and state is not None and (old[0], old[2]) != (new[0], new[2]):
+            self.setting_ts[entity] = state.last_updated.timestamp()
+
     def _delivered(self, entity):
-        """Delivery evidence from usable, non-echo feedback, else None."""
-        return self.feedback.get(entity, {}).get("delivered")
+        """Delivery evidence from usable, non-echo, settled feedback while the
+        unit reports active heating, else None. A thermo-off is no evidence."""
+        judged = self.feedback.get(entity, {})
+        return judged.get("delivered") if judged.get("context") == "active" else None
 
     def fan_trial_due(self, i, u, now):
         """Whether a fan trial for this unit should start now, and why not."""

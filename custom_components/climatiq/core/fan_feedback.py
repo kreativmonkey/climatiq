@@ -9,9 +9,12 @@ readings themselves. Levels whose signatures overlap are merged. A reading is
 then classified as off, idle, a (merged) level or unknown, and ``delivered``
 says whether the commanded level was reached.
 
-A sensor that repeats every command at once and exactly, and never deviates,
-is judged an echo of the command: it acknowledges a command but is never
-evidence of delivery.
+A sensor that repeats every fan-level command at once, with one fixed value
+per level, different values for different levels (for three or more numeric
+levels an exact linear code of the percentage) and never changes without a
+command, is judged an echo: it acknowledges a command but is never evidence of
+delivery. Any change without a command is evidence of a real sensor and
+blocks this judgement until it has faded over later commands.
 
 State: ``{entity: device}``, JSON-serialisable.
 """
@@ -24,7 +27,8 @@ WINDOW = 64  # settled readings kept per state; older behaviour fades out
 MIN_SAMPLES = 8  # readings before a state's signature counts
 MIN_RUNS = 3  # measured command responses before a settle time counts
 MIN_COMMANDS = 5  # command responses before an echo judgement
-HISTORY = 16  # settle times, report intervals and echo flags kept
+HISTORY = 16  # settle times, report intervals and echo responses kept
+FADE = 1 - 1 / HISTORY  # real-sensor evidence fades per judged command
 RUN_CAP = 240  # readings buffered per command response
 STALE_REPORTS = 3  # a reading older than this many usual report gaps is stale
 MAX_KEYS = 24
@@ -60,6 +64,8 @@ def _new(source):
         "settles": {},
         "intervals": [],
         "echo": [],
+        "real": 0.0,
+        "context": None,
         "run": None,
         "last": None,
         "seen": None,
@@ -89,6 +95,11 @@ def _valid_run(run, kind):
         and (run.get("base") is None or _valid_value(run["base"], kind))
         and (run.get("lag") is None or _number(run["lag"], 0, 1e7))
         and type(run.get("streamed")) is bool
+        and type(run.get("judged")) is bool
+        and all(
+            run.get(k) is None or _valid_value(run[k], kind)
+            for k in ("response", "value")
+        )
         and isinstance(readings, list)
         and len(readings) <= RUN_CAP
         and all(
@@ -137,11 +148,14 @@ def _valid_device(dev):
         and len(dev["echo"]) <= HISTORY
         and all(
             isinstance(x, list)
-            and len(x) == 2
-            and (x[0] is None or _number(x[0], 0, 1e7))
-            and type(x[1]) is bool
+            and len(x) == 3
+            and _number(x[0], 1, 100)
+            and (x[1] is None or _number(x[1], 0, 1e7))
+            and (x[2] is None or _valid_value(x[2], kind))
             for x in dev["echo"]
         )
+        and _number(dev.get("real"), 0, HISTORY)
+        and dev.get("context") in (None, "active", "idle")
         and _valid_run(dev.get("run"), kind)
         and (
             last is None
@@ -408,28 +422,53 @@ def _close(dev, run):
                     if offset >= limit:
                         _add(dev, key, value, previous)
                     previous = value
-    if run["base"] is None or not readings:
+    if not run["judged"]:
         return
-    # Per command response: its lag and whether it showed one new value only.
-    exact = len({r[1] for r in readings}) == 1 and readings[0][1] != run["base"]
-    dev["echo"] = (dev["echo"] + [[run["lag"], exact]])[-HISTORY:]
+    # A fan-level command while heating: its level, lag and first new value.
+    response = [run["key"][1], run["lag"], run["response"]]
+    dev["echo"] = (dev["echo"] + [response])[-HISTORY:]
+    dev["real"] = round(dev["real"] * FADE, 6)
+
+
+def _affine(mapping):
+    """The values are an exact linear code of the levels (percent, step, byte),
+    allowing integer rounding when every value is a whole number."""
+    levels = sorted(mapping)
+    (l0, v0), (l1, v1) = (
+        (levels[0], mapping[levels[0]]),
+        (levels[-1], mapping[levels[-1]]),
+    )
+    slope = (v1 - v0) / (l1 - l0)
+    whole = all(float(v).is_integer() for v in mapping.values())
+    for level in levels:
+        error = abs(v0 + slope * (level - l0) - mapping[level])
+        if error > (0.5 if whole else 1e-6 * max(1.0, abs(mapping[level]))):
+            return False
+    return True
 
 
 def _echo(dev):
-    """An echo shows every command at once, on one value, and nothing else.
+    """Whether the sensor only repeats the commanded fan level.
 
-    "At once" is relative to the sensor's own usual report gap.
+    Every judged command was answered at once (within half the sensor's usual
+    report gap), each level always with the same value and different levels
+    with different values. Three or more numeric levels must follow an exact
+    linear code of the percentage. No recent change without a command.
     """
     cadence = _cadence(dev)
     responses = dev["echo"]
-    return (
-        cadence is not None
-        and len(responses) >= MIN_COMMANDS
-        and all(
-            exact and lag is not None and lag < cadence[0] / 2
-            for lag, exact in responses
-        )
-    )
+    if cadence is None or len(responses) < MIN_COMMANDS or dev["real"] >= 0.5:
+        return False
+    mapping = {}
+    for level, lag, value in responses:
+        if lag is None or value is None or lag >= cadence[0] / 2:
+            return False
+        if mapping.setdefault(level, value) != value:
+            return False
+    values = list(mapping.values())
+    if len(mapping) < 2 or len(set(values)) != len(values):
+        return False
+    return dev["kind"] != "numeric" or len(mapping) < 3 or _affine(mapping)
 
 
 def observe(
@@ -462,13 +501,16 @@ def observe(
     key[0] = key[0][:16]
     run = dev["run"]
     if run is None or run["key"] != key:
+        previous = run["key"] if run is not None else None
         if run is not None:
             _close(dev, run)
+        # The unit's own report of the change, when it falls since the last look.
+        seen = dev["seen"]
         since = (
             command_ts
-            if _number(command_ts, 0, now_ts)
-            else dev["seen"]
-            if dev["seen"] is not None
+            if _number(command_ts, 0, now_ts) and (seen is None or command_ts >= seen)
+            else seen
+            if seen is not None
             else now_ts
         )
         run = dev["run"] = {
@@ -476,7 +518,18 @@ def observe(
             "since": since,
             "base": dev["last"][1] if dev["last"] else None,
             "lag": None,
+            "response": None,
+            "value": None,
             "streamed": _settle_s(dev, key) is not None,
+            # Only a change between two known fan levels while heating tests
+            # for an echo. Off or an unknown level leaves a speed report as is.
+            "judged": bool(
+                previous
+                and previous[0] == key[0] == "heat"
+                and previous[1]
+                and key[1]
+                and previous[1] != key[1]
+            ),
             "readings": [],
         }
     dev["seen"] = now_ts
@@ -503,6 +556,12 @@ def observe(
         return
     if run["lag"] is None and reading != run["base"]:
         run["lag"] = round(offset, 3)
+        run["response"] = reading
+    elif run["lag"] is not None and reading != run["value"]:
+        # A second change without a new command: a real sensor.
+        dev["real"] = min(HISTORY, dev["real"] + 1)
+    run["value"] = reading
+    dev["context"] = context if context in ("active", "idle") else None
     target = _state_key(mode, level, context)
     if run["streamed"] and offset >= _settle_s(dev, key):
         previous = run["readings"][-1][1] if run["readings"] else None
@@ -551,6 +610,7 @@ def assess(state, entity, *, now_ts):
         "commanded": commanded or None,
         "delivered": None,
         "settle_s": settle,
+        "context": dev["context"],
         "signatures": sigs,
         "groups": [[int(k) if k.isdigit() else k for k in g] for g in groups],
     }

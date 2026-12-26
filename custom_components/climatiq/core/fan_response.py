@@ -29,6 +29,9 @@ OUTDOOR_BIN_K = 5  # weather bins, as for the legacy fan trials
 POWER_MIN_SAMPLES = 5  # meter readings per compared phase
 POWER_MAX_ERROR_SHARE = 0.1  # standard error of the difference vs. baseline power
 MAX_COUNT = 10**6
+# Fan feedback: judged probe ticks needed, and the share needed for "not delivered".
+MIN_JUDGED = 5
+NOT_DELIVERED_SHARE = 2 / 3
 
 
 def _number(x, lo, hi):
@@ -69,7 +72,23 @@ def _valid_device(dev):
         and isinstance(starts, list)
         and len(starts) <= 64
         and all(_number(t, 0, 1e11) for t in starts)
-        and (trial is None or isinstance(trial, dict))
+        and (
+            trial is None
+            or (
+                isinstance(trial, dict)
+                and (
+                    "delivery" not in trial
+                    or (
+                        isinstance(trial["delivery"], list)
+                        and len(trial["delivery"]) == 2
+                        and all(
+                            type(v) is int and 0 <= v <= MAX_COUNT
+                            for v in trial["delivery"]
+                        )
+                    )
+                )
+            )
+        )
         and (last is None or isinstance(last, dict))
         and isinstance(results, dict)
         and len(results) <= 64
@@ -263,11 +282,15 @@ def step(
 ):
     """Advance a running trial. Returns "probe", "return" or None for the caller.
 
-    ``delivered``: usable fan feedback says the commanded level runs (True),
-    does not (False), or cannot tell (None). Only judged readings during the
-    probe count. If most of them say the probe level was not delivered, the
-    trial ends as ``not_delivered`` and teaches no effect. Without any
-    judgement the trial is exactly as without feedback.
+    ``delivered``: usable, non-echo fan feedback says the commanded level runs
+    (True) or does not (False). The caller passes None while the fan settles
+    after a change, while the unit is not actively heating (thermo-off) and
+    without such feedback. Only judged probe ticks count. With fewer than
+    MIN_JUDGED of them there is no judgement and the trial is exactly as
+    without feedback. If at least NOT_DELIVERED_SHARE of them say the probe
+    level did not run, the trial ends as ``not_delivered`` and teaches no
+    effect. A completed trial records ``delivered`` only with a clear
+    majority for delivery; a tie records nothing.
 
     ``manual``: the controller paused this unit after a change it did not make.
     It ends a baseline. Once the fan is raised only a third fan level counts as
@@ -351,10 +374,11 @@ def step(
         _sample(trial, "probe_w", power)
     if now_ts - trial["probe_at"] < PROBE_S:
         return None
-    delivery = trial.get("delivery")
-    if delivery and delivery[1] > delivery[0]:
+    yes, no = trial.get("delivery", [0, 0])
+    judged = yes + no >= MIN_JUDGED
+    if judged and no >= NOT_DELIVERED_SHARE * (yes + no):
         # The fan never ran at the probe level: no evidence of "no effect".
-        _finish(dev, "not_delivered", "fan_feedback", now_ts, delivery=delivery)
+        _finish(dev, "not_delivered", "fan_feedback", now_ts, delivery=[yes, no])
         dev["trial"] = {**trial, "phase": "returning", "returned": now_ts}
         return "return"
     counterfactual, bias = trial.get("counterfactual_c"), trial.get("bias_k")
@@ -376,7 +400,7 @@ def step(
         power_w=watts,
         head_offset_k=offset,
         fan=high,
-        **({"delivered": True} if delivery else {}),
+        **({"delivered": True} if judged and yes > no else {}),
     )
     dev["trial"] = {**trial, "phase": "returning", "returned": now_ts}
     return "return"

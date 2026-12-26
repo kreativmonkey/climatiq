@@ -787,6 +787,8 @@ class NativeControl:
             )
         ):
             return
+        if source == entity and self.mpc is not None:
+            self.mpc.note_settings(entity, _settings(old), _settings(new), new)
         device = new if entity == source else self.hass.states.get(entity)
         self.revision += 1
         self.entry.async_create_task(
