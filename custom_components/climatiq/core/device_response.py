@@ -15,7 +15,7 @@ time constant of WINDOW heated quarters instead of storing raw quarters.
 
 from math import isfinite, sqrt
 
-SCHEMA = 2
+SCHEMA = 3
 # Wide enough that a learned threshold is not imposed by the grid.
 THETAS = tuple(i / 4 for i in range(-8, 17))
 WINDOW = 96
