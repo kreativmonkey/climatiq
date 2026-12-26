@@ -369,6 +369,10 @@ def _snapshot(frame):
                 )
             }
         )
+        # Optional audit input for device_response. The model never reads it.
+        head, head_ts = u.get("head_c"), u.get("head_ts")
+        if _number(head, -20, 60) and _number(head_ts, 0, ts):
+            units[-1].update(head_c=head, head_ts=head_ts)
     return dict(
         ts=ts,
         outdoor_c=frame["outdoor_c"],

@@ -207,6 +207,44 @@ async def test_real_native_seed_reload_and_no_data_leak(
 
 
 @pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
+async def test_device_response_diagnostics_and_store_round_trip(
+    hass, fan_plant, freezer
+):
+    from custom_components.climatiq.mpc import PredictiveControl
+
+    entry, writes, _, _ = fan_plant
+    meters(hass)
+    hass.states.async_set(ROOM, "22.2", ROOM_ATTRS)
+    await refresh(hass, entry)
+    native = entry.runtime_data.native
+    mpc = native.mpc
+    origin = mpc.model["pending"]["origin"]["units"][0]
+    assert origin["head_c"] == 21 and origin["head_ts"] <= mpc.meter["ts"]
+    for _ in range(3):
+        meters(hass)
+        await observe(hass, entry, freezer, 300, "22.2")
+    assert mpc.model["samples"] == 1
+    assert mpc.device_response[CLIMATE]["source"] == ROOM
+    decision = entry.runtime_data.data[0]["mpc_decision"]
+    assert decision["status"] == "active"
+    assert decision["device_response"] == {
+        CLIMATE: {"status": "collecting", "pairs": 0, "offset_by_fan": {}}
+    }
+    await mpc.save()
+    saved = await mpc.store.async_load()
+    assert saved["device_response"] == mpc.device_response
+    after = PredictiveControl(native)
+    await after.load()
+    assert after.device_response == mpc.device_response
+    # A damaged device record is dropped without touching the base model.
+    await mpc.store.async_save({**saved, "device_response": {CLIMATE: {"x": 1}}})
+    broken = PredictiveControl(native)
+    await broken.load()
+    assert broken.device_response == {} and broken.model == after.model
+    assert not broken.model_reset
+
+
+@pytest.mark.parametrize("fan_plant", [PLANT], indirect=True)
 async def test_old_meter_observation_does_not_authorize_mpc(hass, fan_plant, freezer):
     entry, writes, _, _ = fan_plant
     meters(hass)

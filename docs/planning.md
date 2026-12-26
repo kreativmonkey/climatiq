@@ -60,6 +60,16 @@ MPC aims for the middle of the comfort range or your learned target within that 
 
 Longer cold spells weigh more. With a flat tariff, MPC favors lower consumption. It uses the configured price for ranking. If the flat price is missing or zero, it ranks consumption at €0.30/kWh. A real zero tariff still gives a zero euro total. With economic heating off, it averages available variable prices. When shifting is enabled, it adds a consumption penalty of 10% of the mean absolute price, at least €0.01/kWh. The combined energy weight is capped at €1/kWh to protect comfort at extreme prices. The cap, penalty and estimated prices never enter the displayed euro total.
 
+### How each indoor unit responds
+
+Many indoor units regulate on their own return-air sensor. At low fan speed it can read 1–3 K above the room, and the unit may deliver little heat until its setpoint clears that reading by a margin. ClimatIQ learns this from data for each indoor unit. It does not assume the behaviour. Units with a wired room sensor or a proportional response remain neutral.
+
+- **Sensor offset.** For each 10% fan step, ClimatIQ keeps a robust average of the unit's reading minus the room temperature. It only uses quarters in heating mode with fresh readings, after the settings have been unchanged for 30 minutes. A fan step needs 24 quarters. Until then, the nearest proven step applies, or no offset at all.
+- **Threshold.** ClimatIQ compares candidate thresholds from 0 to 3 K above the unit's reading. Each candidate tries to explain the joint model's error in the room change over each quarter. The candidate with the smallest recent error over 96 heating quarters wins.
+- **Validation.** Every candidate is scored with the prediction it made before seeing the quarter. The result counts as `validated` only after 32 quarters, when it reduces the mean error by at least 10% and at least eight quarters lie on each side of the threshold. Otherwise it reports `collecting` or `rejected`. A new room sensor for the unit or a model reset discards what was learned.
+
+`mpc_decision.device_response` shows, for each unit, the proven offsets per fan speed with their quarter counts, the threshold, both slopes, the status and the mean error with and without the correction. **This learning does not yet affect any control decision.**
+
 Each room sensor exposes the joint decision in `mpc_decision`. The energy and cost estimates for the planned period describe one scenario for the whole installation. Do not sum values across rooms or cycles. A real fixed tariff is enough to show the euro total without PV or dynamic prices. With those sources, the total requires economic heating. The card labels the cost period from `cost_horizon_h`. It shows no euro figure if the first two hours lack complete prices. See [the EOS load interface](EOS.md) for the quarter-hour power forecast and how to avoid counting the AC twice.
 
 ## Away and vacation
