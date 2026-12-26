@@ -111,7 +111,50 @@ def _fan_choices(native, i, p, u, now):
     return choices
 
 
-def _options(native, i, p, u, now, command):
+def _can_lower(setpoint, head, theta):
+    """Keep the setpoint within 1 K below where the unit starts heating.
+
+    Without a validated response that point is the unit's own reading.
+    Otherwise it is the reading plus the learned threshold.
+    """
+    return head is None or setpoint > head + (theta or 0) - 1
+
+
+def _setpoint_options(u, p, can_lower, economic, targets, ceiling=None):
+    """Adjacent device steps plus validated response targets on the device grid.
+
+    Returns the options and the response targets among them by name. With
+    a validated response, raising stops at the highest trained setting.
+    """
+    room, target, middle, step = (
+        u["room_c"],
+        u["setpoint_c"],
+        u["target_c"],
+        p["step_c"],
+    )
+    low, high = max(16, p["device_min_c"]), min(30, p["device_max_c"])
+    values = []
+    if (
+        can_lower
+        and room >= middle
+        and room + u["trend"] >= middle
+        and target - step >= low
+    ):
+        values.append(target - step)
+    if ceiling is not None:
+        high = min(high, ceiling)
+    if (room < middle or (room == middle and economic)) and target + step <= high:
+        values.append(target + step)
+    # The setpoint is an actuator across the device range. The planner weighs
+    # every learned target, but lowering still respects the heating limit.
+    for value in targets.values():
+        if value not in values and value != target and (value > target or can_lower):
+            values.append(value)
+    offered = {k: v for k, v in targets.items() if v in values}
+    return [{"setpoint_c": value} for value in values], offered
+
+
+def _options(native, i, p, u, now, command, learned=None):
     """Bound even a faulty plan to one reversible, authorized device step."""
     if (
         p["blocked"]
@@ -133,25 +176,40 @@ def _options(native, i, p, u, now, command):
     # Use two real reports before adding any discretion beyond the normal relay.
     if not any(60 <= age - p["samples"][-1][0] <= 900 for age, _ in p["samples"]):
         return {}
-    head = p.get("head_c")
-    can_lower = head is None or target > head - 1
+    learned = learned or {}
+    entity = u["entity"]
+    try:
+        theta = device_response.threshold(learned, entity)
+    except Exception:
+        _LOGGER.debug("Ignoring device response threshold", exc_info=True)
+        theta = None
+    can_lower = _can_lower(target, p.get("head_c"), theta)
     if command and command["index"] == i:
         if command["to_c"] >= target or can_lower:
             u["options"].append({"setpoint_c": command["to_c"]})
     else:
-        middle = u["target_c"]
-        if (
-            can_lower
-            and room >= middle
-            and room + u["trend"] >= middle
-            and target - step >= max(16, p["device_min_c"])
-        ):
-            u["options"].append({"setpoint_c": target - step})
-        if (
-            room < middle
-            or (room == middle and native.entry.data.get("economic_control") is True)
-        ) and target + step <= min(p["device_max_c"], 30):
-            u["options"].append({"setpoint_c": target + step})
+        try:
+            targets = device_response.targets(
+                learned,
+                entity,
+                room,
+                u["fan"],
+                low=max(16, p["device_min_c"]),
+                high=min(30, p["device_max_c"]),
+                step=step,
+                origin=p["device_min_c"],
+            )
+            limit = device_response.ceiling(learned, entity, room, u["fan"])
+        except Exception:
+            _LOGGER.debug("Ignoring device response targets", exc_info=True)
+            targets, limit = {}, None
+        economic = (
+            room == u["target_c"] and native.entry.data.get("economic_control") is True
+        )
+        options, offered = _setpoint_options(u, p, can_lower, economic, targets, limit)
+        u["options"].extend(options)
+        if offered:
+            u["response_targets"] = offered
     if "quiet" in u:
         option = native.fan.quiet_option(i, p, u["target_c"], now)
         if option is not None:
@@ -163,8 +221,21 @@ def _options(native, i, p, u, now, command):
     return labels
 
 
-def _room_plans(frame, plan):
-    """Replay the winning joint path. Each move precedes its temperature endpoint."""
+def _target_used(frame, index, change):
+    """Name the learned response target behind a setpoint jump, if any."""
+    if index is None or "setpoint_c" not in change:
+        return {}
+    targets = frame["units"][index].get("response_targets") or {}
+    names = [k for k, v in targets.items() if v == change["setpoint_c"]]
+    return {"response_target": names[0]} if names else {}
+
+
+def _room_plans(frame, plan, responses=None):
+    """Replay the winning joint path. Each move precedes its temperature endpoint.
+
+    With learned responses, add each step's drive above the unit's own reading
+    and the response targets offered to and used by the plan.
+    """
     steps, endpoints = plan["steps"], plan["rooms_c"]
     if len(steps) not in (mpc_policy.HORIZON, 30) or len(endpoints) != len(steps):
         return {}
@@ -182,11 +253,27 @@ def _room_plans(frame, plan):
         }
         for unit in settings
     }
+    starts = [unit.get("room_c") for unit in settings]
     for move, temps in zip(steps, endpoints, strict=True):
         if move["index"] is not None:
             settings[move["index"]].update(move["change"])
-        for unit, temp in zip(settings, temps, strict=True):
+        for unit, temp, start in zip(settings, temps, starts, strict=True):
             trace = traces[unit["entity"]]
+            if responses is not None:
+                trace.setdefault("drive_k", []).append(
+                    round(
+                        device_response.drive(
+                            responses,
+                            unit["entity"],
+                            unit["setpoint_c"],
+                            start,
+                            unit["fan"],
+                        ),
+                        2,
+                    )
+                    if unit["mode"] == "heat"
+                    else None
+                )
             trace["room_c"].append(temp)
             trace["setpoint_c"].append(unit["setpoint_c"])
             trace["fan_percent"].append(
@@ -195,6 +282,14 @@ def _room_plans(frame, plan):
             if "quiet" in unit:
                 trace.setdefault("quiet", []).append(unit["quiet"])
             trace["mode"].append(unit["mode"])
+        starts = temps
+    for unit in frame["units"]:
+        if targets := unit.get("response_targets"):
+            trace = traces[unit["entity"]]
+            trace["response_targets"] = dict(targets)
+            trace["response_targets_used"] = sorted(
+                name for name, value in targets.items() if value in trace["setpoint_c"]
+            )
     return traces
 
 
@@ -372,7 +467,7 @@ class PredictiveControl:
         if self.rollout is None or self.diagnostics["status"] != "active":
             return {}
         try:
-            return _room_plans(*self.rollout)
+            return _room_plans(*self.rollout, self.device_response)
         except (IndexError, KeyError, TypeError, ValueError):
             _LOGGER.exception("Could not display the MPC room plan")
             return {}
@@ -626,7 +721,9 @@ class PredictiveControl:
                         self._confirmed_preheat(room, frame["ts"])
                 if not priority and frame["power_fresh"]:
                     for i, (p, u) in enumerate(zip(units, frame["units"], strict=True)):
-                        labels[i] = _options(self.native, i, p, u, now, command)
+                        labels[i] = _options(
+                            self.native, i, p, u, now, command, self.device_response
+                        )
                 try:
                     (
                         self.model,
@@ -643,8 +740,19 @@ class PredictiveControl:
                 self._score(self.responses, result, frame["ts"])
                 plan = {}
                 if not priority and frame["power_w"] is not None:
+                    try:
+                        predictor = device_response.wrap(
+                            self.device_response, mpc_learning.predict
+                        )
+                    except Exception:
+                        _LOGGER.debug("Ignoring device response", exc_info=True)
+                        predictor = mpc_learning.predict
                     plan = await self.hass.async_add_executor_job(
-                        partial(mpc_policy.plan, responses=self.responses),
+                        partial(
+                            mpc_policy.plan,
+                            responses=self.responses,
+                            predictor=predictor,
+                        ),
                         self.model,
                         frame,
                         window,
@@ -704,6 +812,7 @@ class PredictiveControl:
             await self.publish(plan, window)
             if not plan:
                 return None
+            responses = self._response_summary(frame["units"])
             self.diagnostics = {
                 "status": "active",
                 "samples": self.model.get("samples", 0),
@@ -715,8 +824,15 @@ class PredictiveControl:
                     u["entity"]: mpc_learning.air_correction(self.model, u)
                     for u in frame["units"]
                 },
-                "device_response": self._response_summary(frame["units"]),
+                "device_response": responses,
+                # Day control is still validated against the joint model alone.
+                **(
+                    {"day_horizon_basis": "base_model"}
+                    if any(v.get("status") == "validated" for v in responses.values())
+                    else {}
+                ),
                 "entity": self.native.devices[i] if i is not None else None,
+                **_target_used(frame, i, change),
                 **{
                     k: plan[k]
                     for k in (

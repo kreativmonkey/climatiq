@@ -53,10 +53,17 @@ def _valid_change(unit, change):
     if "fan" in change:
         return unit["fan"] > 0 and _number(change["fan"], 1, 100)
     if "setpoint_c" in change:
-        return _number(change["setpoint_c"], 16, 30) and abs(
-            change["setpoint_c"] - unit["setpoint_c"]
-        ) in (0.5, 1)
+        return _number(change["setpoint_c"], 16, 30) and (
+            abs(change["setpoint_c"] - unit["setpoint_c"]) in (0.5, 1)
+            or _response_target(unit, change["setpoint_c"])
+        )
     return False
+
+
+def _response_target(unit, setpoint):
+    """A learned device response target the adapter offered for this unit."""
+    targets = unit.get("response_targets")
+    return isinstance(targets, dict) and setpoint in targets.values()
 
 
 def _direction(key, target, unit):
@@ -87,6 +94,11 @@ def _coarse_options(unit, original):
             yield change
     if not unit.get("quiet") and unit["fan"] != original["fan"]:
         yield {"fan": original["fan"]}
+    # Later in the beam only upward targets: can_lower and the room the
+    # targets were computed for apply to the measured state alone.
+    for target in (original.get("response_targets") or {}).values():
+        if target > unit["setpoint_c"]:
+            yield {"setpoint_c": target}
 
 
 def _moves(path, initial, coarse=False):
@@ -114,12 +126,14 @@ def _moves(path, initial, coarse=False):
                 continue
             key, target = next(iter(change.items()))
             # Never jump straight between opposite options via a double step.
+            # Learned response targets are absolute settings, valid from anywhere.
             if target == u[key] or (
                 not (
                     coarse
                     and key == "setpoint_c"
                     and original.get("step_c") in (0.5, 1)
                 )
+                and not (key == "setpoint_c" and _response_target(u, target))
                 and original[key] not in (target, u[key])
             ):
                 continue
