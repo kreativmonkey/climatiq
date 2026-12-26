@@ -12,11 +12,14 @@ missing a beat is suspicious; an on_change sensor's silence is plausible while
 no heartbeat is overdue, the expected change over the silent span (forecast or
 heating head, supplied by the caller) stays below one learned resolution step,
 and the silence is no longer than 1.5 times the longest quiet interval seen
-(at least 30 min, at most 6 h). Quiet spans over 20 min are kept apart from
-the 32-interval history, so report bursts cannot push them out.
-The AC power meter uses the same learned judgement (learned=True). Its
-context is the plant's own operating state (PlantChange): an hvac mode or
-action change the meter does not answer makes its silence suspicious.
+(at least 30 min, at most 6 h).
+The AC power meter uses the same learned judgement (learned=True). Its quiet
+spans over 20 min are kept apart from the 32-interval history for 24 h, so
+report bursts cannot push them out; its Recorder seed counts for the first
+24 h or until six live quiet spans exist. Its first report after an outage,
+or after an HA start (expect_restore), is a startup value (a restore write,
+as in cadence.report_segments) and defines no interval. Its context is the plant's own operating state
+(PlantChange): a compressor start or stop the meter fails to answer.
 For optional inputs, three typical report periods (at least 60 s) mark a
 report late (weight 0.5), never tighten the caller's stale limit.
 Frozen-room suspicion requires an observed hour of unchanged, fresh reports,
@@ -49,6 +52,8 @@ FINE_RESOLUTION_K = 0.05
 # A steady drift changes every report; fixed needs some repeated values.
 MIN_REPEAT_SHARE = 0.2
 DEFAULT_RESOLUTION_K = 0.1
+# A learned meter remembers long quiet spans (and its Recorder seed) this long.
+QUIET_MEMORY_S = 24 * 3600
 
 
 def classify(history, resolution=None):
@@ -80,15 +85,13 @@ def classify(history, resolution=None):
     return "on_change", median(repeats) if len(repeats) >= 2 else None
 
 
-def quiet_max_s(history, seeded=None, quiet=()):
+def quiet_max_s(history, seeded=None):
     """Longest plausible silence: 1.5 x the longest interval seen, 30 min..6 h.
 
-    quiet holds the live quiet spans; seeded is the longest Recorder gap. It
-    counts until live history suffices, or as long as few live quiet spans
-    exist: a burst of reports says nothing about how long the sensor may rest.
+    seeded is the longest Recorder gap; it counts until live history suffices.
     """
-    longest = max([interval for interval, _ in history] + list(quiet), default=0)
-    if seeded and (len(history) < MIN_PATTERN or len(quiet) < MIN_PATTERN):
+    longest = max((interval for interval, _ in history), default=0)
+    if seeded and len(history) < MIN_PATTERN:
         longest = max(longest, seeded)
     return min(PATTERN_MAX_S, max(cadence.GAP * longest, cadence.MAX_INTERVAL_S))
 
@@ -264,6 +267,10 @@ class QualityTracker:
         self._seed_pattern = None
         self._seed_longest = None
         self._room = False
+        self._learned = False
+        self._seed_at = None
+        self._startup = None
+        self._restore = False
         self._source = None
         self._intervals = deque(maxlen=CADENCE_WINDOW)
         self._history = deque(maxlen=CADENCE_WINDOW)
@@ -289,11 +296,28 @@ class QualityTracker:
                 self._seed_pattern = (entity_id, pattern)
             if type(longest) in (int, float) and 0 < longest <= PATTERN_MAX_S:
                 self._seed_longest = (entity_id, float(longest))
+                self._seed_at = None
+
+    def expect_restore(self):
+        """The next first report may be a restore write (HA is starting)."""
+        self._restore = True
 
     def _quiet_max(self):
         seeded = self._seed_longest
         mine = seeded and (self._source is None or self._source[0] == seeded[0])
-        return quiet_max_s(self._history, seeded[1] if mine else None, self._quiet)
+        if not self._learned:
+            return quiet_max_s(self._history, seeded[1] if mine else None)
+        now = self._now or 0
+        while self._quiet and now - self._quiet[0][0] > QUIET_MEMORY_S:
+            self._quiet.popleft()
+        spans = [span for _, span in self._quiet]
+        if (
+            mine
+            and len(spans) < MIN_PATTERN
+            and (self._seed_at is None or now - self._seed_at <= QUIET_MEMORY_S)
+        ):
+            spans.append(seeded[1])
+        return quiet_max_s([*self._history, *((span, False) for span in spans)])
 
     def typical(self):
         """Live cadence once real reports agree on one, else the seed, else
@@ -369,6 +393,10 @@ class QualityTracker:
                 silence=self._silence,
                 quiet_max_s=round(self._quiet_max(), 3),
             )
+            if self._learned:
+                result["startup_value"] = (
+                    self._reported is not None and self._reported == self._startup
+                )
         return result
 
     def _frozen(self, now, new_report, room_c, heating, setpoint_c, internal_c, reset):
@@ -457,17 +485,20 @@ class QualityTracker:
             raise ValueError("max_age_s must be in [1, 3600]")
         learn = room or learned is True
         self._room = learn
+        self._learned = learn and not room
         self._silence = "none"
         # Learned limits derive from the cadence, never from max_age_s.
         limit = cadence.fresh_s(self.typical()) if learn else limit
         horizon = LAST_KNOWN_MAX_AGE_S if learn else limit
         if self._now is not None and now < self._now:
             self.__init__()
-            self._room = learn
+            self._room, self._learned = learn, learn and not room
             self._now = now
             return self._result("suspect", None, None, limit, "clock_reversed")
         interrupted = self._now is not None and now - self._now > horizon
         self._now = now
+        if self._learned and self._seed_at is None:
+            self._seed_at = now
         if state is None:
             self._episode, self._broken = None, True
             return self._result("missing", None, None, limit, "missing_state")
@@ -475,10 +506,22 @@ class QualityTracker:
         unit = attrs.get("unit_of_measurement") if isinstance(attrs, Mapping) else None
         source = (getattr(state, "entity_id", None), unit)
         if source != self._source:
-            kept = (self._seed, self._seed_pattern, self._seed_longest)
+            kept = (
+                self._seed,
+                self._seed_pattern,
+                self._seed_longest,
+                self._seed_at,
+                self._restore,
+            )
             self.__init__()
-            self._seed, self._seed_pattern, self._seed_longest = kept
-            self._room = learn
+            (
+                self._seed,
+                self._seed_pattern,
+                self._seed_longest,
+                self._seed_at,
+                self._restore,
+            ) = kept
+            self._room, self._learned = learn, learn and not room
             self._source, self._now = source, now
             interrupted = True
             limit = cadence.fresh_s(self.typical()) if learn else limit
@@ -500,6 +543,14 @@ class QualityTracker:
             self._episode, self._broken = None, True
             return self._result("suspect", None, None, limit, "invalid_timestamps")
         age, changed_age = now - reported, now - changed
+        if self._learned and reported != self._reported:
+            if self._broken and (self._reported is not None or self._restore):
+                # First report after an outage or an HA start: a restore write.
+                self._startup = reported
+                self._restore = False
+            elif self._reported == self._startup:
+                # The span since the restore write is no cadence evidence.
+                self._broken = True
         if learn:
             # Learn from every real report, also one first seen after the
             # freshness limit; staleness must never stop learning.
@@ -510,8 +561,11 @@ class QualityTracker:
                     if cadence.MIN_GAP_S <= interval <= PATTERN_MAX_S:
                         self._history.append((interval, moved))
                         # Only spans this long can raise quiet_max above 30 min.
-                        if interval > cadence.MAX_INTERVAL_S / cadence.GAP:
-                            self._quiet.append(interval)
+                        if (
+                            self._learned
+                            and interval > cadence.MAX_INTERVAL_S / cadence.GAP
+                        ):
+                            self._quiet.append((reported, interval))
                         now_c = _room_c(value, unit)
                         then_c = _room_c(self._value, unit)
                         if moved and None not in (now_c, then_c):
@@ -552,7 +606,7 @@ class QualityTracker:
             if self._reported is not None and not self._broken:
                 interval = reported - self._reported
                 if not interrupted and 0 < interval <= horizon:
-                    if not room and interval >= cadence.MIN_GAP_S:
+                    if not learn and interval >= cadence.MIN_GAP_S:
                         self._intervals.append(interval)
                 else:
                     reset = True
@@ -581,32 +635,56 @@ class QualityTracker:
         )
 
 
+# HA hvac_action values: the unit's own statement whether it delivers output.
+ACTIVE_ACTIONS = frozenset({"heating", "cooling", "drying", "preheating", "defrosting"})
+IDLE_ACTIONS = frozenset({"idle", "off", "fan"})
+
+
+def _activity(device):
+    """True/False when the unit reports output on or off, else None."""
+    action = device.attributes.get("hvac_action")
+    if action in ACTIVE_ACTIONS:
+        return True
+    if action in IDLE_ACTIONS or (action is None and device.state == "off"):
+        return False
+    return None
+
+
 class PlantChange:
     """The plant's own operating state as context for an on-change power meter.
 
-    A change of hvac mode or hvac action that the climate entities report
-    must move the compressor power, so the meter should answer it. A meter
-    report within the reaction window before or after the change counts (a
-    polled climate entity may show the change after the meter did). Setpoint
-    and fan changes are no evidence: inside a unit's dead band they leave the
-    power unchanged, and an on-change meter then rightly stays silent.
-    The reaction window is learned from answered changes (1.5 x the longest
-    lag, at least the meter's fresh limit); until three are seen it is the
-    30 min bootstrap. One instance per meter; no HA access, I/O or persistence.
+    Only a flip of output activity (hvac_action active <-> idle/off) moves
+    the compressor power; mode, setpoint and fan changes without such a flip
+    (heat -> off while idle, a dead-band setpoint move) leave it unchanged,
+    and the meter then rightly stays silent. A flip is answered by a meter
+    report after the unit's last report still showing the old state (the
+    flip happened after that; a polled entity may show it after the meter),
+    at most the unit's polling skew before the flip: its learned median report
+    gap, or the meter's fresh limit while unknown.
+    While a flip is unanswered, the held value is no current observation
+    (pending: no learning label). After the reaction window, an unanswered
+    flip is suspicious only for a kind (start/stop) the meter has answered
+    before; a kind it never answered is learned as one it stays silent on.
+    The window is 1.5 x the longest answer lag, at least the meter's fresh
+    limit, once three lags are known; 30 min until then. Units in an unknown
+    state are left out. One instance per meter; no HA access or persistence.
     """
 
     def __init__(self):
-        self._signature = None
-        self._changed = None
+        self._units = {}
+        self._change = None
         self._reported = None
         self._lags = deque(maxlen=CADENCE_WINDOW)
+        self._answered = set()
         self.window_s = LAST_KNOWN_MAX_AGE_S
+        self.pending = False
 
     @staticmethod
     def _known(device):
         attrs = getattr(device, "attributes", None)
         return (
             isinstance(attrs, Mapping)
+            and isinstance(getattr(device, "entity_id", None), str)
             and not attrs.get("restored")
             and not attrs.get("assumed_state")
             and getattr(device, "state", None) not in (None, "unknown", "unavailable")
@@ -614,37 +692,40 @@ class PlantChange:
         )
 
     def observe(self, devices, meter, now_datetime, typical=None):
-        """Return QualityTracker.observe context: forecast_available (the
-        plant state is known) and change_expected (an unanswered change)."""
+        """Return QualityTracker.observe context: forecast_available (some
+        unit's state is known) and change_expected (an unanswered flip).
+        Sets self.pending while a flip is newer than the meter's answer."""
         now = _stamp(now_datetime)
-        devices = list(devices or ())
-        known = now is not None and bool(devices) and all(map(self._known, devices))
-        if known:
-            signature = {
-                d.entity_id: (d.state, d.attributes.get("hvac_action")) for d in devices
-            }
-            if self._signature is not None and signature != self._signature:
-                moved = [
-                    _stamp(d.last_updated)
-                    for d in devices
-                    if self._signature.get(d.entity_id) != signature[d.entity_id]
-                ]
-                self._changed = min(now, max(moved))
-            self._signature = signature
-        else:
-            # A change during an unknown state has no reliable time.
-            self._signature = None
+        known = [d for d in devices or () if self._known(d)] if now else []
+        for device in known:
+            active = _activity(device)
+            updated = _stamp(device.last_updated)
+            seen = _stamp(getattr(device, "last_reported", None)) or updated
+            previous = self._units.get(device.entity_id)
+            gaps = previous[2] if previous else deque(maxlen=CADENCE_WINDOW)
+            if previous and seen - previous[1] >= cadence.MIN_GAP_S:
+                gaps.append(seen - previous[1])
+            if previous and None not in (previous[0], active) and previous[0] != active:
+                at = min(now, updated)
+                skew = (
+                    median(gaps)
+                    if len(gaps) >= MIN_INTERVALS
+                    else cadence.fresh_s(typical)
+                )
+                # After the last report in the old state, within the skew.
+                self._change = (at, active, max(min(previous[1], at), at - skew))
+            self._units[device.entity_id] = (active, seen, gaps)
+        for entity in set(self._units) - {d.entity_id for d in known}:
+            del self._units[entity]
         reported = _stamp(getattr(meter, "last_reported", None))
         if reported is not None and reported != self._reported:
-            changed = self._changed
-            if (
-                changed is not None
-                and self._reported is not None
-                and self._reported < changed <= reported
-                and reported - changed <= LAST_KNOWN_MAX_AGE_S
-            ):
-                self._lags.append(reported - changed)
             self._reported = reported
+        if self._change and reported is not None and reported > self._change[2]:
+            at, kind, _ = self._change
+            self._answered.add(kind)
+            if at <= reported <= at + LAST_KNOWN_MAX_AGE_S:
+                self._lags.append(reported - at)
+            self._change = None
         self.window_s = (
             min(
                 LAST_KNOWN_MAX_AGE_S,
@@ -653,12 +734,12 @@ class PlantChange:
             if len(self._lags) >= MIN_INTERVALS
             else LAST_KNOWN_MAX_AGE_S
         )
-        changed = self._changed
-        expected = bool(
-            known
-            and changed is not None
-            and reported is not None
-            and reported < changed - self.window_s
-            and now - changed > self.window_s
-        )
-        return {"forecast_available": known, "change_expected": expected}
+        expected = self.pending = False
+        if self._change and known:
+            at, kind, _ = self._change
+            if now - at > self.window_s:
+                expected = kind in self._answered
+                self.pending = expected
+            else:
+                self.pending = True
+        return {"forecast_available": bool(known), "change_expected": expected}

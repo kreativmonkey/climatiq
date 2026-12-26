@@ -12,6 +12,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
     UnitOfTemperature,
 )
+from homeassistant.core import CoreState
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util.unit_conversion import (
@@ -187,6 +188,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         self.bridged = {}
         self.head_at_report = {}
         self.plant_change = PlantChange()
+        # Set up during HA startup: the meter's first value may be restored.
+        self.restore_expected = hass.state is not CoreState.running
         # (control_w, label_w) from the learned power judgement of this cycle.
         self.power = (None, None)
         self.optional_age = entry.data.get("optional_max_age_s", OPTIONAL_MAX_AGE)
@@ -622,8 +625,10 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         stays valid while plausible: within the learned quiet span and no
         plant operating change it failed to answer (quality.PlantChange).
         Fresh or plausibly held values are valid observations for learning
-        labels too. While the pattern is still unknown, a report up to 30 min
-        old is used for control only (last_known), as for room sensors.
+        labels too. Control only (last_known): the first report after a start
+        or outage (a restore write), a value awaiting the meter's answer to a
+        compressor start/stop, and, while the pattern is still unknown, a
+        report up to 30 min old, as for room sensors.
         """
         self.power = (None, None)
         source = config.get("power_sensor")
@@ -631,6 +636,9 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             return None
         state = self.hass.states.get(source)
         tracker = self.trackers.setdefault(("power", source), QualityTracker())
+        if self.restore_expected:
+            tracker.expect_restore()
+            self.restore_expected = False
         context = self.plant_change.observe(
             [self.hass.states.get(u["climate"]) for u in config["units"]],
             state,
@@ -649,6 +657,19 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             quality.update(status="missing", reason="invalid_value")
         label = value if quality["status"] in ("fresh", "stable") else None
         control = label
+        # A restore write or a value from before an unanswered compressor
+        # start/stop still describes the plant for control, but is no
+        # current observation for learning.
+        held = (
+            "startup_value"
+            if quality.get("startup_value")
+            else "awaiting_response"
+            if self.plant_change.pending
+            else None
+        )
+        if label is not None and held:
+            quality.update(status="last_known", reason=held)
+            label = None
         if (
             value is not None
             and label is None
