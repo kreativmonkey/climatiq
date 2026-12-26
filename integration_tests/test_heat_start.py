@@ -391,7 +391,7 @@ async def test_heat_start_rejects_short_gapped_or_interrupted_cold(
         (((640, 20), (320, 20), (0, 20)), True),
         (((720, 20), (360, 20), (0, 20)), True),
         (((1200, 20), (600, 20), (0, 20)), True),
-        # One missing report is a gap of twice the cadence, not jitter.
+        # Without a learned cadence a missed report looks like a slower sensor.
         (((900, 20), (600, 20), (0, 20)), False),
         (((1800, 20), (1200, 20), (0, 20)), False),
     ],
@@ -401,6 +401,33 @@ async def test_heat_start_follows_the_sensor_report_cadence(
 ):
     """Continuity is relative to the sensor's own cadence, not a fixed 300 s."""
     entry, writes, _, responses, _ = heat_plant
+    seed_cold(entry, evidence)
+    await refresh(hass, entry)
+    assert (writes == [temperature_write()]) is starts
+    assert (responses[-1]["command"] == expected_command()) is starts
+
+
+@pytest.mark.parametrize(
+    ("period", "evidence", "starts"),
+    [
+        # One missing report (2 T, with jitter) is forgiven ...
+        (300.1, ((900, 20), (600, 20), (0, 20)), True),
+        (300.1, ((950, 20), (650, 20), (0, 20)), True),
+        (600, ((1800, 20), (1200, 20), (0, 20)), True),
+        # ... two in a row (3 T) are not.
+        (300.1, ((1200, 20), (900, 20), (0, 20)), False),
+        (600, ((2400, 20), (1800, 20), (0, 20)), False),
+    ],
+)
+async def test_heat_start_forgives_one_missed_report(
+    hass, heat_plant, period, evidence, starts
+):
+    from custom_components.climatiq.quality import QualityTracker
+
+    entry, writes, _, responses, _ = heat_plant
+    entry.runtime_data.trackers.setdefault(("room", CLIMATE), QualityTracker()).seed(
+        ROOM, period, "fixed"
+    )
     seed_cold(entry, evidence)
     await refresh(hass, entry)
     assert (writes == [temperature_write()]) is starts

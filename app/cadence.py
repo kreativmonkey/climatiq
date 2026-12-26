@@ -4,8 +4,9 @@ HA sends the learned typical interval as report_interval_s. Without it (an
 older integration), the lowest interval that occurs at least twice among the
 unit's own reports is used; gaps under 10 s (resends) never count. Factors and rationale:
 
-* gap <= 1.5 T: jitter passes, one missed report (2 T) does not.
-* fresh <= 1.5 T (at least 60 s, the HA poll granularity).
+* gap <= 2.5 T inside a run: jitter and one missed report (2 T) pass, two
+  missed reports in a row (3 T) do not. 1.5 T only bounds the interval cluster.
+* fresh <= 2.5 T, one missed report (at least 60 s, the HA poll granularity).
 * evidence needs two contiguous intervals and, where a minimum observation
   time is physically required, that duration up to 10 % of one interval.
 * silence="plausible" (HA judged a quiet on_change sensor unchanged): HA adds
@@ -17,7 +18,8 @@ Unknown T: fresh up to 300 s (the previous behaviour) and no trend.
 from statistics import median
 
 GAP = 1.5
-FRESH = 1.5
+MISSED = 2.5
+FRESH = MISSED
 TREND_INTERVALS = 2
 JITTER = 0.1
 MIN_FRESH_S = 60
@@ -57,8 +59,10 @@ def fresh_s(interval):
 
 
 def window_s(interval):
-    gap = GAP * interval if valid(interval) else 0
-    return max(TREND_WINDOW_S, TREND_INTERVALS * gap)
+    if not valid(interval):
+        return TREND_WINDOW_S
+    span = (TREND_INTERVALS - 1) * GAP * interval + MISSED * interval
+    return max(TREND_WINDOW_S, span)
 
 
 def covered(span, intervals, interval, minimum_s=0):
@@ -80,7 +84,7 @@ def run(ages, interval, bridged=False):
     for i in reversed(range(len(ages) - 1)):
         gap = ages[i] - ages[indices[-1]]
         if not 0 < gap or (
-            gap > GAP * interval and not (bridged and len(indices) == 1)
+            gap > MISSED * interval and not (bridged and len(indices) == 1)
         ):
             break
         indices.append(i)

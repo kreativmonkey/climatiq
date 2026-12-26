@@ -1092,7 +1092,7 @@ def test_http_fan_accepts_maximum_sample_count(endpoint):
             },
             "explore",
         ),
-        ({"samples": [[1351, 21], [1051, 21], [751, 21], [451, 21]]}, "hold"),
+        ({"samples": [[1651, 21], [1351, 21], [1051, 21], [751, 21]]}, "hold"),
     ],
 )
 def test_http_fan_real_hold_and_explore(endpoint, changes, action):
