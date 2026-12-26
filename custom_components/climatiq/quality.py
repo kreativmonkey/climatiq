@@ -101,7 +101,7 @@ def judge_silence(
     """Silence beyond the freshness limit: ("plausible"|"suspicious", reason)."""
     if pattern != "on_change":
         return "suspicious", "report_overdue"
-    if heartbeat is not None and age > cadence.GAP * heartbeat and not sibling_alive:
+    if heartbeat is not None and age > cadence.MISSED * heartbeat and not sibling_alive:
         return "suspicious", "heartbeat_missed"
     # Without a thermal forecast, trust silence for 30 min only. A quiet head
     # is no evidence of a stable room; a rising head still counts below.

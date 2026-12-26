@@ -79,11 +79,11 @@ def test_explore_conservative(temperatures, changes):
         ([], "hold"),
         ([[300, 20], [0, 20]], "hold"),
         ([[540, 20], [270, 20], [0, 20]], "hold"),  # under ten minutes
-        ([[1026, 20], [733, 20], [440, 20]], "hold"),  # newest > 1.5 intervals
-        ([[1025, 20], [732, 20], [439, 20]], "assist"),
+        ([[1319, 20], [1026, 20], [733, 20]], "hold"),  # newest > 2.5 intervals
+        ([[1318, 20], [1025, 20], [732, 20]], "assist"),  # one report missing
         ([[620, 20], [310, 20], [0, 20]], "assist"),
         ([[1200, 20], [600, 20], [0, 20]], "assist"),
-        ([[900, 20], [600, 20], [0, 20]], "hold"),  # one report missing
+        ([[900, 20], [600, 20], [0, 20]], "hold"),  # unknown cadence
         ([[3600, 25], [586, 20], [293, 20], [0, 20]], "assist"),
         ([[900, 20], [586, 20], [293, 20], [0, 20]], "assist"),
     ],

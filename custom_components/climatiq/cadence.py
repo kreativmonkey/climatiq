@@ -5,10 +5,12 @@ typical interval T (learned by QualityTracker, seeded from Recorder, or, for a
 profile without one, the shortest interval among its own real reports). All
 report-timing checks are relative to T:
 
-* gap: consecutive reports belong together while apart <= 1.5 T. Jitter
-  (293 s, 300.1 s on a nominal 300 s) passes; one missed report (2 T) does not.
-* fresh: the newest report counts as current while <= 1.5 T old, with a
-  60 s floor because the coordinator polls every 30 s.
+* gap: 1.5 T separates jitter (293 s, 300.1 s on a nominal 300 s) from a
+  missing report; it also bounds the interval cluster.
+* run: consecutive reports belong together while apart <= 2.5 T, so one
+  missed report (2 T, with jitter) is forgiven; two in a row (3 T) are not.
+* fresh: the newest report counts as current while <= 2.5 T old (one missed
+  report), with a 60 s floor because the coordinator polls every 30 s.
 * trend: needs two contiguous intervals (three reports) and, where a minimum
   observation time is physically required, that duration up to 10 % of one
   interval of report jitter.
@@ -28,7 +30,9 @@ trend. Learning converges within a few reports, so this never persists.
 from statistics import median
 
 GAP = 1.5
-FRESH = 1.5
+# One missed report (2 T) plus jitter; two missed reports (3 T) do not pass.
+MISSED = 2.5
+FRESH = MISSED
 SILENT = 3
 TREND_INTERVALS = 2
 JITTER = 0.1
@@ -85,6 +89,11 @@ def gap_s(interval):
     return GAP * interval
 
 
+def run_gap_s(interval):
+    """Largest gap inside a run: one missed report is forgiven."""
+    return MISSED * interval
+
+
 def silent_s(interval):
     if not valid(interval):
         return None
@@ -92,8 +101,12 @@ def silent_s(interval):
 
 
 def window_s(interval):
-    """Trend lookback: the physical window, or two intervals for slow sensors."""
-    return max(TREND_WINDOW_S, TREND_INTERVALS * gap_s(interval))
+    """Trend lookback: the physical window, or two intervals for slow sensors
+    (one of them may span a missed report)."""
+    return max(
+        TREND_WINDOW_S,
+        (TREND_INTERVALS - 1) * gap_s(interval) + run_gap_s(interval),
+    )
 
 
 def bridge_s(profile):
@@ -119,7 +132,7 @@ def covered(span, intervals, interval, minimum_s=0):
 
 
 def run(samples, interval, bridged=False):
-    """Newest-first contiguous reports; stop at the first gap > 1.5 T.
+    """Newest-first contiguous reports; stop at the first gap > 2.5 T.
 
     bridged accepts the newest gap: a plausible silence with zero change.
     """
@@ -129,7 +142,7 @@ def run(samples, interval, bridged=False):
     for age, value in reversed(samples[:-1]):
         gap = age - points[-1][0]
         if not 0 < gap or (
-            gap > gap_s(interval) and not (bridged and len(points) == 1)
+            gap > run_gap_s(interval) and not (bridged and len(points) == 1)
         ):
             break
         points.append((age, value))

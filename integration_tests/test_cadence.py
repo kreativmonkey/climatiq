@@ -54,7 +54,11 @@ def test_silent_sensor_is_reported_after_three_missed_reports(period):
     tracker = QualityTracker()
     observe_cadence(tracker, period, 8)  # enough reports to classify as fixed
     last = period * 8
-    quiet = tracker.observe(sensor(last), at(last + 2 * period), room=True)
+    # One missed report is forgiven, the second one makes the room stale.
+    missed = tracker.observe(sensor(last), at(last + 2 * period), room=True)
+    assert missed["status"] in ("fresh", "stable")
+    assert missed["silent"] is False
+    quiet = tracker.observe(sensor(last), at(last + 2.5 * period + 1), room=True)
     assert quiet["status"] == "stale"
     assert quiet["silent"] is False
     silent = tracker.observe(sensor(last), at(last + 3 * period + 1), room=True)
@@ -108,8 +112,8 @@ def test_recorder_estimate_needs_repeated_evidence():
 @pytest.mark.parametrize(
     ("period", "fresh", "gap", "silent"),
     [
-        (300.1, 450.15, 450.15, 900.3),
-        (600, 900, 900, 1800),
+        (300.1, 750.25, 450.15, 900.3),
+        (600, 1500, 900, 1800),
         (10, 60, 15, 180),  # poll floor; silence alert floored at 3 polls x 2
         (1200, 1800, 1800, 1800),  # capped at the last-known horizon
     ],
@@ -133,10 +137,10 @@ def test_profile_interval_falls_back_to_the_lowest_repeated_interval():
 
 
 @pytest.mark.parametrize("period", CADENCES)
-def test_run_accepts_jitter_and_rejects_a_missing_report(period):
+def test_run_accepts_jitter_and_rejects_two_missing_reports(period):
     jittered = [[2 * period + 1, 20], [period - 1, 20], [0, 20]]
     assert len(cadence.run(jittered, period)) == 3
-    missing = [[3 * period, 20], [2 * period, 20], [0, 20]]
+    missing = [[4 * period, 20], [3 * period, 20], [0, 20]]
     assert len(cadence.run(missing, period)) == 1
 
 
@@ -204,10 +208,15 @@ def test_on_change_heartbeat_is_learned():
     assert result["pattern"] == "on_change"
     assert result["heartbeat_s"] == 1800
     assert result["expected_next_s"] == 1800
-    missed = tracker.observe(sensor(5640, "20.5"), at(5640 + 2701), room=True, **STABLE)
+    # One missed heartbeat is forgiven, two in a row are not.
+    one = tracker.observe(
+        sensor(5640, "20.5"), at(5640 + 2 * 1800 + 60), room=True, **STABLE
+    )
+    assert one["silence"] == "plausible"
+    missed = tracker.observe(sensor(5640, "20.5"), at(5640 + 4501), room=True, **STABLE)
     assert (missed["silence"], missed["reason"]) == ("suspicious", "heartbeat_missed")
     alive = tracker.observe(
-        sensor(5640, "20.5"), at(5640 + 2702), room=True, sibling_alive=True, **STABLE
+        sensor(5640, "20.5"), at(5640 + 4502), room=True, sibling_alive=True, **STABLE
     )
     assert alive["silence"] == "plausible"
 
@@ -300,15 +309,40 @@ def test_recorder_seeds_pattern():
     assert restart["silent"] is False
 
 
-def test_fixed_sensor_missing_one_beat_is_suspicious():
+def test_fixed_sensor_missing_one_beat_stays_fresh():
     tracker = QualityTracker()
     observe_cadence(tracker, 300.1, 8)
     last = 300.1 * 8
     result = tracker.observe(
-        sensor(last), at(last + 1.5 * 300.1 + 1), room=True, **STABLE
+        sensor(last), at(last + 2 * 300.1 + 30), room=True, **STABLE
+    )
+    assert result["status"] in ("fresh", "stable")
+    assert result["silent"] is False
+
+
+def test_fixed_sensor_missing_two_beats_is_suspicious():
+    tracker = QualityTracker()
+    observe_cadence(tracker, 300.1, 8)
+    last = 300.1 * 8
+    result = tracker.observe(
+        sensor(last), at(last + 2.5 * 300.1 + 1), room=True, **STABLE
     )
     assert (result["status"], result["silence"]) == ("stale", "suspicious")
     assert result["reason"] == "report_overdue"
+
+
+@pytest.mark.parametrize("period", CADENCES)
+def test_run_forgives_one_missed_report(period):
+    jitter = 0.1 * period
+    # Jitter, a missed report (2 T) and a missed report with jitter all count.
+    for gap in (period + jitter, 2 * period, 2 * period + 4 * jitter):
+        samples = [[gap + period, 20], [gap, 20], [0, 20]]
+        assert len(cadence.run(samples, period)) == 3
+        profile = {"samples": samples, "report_interval_s": period}
+        assert gap + period <= cadence.window(profile)
+    # Two missed reports in a row (3 T) break the run.
+    samples = [[4 * period, 20], [3 * period, 20], [0, 20]]
+    assert len(cadence.run(samples, period)) == 1
 
 
 def test_bridged_run_counts_a_plausible_gap_once():
