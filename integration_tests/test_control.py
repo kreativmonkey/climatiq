@@ -562,6 +562,8 @@ def test_heat_start_follows_report_cadence(call, period, learned):
     # ... two in a row (3 T) break the evidence.
     broken = {**cold, "samples": [[4 * period, 18], [3 * period, 18], [0, 18]]}
     assert call(payload([broken]))["command"] is None
+    edge = {**cold, "samples": [[3.6 * period, 18], [2.6 * period, 18], [0, 18]]}
+    assert call(payload([edge]))["command"] is None
     # One interval is not yet a persistent deviation.
     short = {**cold, "samples": [[period, 18], [0, 18]]}
     assert call(payload([short]))["command"] is None

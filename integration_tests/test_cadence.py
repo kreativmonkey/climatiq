@@ -343,6 +343,9 @@ def test_run_forgives_one_missed_report(period):
     # Two missed reports in a row (3 T) break the run.
     samples = [[4 * period, 20], [3 * period, 20], [0, 20]]
     assert len(cadence.run(samples, period)) == 1
+    # The edge: 2.6 T is more than one missed report with jitter.
+    samples = [[3.6 * period, 20], [2.6 * period, 20], [0, 20]]
+    assert len(cadence.run(samples, period)) == 1
 
 
 def test_bridged_run_counts_a_plausible_gap_once():
