@@ -470,7 +470,7 @@ async def test_silent_sensor_raises_repair_after_three_missed_reports(
     from homeassistant.helpers import issue_registry as ir
 
     entry, *_ = heat_plant
-    issue = f"room_sensor_{entry.entry_id}_{ROOM}"
+    issue = f"room_sensor_{entry.entry_id}_1"
     await report_every(hass, entry, freezer, period, 8)  # classified as fixed
     quality = entry.runtime_data.room_quality[CLIMATE]
     assert quality["typical_interval_s"] == pytest.approx(period)
@@ -620,7 +620,7 @@ async def test_plausible_silence_ends_with_repair_and_no_heat_start(
     from homeassistant.helpers import issue_registry as ir
 
     entry, writes, requests, _, _ = heat_plant
-    issue = f"room_sensor_{entry.entry_id}_{ROOM}"
+    issue = f"room_sensor_{entry.entry_id}_1"
     cold = ("21.1", "21.0", "21.1", "21.0", "20.9", "21.0", "20.9")
     await on_change_history(hass, entry, freezer, cold)
     freezer.tick(timedelta(hours=1))
