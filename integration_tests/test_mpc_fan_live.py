@@ -331,7 +331,7 @@ async def test_correction_mid_probe_returns_fan_first(hass, fan_plant, freezer):
     assert fr.phase(entry.runtime_data.native.mpc.fan_response, CLIMATE) == "probe"
     with (
         patch(
-            "custom_components.climatiq.native.control",
+            "custom_components.climatiq.ha_host.control",
             return_value={"index": 0, "from_c": 22, "to_c": 22.5},
         ),
         patch("custom_components.climatiq.native._safe_step", return_value=True),

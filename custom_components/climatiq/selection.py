@@ -1,12 +1,10 @@
 """HA boundary for local heating combination measurements and mode changes."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 import hashlib
 import json
 import math
 from statistics import linear_regression
-
-from homeassistant.util import dt as dt_util
 
 from . import cadence, quiet
 from .core import selection
@@ -64,7 +62,7 @@ class DeviceSelection:
 
     def _fresh_room(self, i, profile):
         c = self.control
-        sensor = c.hass.states.get(c.units[i]["temperature"])
+        sensor = c.host.state(c.units[i]["temperature"])
         return bool(
             _live(sensor)
             and profile["samples"]
@@ -81,11 +79,11 @@ class DeviceSelection:
         if (
             self.inhibited
             or not c.entry.data.get("automatic_selection")
-            or (defrost and c.hass.states.is_state(defrost, "on"))
+            or (defrost and (state := c.host.state(defrost)) and state.state == "on")
         ):
             return False
         for entity, profile in zip(c.devices, profiles, strict=True):
-            device = c.hass.states.get(entity)
+            device = c.host.state(entity)
             if (
                 not _live(device)
                 or profile["mode"] not in ("heat", "off")
@@ -101,7 +99,7 @@ class DeviceSelection:
         c = self.control
         for name, age in (("power_sensor", None), ("outdoor_temperature", 600)):
             entity = c.entry.data.get(name)
-            state = c.hass.states.get(entity) if entity else None
+            state = c.host.state(entity) if entity else None
             if (
                 not _live(state)
                 or state.state in ("unknown", "unavailable")
@@ -133,7 +131,7 @@ class DeviceSelection:
             self.history.reset()
             return False
         quiet_states = {
-            u["climate"]: quiet.read(c.hass.states.get, u)
+            u["climate"]: quiet.read(c.host.state, u)
             for u in c.units
             if u.get("quiet_control")
         }
@@ -172,7 +170,7 @@ class DeviceSelection:
             tuple(p["samples"][-1][1] for p in profiles),
             self.watts,
             temperature_timestamps=tuple(
-                c.hass.states.get(unit["temperature"]).last_reported.timestamp()
+                c.host.state(unit["temperature"]).last_reported.timestamp()
                 for unit in c.units
             ),
         ):
@@ -192,7 +190,7 @@ class DeviceSelection:
             cycles = data.setdefault("overheat_cycles", {})
             previous = cycles.get(entity)
             hours = 2
-            if previous and now - dt_util.parse_datetime(previous["stop"]) < timedelta(
+            if previous and now - datetime.fromisoformat(previous["stop"]) < timedelta(
                 days=1
             ):
                 hours = min(8, previous["hours"] * 2)
@@ -200,20 +198,20 @@ class DeviceSelection:
 
     def _overheat_allowed(self, entity, now, excess):
         config = self.control.entry.data
-        if excess <= 1 and not fan_window(config, dt_util.as_local(now)):
+        if excess <= 1 and not fan_window(config, self.control.host.local(now)):
             return False
         cycle = self.control.data.get("overheat_cycles", {}).get(entity)
         return (
             not cycle
-            or now - dt_util.parse_datetime(cycle["stop"]) >= timedelta(days=1)
-            or now - dt_util.parse_datetime(cycle.get("restart", cycle["stop"]))
+            or now - datetime.fromisoformat(cycle["stop"]) >= timedelta(days=1)
+            or now - datetime.fromisoformat(cycle.get("restart", cycle["stop"]))
             >= timedelta(hours=cycle["hours"])
         )
 
     def _room(self, i, profile, now):
         c = self.control
         entity = c.devices[i]
-        device = c.hass.states.get(entity)
+        device = c.host.state(entity)
         modes = device.attributes.get("hvac_modes")
         current = profile["samples"][-1][1]
         lower, upper = profile["min_c"], profile["max_c"]
@@ -266,7 +264,7 @@ class DeviceSelection:
                 restart = bool(
                     profile.get("allow_heat_start")
                     and stamp
-                    and now - dt_util.parse_datetime(stamp) >= MIN_OFF
+                    and now - datetime.fromisoformat(stamp) >= MIN_OFF
                     and current < midpoint
                     and (
                         rate is not None
@@ -312,7 +310,7 @@ class DeviceSelection:
         rooms = [self._room(i, profiles[i], now) for i in indices]
         mask = _mask([profiles[i] for i in indices])
         last = c.data.get("last_selection_stop")
-        elapsed = now - dt_util.parse_datetime(last) if last else timedelta.max
+        elapsed = now - datetime.fromisoformat(last) if last else timedelta.max
         history = {}
         if not missing and self.key and self._meter_ready(now):
             data = c.data.get("selection", {})

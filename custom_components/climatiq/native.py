@@ -9,26 +9,17 @@ import math
 from statistics import linear_regression
 from uuid import uuid4
 
-from homeassistant.components.climate import ClimateEntityFeature
-from homeassistant.const import UnitOfTemperature
-from homeassistant.core import callback, valid_entity_id
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers.event import async_track_state_change_event
-from homeassistant.helpers.storage import Store
-from homeassistant.util import dt as dt_util
-
-from . import DOMAIN, quiet
-from .api import BackendError, control
+from . import quiet
 from .economic import economic_step_valid
 from .fan_control import MPC_ACTIONS, FanControl
 from .selection import DeviceSelection
 from .core.selection import needs_recovery
-from .selection_repairs import update_selection_issues
 from . import cadence
 from .quality import LAST_KNOWN_MAX_AGE_S
-from .ha_host import HomeAssistantHost
+from .host import BackendError, CommandError
 from .mpc import PredictiveControl
-from .trip import settings as trip_settings
+from .readings import TARGET_TEMPERATURE_FEATURE, climate_id as _climate_id
+from .readings import timestamp as _timestamp
 
 _LOGGER = logging.getLogger(__name__)
 INTERVAL = timedelta(minutes=15)
@@ -38,24 +29,6 @@ LATE_STOP_GRACE = timedelta(minutes=5)
 RESTORE_SETTLE = timedelta(seconds=60)
 
 
-def _climate_id(value):
-    return (
-        isinstance(value, str)
-        and valid_entity_id(value)
-        and value.startswith("climate.")
-    )
-
-
-def _timestamp(value):
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = dt_util.parse_datetime(value)
-        return parsed if parsed is not None and parsed.utcoffset() is not None else None
-    except (ValueError, TypeError, OverflowError):
-        return None
-
-
 def _finite(value):
     try:
         return type(value) in (int, float) and math.isfinite(value)
@@ -63,7 +36,7 @@ def _finite(value):
         return False
 
 
-def conflicting_controller(hass, devices) -> str | None:
+def conflicting_controller(host, devices) -> str | None:
     """Return a conflicting sensor ID, or None; never acquire device ownership.
 
     managed_climates maps arbitrary head keys to exact climate entity IDs and
@@ -77,8 +50,8 @@ def conflicting_controller(hass, devices) -> str | None:
         return None
     if not all(_climate_id(entity) for entity in devices):
         raise ValueError("Invalid controlled devices")
-    now = dt_util.utcnow()
-    for state in hass.states.async_all("sensor"):
+    now = host.now()
+    for state in host.states("sensor"):
         attrs = state.attributes
         if "managed_climates" in attrs:
             mapping = attrs["managed_climates"]
@@ -282,12 +255,6 @@ def _valid_restored(data):
     )
 
 
-def controller_store(hass, entry_id):
-    return Store(
-        hass, 1, f"{DOMAIN}.{entry_id}.control", private=True, atomic_writes=True
-    )
-
-
 def _verified_device(device):
     """Only live device reports can authorize a step or confirm its target."""
     return (
@@ -313,7 +280,7 @@ def _reported_settings(device):
     return [device.state, target, attrs.get("fan_mode")]
 
 
-def _permit_starts(hass, config, profiles):
+def _permit_starts(host, config, profiles):
     """Keep authorizations local and count a shared thermometer only once."""
     selected = config.get("automatic_heat")
     if not isinstance(selected, list) or not selected:
@@ -324,7 +291,7 @@ def _permit_starts(hass, config, profiles):
     }
     for unit, profile in pairs:
         entity = unit["climate"]
-        device = hass.states.get(entity)
+        device = host.state(entity)
         modes = device.attributes.get("hvac_modes") if device else None
         if (
             entity in selected
@@ -349,7 +316,7 @@ def _eligible(profile, device, *, standby=False):
         and device.attributes.get("temperature_unit", "°C") == "°C"
         and isinstance(features, int)
         and not isinstance(features, bool)
-        and features & ClimateEntityFeature.TARGET_TEMPERATURE
+        and features & TARGET_TEMPERATURE_FEATURE
         and profile["step_c"] in (0.5, 1.0)
         and profile["device_min_c"] is not None
         and profile["device_max_c"] is not None
@@ -489,10 +456,10 @@ def _safe_step(profile, command, *, predictive_start=False, owned=False):
     return False
 
 
-def input_snapshot(hass, units):
+def input_snapshot(host, units):
     """Include report times so even a same-value refresh invalidates a decision."""
     return tuple(
-        (state, state.last_reported) if (state := hass.states.get(entity)) else None
+        (state, state.last_reported) if (state := host.state(entity)) else None
         for unit in units
         for entity in (
             unit["climate"],
@@ -503,9 +470,9 @@ def input_snapshot(hass, units):
     )
 
 
-def fresh_temperature(hass, unit, interval=None, quiet=None):
+def fresh_temperature(host, unit, interval=None, quiet=None):
     """quiet: the capped plausible-silence age for a quiet on_change sensor."""
-    sensor = hass.states.get(unit["temperature"]) if unit.get("temperature") else None
+    sensor = host.state(unit["temperature"]) if unit.get("temperature") else None
     try:
         valid = sensor is not None and _finite(float(sensor.state))
     except (TypeError, ValueError, OverflowError):
@@ -516,16 +483,16 @@ def fresh_temperature(hass, unit, interval=None, quiet=None):
         and not sensor.attributes.get("assumed_state")
         and sensor.attributes.get("unit_of_measurement") == "°C"
         and 0
-        <= (dt_util.utcnow() - sensor.last_reported).total_seconds()
+        <= (host.now() - sensor.last_reported).total_seconds()
         <= (quiet or cadence.fresh_s(interval))
     )
 
 
-def _current_report(hass, unit, profile):
-    """Revalidate the selected observation against HA, including after I/O."""
+def _current_report(host, unit, profile):
+    """Revalidate the selected observation against the host, including after I/O."""
     if profile.get("last_known") is not True:
         return fresh_temperature(
-            hass,
+            host,
             unit,
             cadence.interval(profile),
             # A bridged report stays valid for its silent span plus one poll.
@@ -533,7 +500,7 @@ def _current_report(hass, unit, profile):
             if cadence.bridge_s(profile)
             else None,
         )
-    source = hass.states.get(unit["temperature"]) if unit.get("temperature") else None
+    source = host.state(unit["temperature"]) if unit.get("temperature") else None
     if not source or not profile["samples"]:
         return False
     try:
@@ -547,23 +514,23 @@ def _current_report(hass, unit, profile):
         and 5 <= value <= 35
         and round(value, 3) == profile["samples"][-1][1]
         and cadence.fresh_s(cadence.interval(profile))
-        < (dt_util.utcnow() - source.last_reported).total_seconds()
+        < (host.now() - source.last_reported).total_seconds()
         <= LAST_KNOWN_MAX_AGE_S
     )
 
 
-async def shadow_assessment(hass, config, profiles, outdoor, snapshot):
+async def shadow_assessment(host, config, profiles, outdoor, snapshot):
     """Ask the real planner what it would do, without a store or service relay."""
     units = []
     results = []
-    _permit_starts(hass, config, profiles)
+    _permit_starts(host, config, profiles)
     conflict = any(profile["mode"] == "other" for profile in profiles)
     for unit, profile in zip(config["units"], profiles, strict=True):
-        device = hass.states.get(unit["climate"])
+        device = host.state(unit["climate"])
         blocked = (
             conflict
-            or hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS
-            or not _current_report(hass, unit, profile)
+            or not host.celsius
+            or not _current_report(host, unit, profile)
             or not _eligible(profile, device)
         )
         samples = profile["samples"]
@@ -591,9 +558,7 @@ async def shadow_assessment(hass, config, profiles, outdoor, snapshot):
             }
         )
     try:
-        command = await control(
-            hass,
-            config["url"],
+        command = await host.control(
             {
                 "units": units,
                 "outdoor_c": outdoor,
@@ -602,12 +567,12 @@ async def shadow_assessment(hass, config, profiles, outdoor, snapshot):
             },
             mode="shadow",
         )
-        if snapshot != input_snapshot(hass, config["units"]):
+        if snapshot != input_snapshot(host, config["units"]):
             raise BackendError
         if command is not None:
             index = command["index"]
             if not _safe_step(units[index], command) or not _current_report(
-                hass, config["units"][index], units[index]
+                host, config["units"][index], units[index]
             ):
                 raise BackendError
             if command.get("hvac_mode") == "heat":
@@ -626,8 +591,8 @@ async def shadow_assessment(hass, config, profiles, outdoor, snapshot):
 class NativeControl:
     """Only HA owns entity IDs, manual overrides, persistence and service calls."""
 
-    def __init__(self, hass, entry):
-        self.hass = hass
+    def __init__(self, host, entry):
+        self.host = host
         self.entry = entry
         self.units = entry.data["units"]
         self.devices = [unit["climate"] for unit in self.units]
@@ -636,8 +601,7 @@ class NativeControl:
             for u in self.units
             if u.get("quiet_control", {}).get("kind") == "switch"
         }
-        self.host = HomeAssistantHost(hass, entry)
-        self.store = controller_store(hass, entry.entry_id)
+        self.store = host.storage("control")
         self.lock = asyncio.Lock()
         self.running = False
         self.online = False
@@ -675,7 +639,7 @@ class NativeControl:
         try:
             stored = await self.store.async_load()
         except Exception as exc:
-            raise HomeAssistantError("Could not load controller state") from exc
+            raise self.host.fault("Could not load controller state") from exc
         self.data = (
             {
                 "paused": {},
@@ -687,7 +651,7 @@ class NativeControl:
             else deepcopy(stored)
         )
         if not _valid_restored(self.data):
-            raise HomeAssistantError("Invalid controller state")
+            raise self.host.fault("Invalid controller state")
 
         pending = self.data["pending"]
         if pending and (
@@ -703,16 +667,16 @@ class NativeControl:
             self.data["pending"] = None
         owned = self.data.get("fan_owned")
         if owned and owned["entity"] not in self.devices:
-            self.fan.observe(owned["entity"], None, None, False, dt_util.utcnow())
+            self.fan.observe(owned["entity"], None, None, False, self.host.now())
             await self._save()
-        now = dt_util.utcnow()
+        now = self.host.now()
         # Climate integrations can publish partial state during startup. Only
         # defer comparison after a missing target, never a complete change or
         # a pending command. Existing handovers and holds stay in the store.
         self.restoring = {}
         for entity in self.devices:
             old = self.data["observed"].get(entity)
-            current = _settings(self.hass.states.get(entity))
+            current = _settings(self.host.state(entity))
             if (
                 entity not in self.data.get("auto_stopped", {})
                 and old
@@ -722,7 +686,7 @@ class NativeControl:
             ):
                 self.restoring[entity] = None
         changes = [
-            self._observe(entity, self.hass.states.get(entity), now)
+            self._observe(entity, self.host.state(entity), now)
             for entity in self.devices
         ]
         if any(changes) or pending:
@@ -737,25 +701,21 @@ class NativeControl:
 
     def start(self):
         self.running = True
-        self.entry.async_on_unload(
-            async_track_state_change_event(
-                self.hass, [*self.devices, *self.quiet_switches], self._changed
-            )
-        )
+        self.host.watch([*self.devices, *self.quiet_switches], self._changed)
 
     def snapshot(self):
         gate = self.entry.data.get("control_enable")
-        enabled = self.hass.states.get(gate) if isinstance(gate, str) else None
+        enabled = self.host.state(gate) if isinstance(gate, str) else None
         return (
             self.revision,
-            input_snapshot(self.hass, self.units),
+            input_snapshot(self.host, self.units),
             enabled.last_changed if enabled else None,
-            trip_settings(self.hass, self.entry.entry_id),
+            self.host.trip_settings(),
             # Ignore repeat reports but replan on a changed ventilation reading
             # or a sensor outage during an awaited device operation.
             tuple(
                 (state.last_changed, state.attributes.get("unit_of_measurement"))
-                if (state := self.hass.states.get(source))
+                if (state := self.host.state(source))
                 else None
                 for cfg, prefix in [
                     (self.entry.data, ""),
@@ -770,13 +730,10 @@ class NativeControl:
             ),
         )
 
-    @callback
-    def _changed(self, event):
+    def _changed(self, source, old, new):
         if not self.running:
             return
-        source = event.data["entity_id"]
         entity = self.quiet_switches.get(source, source)
-        old, new = event.data["old_state"], event.data["new_state"]
         if (
             source == entity
             and _settings(old) == _settings(new)
@@ -793,10 +750,9 @@ class NativeControl:
             return
         if source == entity and self.mpc is not None:
             self.mpc.note_settings(entity, _settings(old), _settings(new), new)
-        device = new if entity == source else self.hass.states.get(entity)
+        device = new if entity == source else self.host.state(entity)
         self.revision += 1
-        self.entry.async_create_task(
-            self.hass,
+        self.host.task(
             self._observe_event(entity, device, new if source != entity else None),
             "ClimatIQ device readback",
         )
@@ -805,15 +761,11 @@ class NativeControl:
         async with self.lock:
             if not self.running:
                 return
-            changed = self._observe(entity, device, dt_util.utcnow(), switch)
+            changed = self._observe(entity, device, self.host.now(), switch)
             if changed:
                 await self._save()
             # Verification can change without altering persisted settings.
-            for sensor in self.hass.data[DOMAIN]:
-                if sensor.coordinator.config_entry is self.entry and (
-                    changed or sensor.climate == entity
-                ):
-                    sensor.async_write_ha_state()
+            self.host.refresh(None if changed else entity)
 
     def _observe(self, entity, device, now, switch=None):
         settings = _settings(device)
@@ -833,7 +785,7 @@ class NativeControl:
             self.restoring.pop(entity)
         if expected and _timestamp(pending["expires"]) is None:
             self.persistence_ok = self.online = False
-            raise HomeAssistantError("Invalid pending readback state")
+            raise self.host.fault("Invalid pending readback state")
         expired = expected and now >= _timestamp(pending["expires"])
         # Only a matching readback during this live session conveys authority
         # to undo an in-band step. Any other change ends that authority.
@@ -870,7 +822,7 @@ class NativeControl:
         ):
             return False
         unit = self.units[self.devices.index(entity)]
-        active = quiet.read(self.hass.states.get, unit, device, switch)
+        active = quiet.read(self.host.state, unit, device, switch)
         previous = self.data.get("quiet_observed", {}).get(entity, {})
         changed_quiet = False
         if active is not None:
@@ -1145,34 +1097,34 @@ class NativeControl:
         self.persistence_ok = False
         try:
             if not _valid_restored(self.data):
-                raise HomeAssistantError("Invalid controller state")
+                raise self.host.fault("Invalid controller state")
             await self.store.async_save(deepcopy(self.data))
             if await self.store.async_load() != self.data:
-                raise HomeAssistantError("Could not verify controller state")
+                raise self.host.fault("Could not verify controller state")
         except Exception:
             self.online = False
             raise
         self.persistence_ok = True
         if "auto_stopped" in self.data or "selection_attention" in self.data:
-            update_selection_issues(self.hass, self.entry, self.data)
+            self.host.selection_issues(self.data)
 
     def _paused(self, entity):
         until = self.data["paused"].get(entity)
         if until is not None and _timestamp(until) is None:
             self.persistence_ok = self.online = False
-            raise HomeAssistantError("Invalid manual pause state")
+            raise self.host.fault("Invalid manual pause state")
         return (
             until
             if until
             and (
                 self.data.get("held", {}).get(entity)
-                or _timestamp(until) > dt_util.utcnow()
+                or _timestamp(until) > self.host.now()
             )
             else None
         )
 
     def unverified_device(self, entity):
-        state = self.hass.states.get(entity)
+        state = self.host.state(entity)
         return bool(
             state
             and (
@@ -1189,7 +1141,7 @@ class NativeControl:
             return "paused", until
         if self.unverified_device(entity):
             return "blocked", None
-        state = self.hass.states.get(entity)
+        state = self.host.state(entity)
         if (
             entity in self.holding
             and entity not in self.restoring
@@ -1205,7 +1157,7 @@ class NativeControl:
                     )
                 )
                 and all(
-                    (s := self.hass.states.get(e)) and s.state in ("off", "heat")
+                    (s := self.host.state(e)) and s.state in ("off", "heat")
                     for e in self.devices
                 )
             ):
@@ -1222,19 +1174,19 @@ class NativeControl:
 
     def heat_requested(self, entity):
         request = self.heat_requests.get(entity)
-        return bool(request and dt_util.utcnow() < request[1])
+        return bool(request and self.host.now() < request[1])
 
     def request_heat(self, entity, record_id, upper_c):
         """One explicit, session-only request. Never replay feedback from disk."""
         index = self.devices.index(entity)
         if self.status(entity)[0] != "active" or not self._fresh(index):
             return
-        room = self.hass.states.get(self.units[index]["temperature"])
+        room = self.host.state(self.units[index]["temperature"])
         if not 5 <= float(room.state) < upper_c:
             return
         self.heat_requests[entity] = (
             record_id,
-            dt_util.utcnow() + INTERVAL + 2 * READBACK,
+            self.host.now() + INTERVAL + 2 * READBACK,
         )
         self.revision += 1
 
@@ -1252,7 +1204,7 @@ class NativeControl:
                 continue
             if unit["blocked"] or unit.get("last_known") or not self._fresh(i):
                 continue
-            source = self.hass.states.get(self.units[i]["temperature"])
+            source = self.host.state(self.units[i]["temperature"])
             room = float(source.state)
             if (
                 source.attributes.get("restored")
@@ -1290,11 +1242,9 @@ class NativeControl:
                 or self.status(entity) != ("paused", until)
                 or entity not in self.data["observed"]
                 or self.data["observed"].get(entity)
-                != _reported_settings(self.hass.states.get(entity))
+                != _reported_settings(self.host.state(entity))
             ):
-                raise ServiceValidationError(
-                    "Manual pause changed or device unavailable"
-                )
+                raise self.host.rejection("Manual pause changed or device unavailable")
             held = self.data.get("held", {}).pop(entity, None)
             attention = self.data.get("selection_attention", {}).pop(entity, None)
             del self.data["paused"][entity]
@@ -1315,7 +1265,7 @@ class NativeControl:
         if (
             not self.persistence_ok
             or self.entry.data.get("controller_status")
-            or self.hass.config.units.temperature_unit != UnitOfTemperature.CELSIUS
+            or not self.host.celsius
         ):
             return False
         if len(set(self.devices)) != len(self.devices) or any(
@@ -1326,14 +1276,15 @@ class NativeControl:
         if enable is not None and (
             not isinstance(enable, str)
             or not enable.startswith(("input_boolean.", "binary_sensor."))
-            or not self.hass.states.is_state(enable, "on")
+            or (state := self.host.state(enable)) is None
+            or state.state != "on"
         ):
             return False
-        return conflicting_controller(self.hass, self.devices) is None
+        return conflicting_controller(self.host, self.devices) is None
 
     def _fresh(self, index):
         return self.devices[index] not in self.suspect and fresh_temperature(
-            self.hass,
+            self.host,
             self.units[index],
             self.intervals.get(self.devices[index]),
             quiet=self.quiet.get(self.devices[index]),
@@ -1346,7 +1297,7 @@ class NativeControl:
         against the report time, including a previous step while still fresh.
         """
         sensor = self.units[index]["temperature"]
-        source = self.hass.states.get(sensor)
+        source = self.host.state(sensor)
         if not source:
             return False
         for unit in self.units:
@@ -1376,7 +1327,7 @@ class NativeControl:
         return (
             entity in self.last_known
             and entity not in self.suspect
-            and _current_report(self.hass, self.units[index], profile)
+            and _current_report(self.host, self.units[index], profile)
         )
 
     def _economic_offer(self, units, now):
@@ -1387,7 +1338,7 @@ class NativeControl:
             entity, settings, until = self.advance
             self.economic_status[entity] = "preheating"
             index = self.devices.index(entity)
-            if now < until or _settings(self.hass.states.get(entity)) != settings:
+            if now < until or _settings(self.host.state(entity)) != settings:
                 return
             action = "return"
         else:
@@ -1439,14 +1390,14 @@ class NativeControl:
             ):
                 self.online = False
                 return
-            now = dt_util.utcnow()
+            now = self.host.now()
             changes = [
-                self._observe(entity, self.hass.states.get(entity), now)
+                self._observe(entity, self.host.state(entity), now)
                 for entity in self.devices
             ]
             if self.fan.finish_quiet_assists(profiles, now) or any(changes):
                 await self._save()
-            _permit_starts(self.hass, self.entry.data, profiles)
+            _permit_starts(self.host, self.entry.data, profiles)
             if self.selection.observe(profiles, outdoor, now):
                 await self._save()
             readbacks = self.data.get("readback", {})
@@ -1461,7 +1412,7 @@ class NativeControl:
                 )
                 and _eligible(
                     profiles[i],
-                    self.hass.states.get(entity),
+                    self.host.state(entity),
                     standby=entity in self.last_known and profiles[i]["mode"] == "off",
                 )
             }
@@ -1470,7 +1421,7 @@ class NativeControl:
             next_at = self.data["next_at"]
             if next_at is not None and _timestamp(next_at) is None:
                 self.persistence_ok = self.online = False
-                raise HomeAssistantError("Invalid controller wait state")
+                raise self.host.fault("Invalid controller wait state")
             waiting = self.data["pending"] is not None or (
                 next_at is not None and now < _timestamp(next_at)
             )
@@ -1479,9 +1430,7 @@ class NativeControl:
             continuation = None
             if self.prepared and self.data["pending"] is None:
                 prepared, settings, expires = self.prepared
-                if now < expires and settings == _settings(
-                    self.hass.states.get(prepared)
-                ):
+                if now < expires and settings == _settings(self.host.state(prepared)):
                     continuation = prepared
                 else:
                     self.prepared = None
@@ -1509,9 +1458,7 @@ class NativeControl:
             if not requested and not waiting and not continuation:
                 self._economic_offer(units, now)
             try:
-                command = await control(
-                    self.hass,
-                    self.entry.data["url"],
+                command = await self.host.control(
                     {
                         "units": units,
                         "outdoor_c": outdoor,
@@ -1588,7 +1535,7 @@ class NativeControl:
                 and not self.advance_pending
                 and not any(u.get("economic_step") for u in units)
             ):
-                device_offer = self.selection.choose(units, dt_util.utcnow())
+                device_offer = self.selection.choose(units, self.host.now())
                 # Only a cold, owned restart outranks a normal correction.
                 if (
                     command
@@ -1647,7 +1594,7 @@ class NativeControl:
                     snapshot != self.snapshot()
                     or not self.running
                     or not self._compatible()
-                    or dt_util.utcnow() - now > timedelta(seconds=10)
+                    or self.host.now() - now > timedelta(seconds=10)
                 ):
                     self.mpc.diagnostics["status"] = "stale"
                     self.mpc.forecast = {}
@@ -1761,7 +1708,7 @@ class NativeControl:
             starting = command.get("hvac_mode") == "heat"
             switch = starting and settings[1] == command["to_c"]
             if continuation is not None and (
-                not switch or entity != continuation or dt_util.utcnow() >= expires
+                not switch or entity != continuation or self.host.now() >= expires
             ):
                 if command is requested and entity == continuation:
                     self.cancel_heat(entity)
@@ -1779,7 +1726,7 @@ class NativeControl:
             elif switch:
                 settings[0] = "heat"
             settings[1] = command["to_c"]
-            issued = dt_util.utcnow()
+            issued = self.host.now()
             self.data["pending"] = {
                 "entity": entity,
                 "settings": settings,
@@ -1790,7 +1737,7 @@ class NativeControl:
                 self.data["pending"]["reason"] = self.selection.diagnostics.get(entity)
             # The input snapshot is checked again after saving the intent.
             # A report arriving later while awaiting the device is still unused.
-            source = self.hass.states.get(self.units[index]["temperature"])
+            source = self.host.state(self.units[index]["temperature"])
             if source is not None:
                 self.data["pending"]["room_report_at"] = (
                     source.last_reported.isoformat()
@@ -1808,15 +1755,14 @@ class NativeControl:
                 or snapshot != self.snapshot()
                 or not self._compatible()
                 or self._paused(entity)
-                or dt_util.utcnow() - now > timedelta(seconds=10)
+                or self.host.now() - now > timedelta(seconds=10)
                 or (
                     device_offer
                     and (
                         self.heat_requests
                         or entity not in self.entry.data.get("automatic_selection", [])
                         or entity not in self.entry.data.get("automatic_heat", [])
-                        or self.selection.choose(units, dt_util.utcnow())
-                        != device_offer
+                        or self.selection.choose(units, self.host.now()) != device_offer
                     )
                 )
                 or (command is requested and not self.heat_requested(entity))
@@ -1841,13 +1787,12 @@ class NativeControl:
                 if action == "advance":
                     self.advance_pending = (entity, settings.copy(), issued + INTERVAL)
             try:
-                await self.hass.services.async_call(
+                await self.host.command(
                     "climate",
                     "set_hvac_mode" if switch or stopping else "set_temperature",
                     {"entity_id": entity, "hvac_mode": settings[0]}
                     if switch or stopping
                     else {"entity_id": entity, "temperature": command["to_c"]},
-                    blocking=True,
                 )
-            except HomeAssistantError:
+            except CommandError:
                 _LOGGER.warning("Heating command failed, awaiting device readback")

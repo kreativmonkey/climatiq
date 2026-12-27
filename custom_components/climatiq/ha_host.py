@@ -2,19 +2,28 @@
 
 from pathlib import Path
 
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.const import UnitOfTemperature
+from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from . import DOMAIN, mpc_forecast
-from .api import fan_plan, supports_report_interval
+from . import DOMAIN, api, mpc_forecast
+from .api import control, fan_plan, supports_report_interval
 from .host import CommandError
+from .selection_repairs import update_selection_issues
+from .trip import settings as trip_settings
 
 
 def entry_store(hass, entry_id, name):
     return Store(
         hass, 1, f"{DOMAIN}.{entry_id}.{name}", private=True, atomic_writes=True
     )
+
+
+def controller_store(hass, entry_id):
+    return entry_store(hass, entry_id, "control")
 
 
 class HomeAssistantHost:
@@ -74,3 +83,48 @@ class HomeAssistantHost:
 
     async def fan_plan(self, payload):
         return await fan_plan(self.hass, self.entry.data["url"], payload)
+
+    async def control(self, payload, *, mode, readback=None):
+        return await control(
+            self.hass, self.entry.data["url"], payload, mode=mode, readback=readback
+        )
+
+    async def economy(self, payload):
+        return await api._request(self.hass, self.entry.data["url"], "economy", payload)
+
+    @property
+    def celsius(self):
+        return self.hass.config.units.temperature_unit == UnitOfTemperature.CELSIUS
+
+    def states(self, domain):
+        return self.hass.states.async_all(domain)
+
+    def watch(self, entities, changed):
+        @callback
+        def forward(event):
+            data = event.data
+            changed(data["entity_id"], data["old_state"], data["new_state"])
+
+        self.entry.async_on_unload(
+            async_track_state_change_event(self.hass, list(entities), forward)
+        )
+
+    def task(self, work, name):
+        self.entry.async_create_task(self.hass, work, name)
+
+    def trip_settings(self):
+        return trip_settings(self.hass, self.entry.entry_id)
+
+    def refresh(self, entity=None):
+        for climate, sensor in self.comfort_sensors().items():
+            if entity is None or climate == entity:
+                sensor.async_write_ha_state()
+
+    def selection_issues(self, data):
+        update_selection_issues(self.hass, self.entry, data)
+
+    def fault(self, message):
+        return HomeAssistantError(message)
+
+    def rejection(self, message):
+        return ServiceValidationError(message)

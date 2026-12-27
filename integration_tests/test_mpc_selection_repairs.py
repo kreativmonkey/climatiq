@@ -7,7 +7,7 @@ from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.climatiq import DOMAIN, async_remove_entry
-from custom_components.climatiq.native import controller_store
+from custom_components.climatiq.ha_host import controller_store
 from custom_components.climatiq.selection_repairs import (
     async_setup_selection_issues,
     update_selection_issues,
@@ -90,7 +90,7 @@ async def test_unrelated_shadow_setup_does_not_read_native_state(hass):
     entry = MockConfigEntry(domain=DOMAIN, data={"shadow_control": True})
     entry.add_to_hass(hass)
     with patch(
-        "custom_components.climatiq.native.controller_store",
+        "custom_components.climatiq.ha_host.controller_store",
         side_effect=AssertionError,
     ):
         await async_setup_selection_issues(hass, entry, None)
