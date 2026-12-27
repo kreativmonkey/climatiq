@@ -3,6 +3,9 @@
 A host supplies readings, time, storage and background work. State objects
 carry `state`, `attributes`, `last_reported` and `last_updated`. Device writes
 are not part of this port: the native relay remains the sole writer.
+
+The MPC also uses the native controller object for permissions, pauses and fan
+steps. That part still depends on Home Assistant and is not described here.
 """
 
 from collections.abc import Awaitable, Callable, Mapping

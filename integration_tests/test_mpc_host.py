@@ -4,6 +4,8 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from homeassistant.components.climate import ClimateEntityFeature
@@ -11,6 +13,7 @@ from homeassistant.util import dt as dt_util
 
 from custom_components.climatiq import mpc_forecast, readings
 from custom_components.climatiq.ha_host import HomeAssistantHost, entry_store
+from custom_components.climatiq.mpc import PredictiveControl
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -152,6 +155,11 @@ async def test_home_assistant_host_keeps_existing_storage_and_clock(hass, freeze
     assert host.storage("mpc").key == "climatiq.abc.mpc"
     assert host.storage("mpc.invalid").key == "climatiq.abc.mpc.invalid"
     assert entry_store(hass, "abc", "mpc").key == host.storage("mpc").key
+    with patch("custom_components.climatiq.ha_host.Store") as store:
+        host.storage("mpc")
+    store.assert_called_once_with(
+        hass, 1, "climatiq.abc.mpc", private=True, atomic_writes=True
+    )
     assert str(host.seed_path(".mpc.json")) == hass.config.path(
         "climatiq_import", "abc.mpc.json"
     )
@@ -170,3 +178,26 @@ def test_forecast_profile_follows_the_given_zone():
     berlin = mpc_forecast._profile(state, quarter + 900, ZoneInfo("Europe/Berlin"))
     assert {q for _, q in berlin} == {2}
     assert {q for _, q in mpc_forecast._profile(state, quarter + 900, UTC)} == {94}
+
+
+async def test_published_forecast_uses_the_installation_zone(hass):
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    entry = SimpleNamespace(entry_id="abc", data={"units": []})
+    native = SimpleNamespace(entry=entry, devices=[], units=[])
+    control = PredictiveControl(native, HomeAssistantHost(hass, entry))
+    control.meter = {"ts": 1800000000, "power_w": 400, "power_fresh": True}
+    with patch(
+        "custom_components.climatiq.mpc_forecast.forecast", return_value={}
+    ) as forecast:
+        await control.publish()
+    assert forecast.call_args.args[4] == ZoneInfo("Europe/Berlin")
+
+
+async def test_removing_the_entry_removes_the_mpc_store(hass, hass_storage):
+    from custom_components.climatiq import async_remove_entry
+
+    entry = MockConfigEntry(domain="climatiq", entry_id="abc")
+    await entry_store(hass, "abc", "mpc").async_save({"model": {}})
+    assert "climatiq.abc.mpc" in hass_storage
+    await async_remove_entry(hass, entry)
+    assert "climatiq.abc.mpc" not in hass_storage

@@ -18,21 +18,21 @@ def frame(at, watts):
 
 def test_first_partial_slot_and_uncovered_tail():
     now = datetime(2026, 12, 16, 11, 12, tzinfo=UTC).timestamp()
-    result = forecast({}, frame(now, 732), {"power_w": [350, 800]}, [])
+    result = forecast({}, frame(now, 732), {"power_w": [350, 800]}, [], UTC)
     assert result["start"] == "2026-12-16T11:00:00+00:00"
     assert result["generated_at"] == "2026-12-16T11:12:00+00:00"
     assert result["power_w"][:3] == [350, (12 * 350 + 3 * 800) / 15, None]
     assert len(result["power_w"]) == len(result["sources"]) == HORIZON
     assert result["sources"][:3] == ["mpc", "mpc", None]
-    assert forecast({}, frame(now, 0), {}, [])["power_w"][:2] == [0, None]
-    assert forecast({}, frame(now, 0), {}, [])["sources"][0] == "persistence"
+    assert forecast({}, frame(now, 0), {}, [], UTC)["power_w"][:2] == [0, None]
+    assert forecast({}, frame(now, 0), {}, [], UTC)["sources"][0] == "persistence"
 
 
 @pytest.mark.parametrize("bad", [None, float("nan"), -5, True])
 def test_missing_meter_is_unknown_and_old_observations_cannot_rewind(bad):
     state = {}
-    assert forecast(state, frame(12000, bad), {}, []) == {}
-    assert forecast(state, frame(11999, 500), {}, []) == {}
+    assert forecast(state, frame(12000, bad), {}, [], UTC) == {}
+    assert forecast(state, frame(11999, 500), {}, [], UTC) == {}
     assert state["sample"][0] == 12000
 
 
@@ -65,9 +65,11 @@ def test_old_power_is_neither_a_training_value_nor_a_nowcast():
     history = {}
     observe_power(history, frame(900, 730))
     old_power = {"ts": 1200, "power_w": 730, "power_fresh": False}
-    assert forecast(history, old_power, {}, []) == {}
+    assert forecast(history, old_power, {}, [], UTC) == {}
     assert "quarters" not in history
-    assert forecast(history, old_power, {"power_w": [500]}, [])["power_w"][0] == 500
+    assert (
+        forecast(history, old_power, {"power_w": [500]}, [], UTC)["power_w"][0] == 500
+    )
 
 
 def test_gaps_do_not_train_standby_or_heating():
@@ -77,7 +79,7 @@ def test_gaps_do_not_train_standby_or_heating():
         observe_power(state, frame(at, 1000))
         observe_power(state, frame(at + 1200, 0))
     now = datetime(2026, 12, 3, 0, 0, tzinfo=UTC).timestamp()
-    assert forecast(state, frame(now, 500), {}, [])["sources"][:2] == [
+    assert forecast(state, frame(now, 500), {}, [], UTC)["sources"][:2] == [
         "persistence",
         None,
     ]
@@ -120,7 +122,7 @@ async def test_forecast_registered_with_mpc_and_coordinator_updates(
         )
         assert hass.states.get(entity_id).state == "unavailable"
         coordinator = config.runtime_data
-        coordinator.mpc_forecast = forecast({}, frame(1800000000, 125), {}, [])
+        coordinator.mpc_forecast = forecast({}, frame(1800000000, 125), {}, [], UTC)
         coordinator.async_update_listeners()
         live = hass.states.get(entity_id)
         assert float(live.state) == 125
@@ -133,7 +135,7 @@ async def test_forecast_registered_with_mpc_and_coordinator_updates(
 
 def test_malformed_quarter_is_skipped(caplog):
     history = {"quarters": {"900": [360000, 900], "1800": [12], "bad": [None, 900]}}
-    result = forecast(history, frame(2711, 400), {}, [])
+    result = forecast(history, frame(2711, 400), {}, [], UTC)
     assert result["power_w"][0] == 400
     assert history["quarters"] == {"900": [360000, 900]}
     assert "quarter" in caplog.text
@@ -144,9 +146,9 @@ def test_malformed_quarter_is_skipped(caplog):
 )
 def test_bad_profile_field_recovers_in_place(field, bad, caplog):
     history = {"quarters": {"900": [360000, 900]}, field: bad}
-    assert forecast(history, frame(2711, 400), {}, [])["power_w"][0] == 400
+    assert forecast(history, frame(2711, 400), {}, [], UTC)["power_w"][0] == 400
     assert field in caplog.text
-    assert forecast(history, frame(2948, 420), {}, [])["power_w"][0] == 420
+    assert forecast(history, frame(2948, 420), {}, [], UTC)["power_w"][0] == 420
     assert history["trim_day"] == 0
     assert history["quarters"]["2700"] == [400 * 237, 237]
     if field != "quarters":

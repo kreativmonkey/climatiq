@@ -79,7 +79,7 @@ def test_day_benchmark(dynamic):
     assert result["evaluations"] <= (2 if dynamic else 1) * 612 + 1080 and elapsed < 1
     trace = mpc._room_plans(current, result)["climate.r0"]
     assert trace["durations_minutes"] == [15] * 8 + [60] * 22
-    curve = meter.forecast({}, current, result, [])
+    curve = meter.forecast({}, current, result, [], UTC)
     assert curve["sources"] == ["mpc"] * 96 + [None] * 96
     assert sum(curve["power_w"][:96]) / 4000 == pytest.approx(
         result["energy_kwh"], abs=0.002
@@ -277,7 +277,7 @@ def test_recorder_history(hass):
     assert meter.merge_quarters(state, buckets) == 287
     assert meter.merge_quarters(state, buckets) == 0
     assert state["quarters"][str(now - 900)] == [123, 1]
-    result = meter.forecast(state, {"ts": now, "power_w": 400}, {}, [])
+    result = meter.forecast(state, {"ts": now, "power_w": 400}, {}, [], UTC)
     assert result["power_w"][96:] == [450] * 96
 
 

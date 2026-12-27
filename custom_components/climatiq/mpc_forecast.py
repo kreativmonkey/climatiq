@@ -166,7 +166,7 @@ def _profile(state, start, zone):
     return profile
 
 
-def forecast(state, frame, plan, slots, zone=UTC):
+def forecast(state, frame, plan, slots, zone):
     """Publish mean W for the remaining current quarter and each following full quarter."""
     # Validate before integration as well as profile lookup. The next meter
     # sample may still belong to a damaged bucket restored from storage.
