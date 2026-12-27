@@ -560,7 +560,8 @@ class QualityTracker:
                     moved = value != self._value
                     if self._learned and changed > self._reported:
                         # The meter left this value and came back between two
-                        # polls. That is a change, not a heartbeat.
+                        # polls. That is a change, not a heartbeat. Sources
+                        # with force_update look the same and teach none.
                         moved = True
                     if cadence.MIN_GAP_S <= interval <= PATTERN_MAX_S:
                         self._history.append((interval, moved))
