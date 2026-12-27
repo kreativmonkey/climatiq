@@ -25,6 +25,7 @@ from homeassistant.util import dt as dt_util
 from . import DOMAIN
 from .core.mpc_policy import comfort_target
 from .fan_control import quiet_step
+from .ha_host import HomeAssistantHost
 from .fan_levels import quiet_feedback
 from .api import BackendError, assess, preview, without_cadence
 from .inference import PlantEstimator
@@ -1180,7 +1181,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                         else None
                     )
                     proposal = quiet_step(
-                        self.hass,
+                        HomeAssistantHost(self.hass, self.config_entry),
                         config,
                         unit,
                         profile,

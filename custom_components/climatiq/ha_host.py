@@ -2,10 +2,13 @@
 
 from pathlib import Path
 
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from . import DOMAIN, mpc_forecast
+from .api import fan_plan, supports_report_interval
+from .host import CommandError
 
 
 def entry_store(hass, entry_id, name):
@@ -59,3 +62,15 @@ class HomeAssistantHost:
             for sensor in self.hass.data.get(DOMAIN, ())
             if sensor.coordinator.config_entry is self.entry
         }
+
+    async def command(self, domain, service, data):
+        try:
+            await self.hass.services.async_call(domain, service, data, blocking=True)
+        except HomeAssistantError as exc:
+            raise CommandError from exc
+
+    async def supports_report_interval(self):
+        return await supports_report_interval(self.hass, self.entry.data["url"])
+
+    async def fan_plan(self, payload):
+        return await fan_plan(self.hass, self.entry.data["url"], payload)

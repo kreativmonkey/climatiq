@@ -5,14 +5,10 @@ from datetime import timedelta
 import logging
 import math
 
-from homeassistant.exceptions import HomeAssistantError
-from homeassistant.util import dt as dt_util
-
-from . import DOMAIN, cadence, fan_trials, quiet
-from .api import BackendError, fan_plan, supports_report_interval, without_cadence
-from .comfort import timestamp
+from . import cadence, fan_trials, quiet
 from .fan_levels import _percent, next_level, quiet_feedback
-from .readings import _modes, _trend, fan_window
+from .host import BackendError, CommandError
+from .readings import _modes, _trend, fan_window, timestamp, without_cadence
 
 _LOGGER = logging.getLogger(__name__)
 DURATION = timedelta(minutes=15)
@@ -24,11 +20,7 @@ TRIAL_DEADLINE_S = 2700
 CHAINED = (*MPC_ACTIONS, "assist")
 
 
-def _window(config, now, remaining=0):
-    return fan_window(config, dt_util.as_local(now), remaining)
-
-
-def quiet_step(hass, config, unit, profile, target, now, blocked):
+def quiet_step(host, config, unit, profile, target, now, blocked):
     """Use the same direction, comfort and time gates for every planner."""
     samples = profile["samples"]
     if (
@@ -43,9 +35,11 @@ def quiet_step(hass, config, unit, profile, target, now, blocked):
     if on:
         if room < samples[-2][1] or room + _trend(samples) < target:
             return None
-    elif blocked or (not _window(config, now, 900) and room >= profile["min_c"]):
+    elif blocked or (
+        not fan_window(config, host.local(now), 900) and room >= profile["min_c"]
+    ):
         return None
-    if quiet.service(hass.states.get, unit, config, on):
+    if quiet.service(host.state, unit, config, on):
         return on
     return None
 
@@ -95,6 +89,7 @@ class FanControl:
 
     def __init__(self, controller):
         self.parent = controller
+        self.host = controller.host
         self.config = controller.entry.data
         self.diagnostics = {}
         self.stable = {}
@@ -108,23 +103,23 @@ class FanControl:
         return self.parent.data.setdefault("fan_learning", {})
 
     def _quiet(self, entity, now, *, trial=False):
-        for sensor in self.parent.hass.data.get(DOMAIN, ()):
-            if (
-                sensor.coordinator.config_entry is self.parent.entry
-                and sensor.climate == entity
-            ):
-                if trial and any(
-                    record.get("climate") == entity
-                    and record.get("feedback") in ("too_warm", "too_cold")
-                    and (at := timestamp(record.get("at"))) is not None
-                    and timedelta(0) <= now - at <= timedelta(hours=1)
-                    for record in sensor.comfort_records
-                ):
-                    return True
-                return not sensor.comfort_storage_valid or quiet_feedback(
-                    self.parent.entry, entity, now, records=sensor.comfort_records
-                )
-        return True
+        sensor = self.host.comfort_sensors().get(entity)
+        if sensor is None:
+            return True
+        if trial and any(
+            record.get("climate") == entity
+            and record.get("feedback") in ("too_warm", "too_cold")
+            and (at := timestamp(record.get("at"))) is not None
+            and timedelta(0) <= now - at <= timedelta(hours=1)
+            for record in sensor.comfort_records
+        ):
+            return True
+        return not sensor.comfort_storage_valid or quiet_feedback(
+            self.parent.entry, entity, now, records=sensor.comfort_records
+        )
+
+    def _window(self, now, remaining=0):
+        return fan_window(self.config, self.host.local(now), remaining)
 
     def quiet_option(self, index, profile, target, now):
         entity = self.parent.devices[index]
@@ -138,8 +133,8 @@ class FanControl:
             or not self.parent._unused_report(index)
         ):
             return None
-        active = quiet.read(self.parent.hass.states.get, unit)
-        if active and _window(self.config, now, 900):
+        active = quiet.read(self.host.state, unit)
+        if active and self._window(now, 900):
             last = self.parent.data.get("fan_assists", {}).get(entity, {})
             if last.get("retry_at", 0) > now.timestamp():
                 return None
@@ -150,7 +145,7 @@ class FanControl:
             # assist evaluation. The fan window ends this hold immediately.
             echo = self.parent.data.get("fan_readback", {}).get(entity, {})
             if (
-                _window(self.config, now)
+                self._window(now)
                 and echo.get("action") == "quiet_off"
                 and echo.get("result") == "confirmed"
                 and (at := timestamp(echo.get("at"))) is not None
@@ -158,7 +153,7 @@ class FanControl:
             ):
                 return None
         return quiet_step(
-            self.parent.hass,
+            self.host,
             self.config,
             unit,
             profile,
@@ -174,7 +169,7 @@ class FanControl:
             return True
         owned = self.parent.data.get("fan_owned") or {}
         low, high = _percent(target), _percent(current)
-        modes = _modes(self.parent.hass.states.get(entity)) or ()
+        modes = _modes(self.host.state(entity)) or ()
         return (
             owned.get("entity") == entity
             and owned.get("action") in CHAINED
@@ -188,13 +183,10 @@ class FanControl:
 
     def _next(self, entity, current):
         unit = self.parent.units[self.parent.devices.index(entity)]
-        if (
-            unit.get("quiet_control")
-            and quiet.read(self.parent.hass.states.get, unit) is not False
-        ):
+        if unit.get("quiet_control") and quiet.read(self.host.state, unit) is not False:
             return None
         return next_level(
-            _modes(self.parent.hass.states.get(entity)),
+            _modes(self.host.state(entity)),
             current,
             self.config.get("fan_max_percent", 40),
             self.config.get("fan_min_percent", 20),
@@ -246,7 +238,7 @@ class FanControl:
             unit = self.parent.units[self.parent.devices.index(entity)]
             data["fan_readback"][entity].update(
                 requested=step["quiet"],
-                observed=quiet.read(self.parent.hass.states.get, unit),
+                observed=quiet.read(self.host.state, unit),
             )
             if confirmed:
                 if unit["quiet_control"]["kind"] in ("preset", "switch"):
@@ -293,7 +285,7 @@ class FanControl:
             return
         entity = self.parent.devices[index]
         step = {"action": "quiet_on" if on else "quiet_off", "quiet": on}
-        if not on and _window(self.config, now, 900):
+        if not on and self._window(now, 900):
             step["assist_room_c"] = profile["samples"][-1][1]
         await self._issue(entity, None, step, now, snapshot, profile, comfort_target)
 
@@ -309,7 +301,7 @@ class FanControl:
         original = settings[2]
         if "quiet" in step:
             call = quiet.service(
-                parent.hass.states.get, parent.units[index], self.config, step["quiet"]
+                self.host.state, parent.units[index], self.config, step["quiet"]
             )
             if not call:
                 return
@@ -324,7 +316,7 @@ class FanControl:
                 "set_fan_mode",
                 {"entity_id": entity, "fan_mode": target},
             )
-        issued = dt_util.utcnow()
+        issued = self.host.now()
         if step["action"] == "explore":
             # Reserve from the request, including the time spent waiting for the echo.
             if not fan_trials.ready(self.ledger, step["key"], issued.timestamp()):
@@ -344,7 +336,7 @@ class FanControl:
         if not returning:
             data["next_at"] = (issued + DURATION).isoformat()
         await parent._save()
-        check = dt_util.utcnow()
+        check = self.host.now()
         if (
             not parent.running
             or not parent._compatible()
@@ -366,8 +358,7 @@ class FanControl:
                     )
                     or (
                         not quieter
-                        and not _window(
-                            self.config,
+                        and not self._window(
                             check,
                             1800 if step["action"] in ("explore", "mpc_trial") else 900,
                         )
@@ -389,11 +380,8 @@ class FanControl:
             return
         self.diagnostics[entity]["reason"] = "requested_" + step["action"]
         try:
-            await parent.hass.services.async_call(
-                *call,
-                blocking=True,
-            )
-        except HomeAssistantError:
+            await self.host.command(*call)
+        except CommandError:
             _LOGGER.warning("Fan call failed, waiting for device readback")
 
     def _trial_key(self, entity, before, after, profile):
@@ -420,10 +408,10 @@ class FanControl:
         if self.inhibited:
             return "plant_inhibited"
         unit = parent.units[index]
-        active = quiet.read(parent.hass.states.get, unit)
+        active = quiet.read(self.host.state, unit)
         if unit.get("quiet_control") and active is None:
             return "quiet_unavailable"
-        if not _window(self.config, now, 900) and not (
+        if not self._window(now, 900) and not (
             active
             and profile["samples"]
             and profile["samples"][-1][1] < profile["min_c"]
@@ -465,7 +453,7 @@ class FanControl:
                 for other in profiles
             )
             and not any(parent._paused(e) for e in parent.devices)
-            and _window(self.config, now)
+            and self._window(now)
         ):
             i = active[0]
             entity = parent.devices[i]
@@ -538,7 +526,7 @@ class FanControl:
             )
             or self.inhibited
             or self._quiet(entity, now)
-            or not _window(self.config, now)
+            or not self._window(now)
             or (explore and summary["phase"] != "probe")
             or (not explore and not planned and fresh and room >= recovery)
             or (bool(command) and not planned)
@@ -692,7 +680,7 @@ class FanControl:
                     return False
                 # The night exception protects the lower limit. During fan
                 # hours the app must approve a normal stalled-room assist.
-                if not _window(self.config, now, 900):
+                if not self._window(now, 900):
                     await self.issue_quiet(i, False, p, comfort, now, snapshot)
                     return True
                 if (
@@ -730,7 +718,7 @@ class FanControl:
                 not command
                 and key
                 and key == context
-                and _window(self.config, now, 1800)
+                and self._window(now, 1800)
                 and _evidence(p, True)
                 and fan_trials.ready(self.ledger, key, now.timestamp())
             )
@@ -750,13 +738,13 @@ class FanControl:
         payload["samples"] = [pair for pair in payload["samples"] if pair[0] <= 3600]
         payload.update(assist=assist, explore=explore)
         try:
-            if await supports_report_interval(parent.hass, self.config["url"]):
+            if await self.host.supports_report_interval():
                 payload["report_interval_s"] = cadence.interval(profiles[i])
                 if profiles[i].get("silence") == "plausible":
                     payload["silence"] = "plausible"
             elif profiles[i].get("silence") == "plausible":
                 payload["samples"] = without_cadence(profiles[i])["samples"]
-            action = await fan_plan(parent.hass, self.config["url"], payload)
+            action = await self.host.fan_plan(payload)
         except BackendError:
             self.diagnostics[entity]["reason"] = "planner_unavailable"
             return False
