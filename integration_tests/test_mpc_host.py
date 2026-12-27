@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 HEADLESS = r"""
 import asyncio, sys, types
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -178,11 +178,31 @@ async def fan():
     assert host.commands == [
         ("climate", "set_fan_mode", {"entity_id": "climate.a", "fan_mode": "40%"})]
     assert native.data["pending"]["settings"][2] == "40%"
+    # A rejected command must not stop the cycle. Readback decides later.
+    from climatiq.host import CommandError
+
+    async def reject(*call):
+        raise CommandError
+
+    accept, host.command = host.command, reject
+    native.data.update(pending=None, next_at=None)
+    await control._issue("climate.a", "40%", dict(step), NOW, 1)
+    assert native.data["pending"]["settings"][2] == "40%"
+    host.command = accept
+    # Fan hours follow the wall clock: noon UTC is outside 0 to 12 h in UTC,
+    # and inside it four hours further west.
+    control.config = {**entry.data, "fan_end_hour": 12}
+    assert control._window(NOW) is False
+    host.local = lambda moment: moment.astimezone(timezone(timedelta(hours=-4)))
+    assert control._window(NOW) is True
     # Recent "too warm" feedback blocks a trial.
     assert control._quiet("climate.a", NOW, trial=True) is False
     sensor.comfort_records.append(
         {"climate": "climate.a", "feedback": "too_warm", "at": NOW.isoformat()})
     assert control._quiet("climate.a", NOW, trial=True) is True
+    # Without its comfort sensor a unit never gets a louder fan.
+    host.comfort_sensors = lambda: {}
+    assert control._quiet("climate.a", NOW) is True
     assert not any(m.partition(".")[0] == "homeassistant" for m in sys.modules)
 
 
