@@ -13,7 +13,9 @@ import pytest
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.climatiq.coordinator import ClimatIQCoordinator, _thermal_reading
+from custom_components.climatiq.coordinator import ClimatIQCoordinator
+from custom_components.climatiq.cycle import _thermal_reading
+from custom_components.climatiq.ha_host import HomeAssistantHost
 from custom_components.climatiq.thermal import (
     HORIZONS,
     INTERVAL,
@@ -452,17 +454,47 @@ async def test_real_ha_conversion_freshness_and_independent_inputs(hass):
     ):
         hass.states.async_set(entity, value, {"unit_of_measurement": unit})
     now = dt_util.utcnow()
-    assert _thermal_reading(hass, "sensor.flow", now, "flow") == pytest.approx(180)
-    assert _thermal_reading(hass, "sensor.power", now, "power") == 1250
-    assert _thermal_reading(hass, "sensor.temperature", now, "temperature") == 20
-    assert _thermal_reading(hass, "sensor.humidity", now, "humidity") == 45
+    assert _thermal_reading(
+        HomeAssistantHost(hass, None), "sensor.flow", now, "flow"
+    ) == pytest.approx(180)
     assert (
-        _thermal_reading(hass, "sensor.flow", now + timedelta(minutes=11), "flow")
+        _thermal_reading(HomeAssistantHost(hass, None), "sensor.power", now, "power")
+        == 1250
+    )
+    assert (
+        _thermal_reading(
+            HomeAssistantHost(hass, None), "sensor.temperature", now, "temperature"
+        )
+        == 20
+    )
+    assert (
+        _thermal_reading(
+            HomeAssistantHost(hass, None), "sensor.humidity", now, "humidity"
+        )
+        == 45
+    )
+    assert (
+        _thermal_reading(
+            HomeAssistantHost(hass, None),
+            "sensor.flow",
+            now + timedelta(minutes=11),
+            "flow",
+        )
         is None
     )
     hass.states.async_set("sensor.flow", "unavailable")
-    assert _thermal_reading(hass, "sensor.flow", dt_util.utcnow(), "flow") is None
-    assert _thermal_reading(hass, "sensor.power", dt_util.utcnow(), "power") == 1250
+    assert (
+        _thermal_reading(
+            HomeAssistantHost(hass, None), "sensor.flow", dt_util.utcnow(), "flow"
+        )
+        is None
+    )
+    assert (
+        _thermal_reading(
+            HomeAssistantHost(hass, None), "sensor.power", dt_util.utcnow(), "power"
+        )
+        == 1250
+    )
 
 
 @pytest.mark.parametrize("bad_state", ["unknown", "unavailable"])
@@ -518,7 +550,7 @@ async def test_coordinator_forecasts_off_loop_without_changing_backend_payload(h
             coordinator.thermal_models["climate.one"], "observe", side_effect=worker
         ),
         patch(
-            "custom_components.climatiq.coordinator.assess",
+            "custom_components.climatiq.ha_host.assess",
             new_callable=AsyncMock,
             return_value=(["within", "within"], None),
         ) as backend,
@@ -541,7 +573,7 @@ async def test_forecast_failures_cannot_fail_control_or_other_rooms(hass):
     )
     with (
         patch(
-            "custom_components.climatiq.coordinator.assess",
+            "custom_components.climatiq.ha_host.assess",
             new_callable=AsyncMock,
             return_value=(["within", "within"], None),
         ),
@@ -559,7 +591,7 @@ async def test_forecast_failures_cannot_fail_control_or_other_rooms(hass):
     assert all(room["automation_state"] == "running" for room in result)
     with (
         patch(
-            "custom_components.climatiq.coordinator.assess",
+            "custom_components.climatiq.ha_host.assess",
             new_callable=AsyncMock,
             return_value=(["within", "within"], None),
         ),
@@ -574,7 +606,7 @@ async def test_forecast_failures_cannot_fail_control_or_other_rooms(hass):
     )
     with (
         patch(
-            "custom_components.climatiq.coordinator.assess",
+            "custom_components.climatiq.ha_host.assess",
             new_callable=AsyncMock,
             return_value=(["within", "within"], None),
         ),

@@ -313,9 +313,7 @@ async def test_export_after_failed_setup(hass, enable_custom_integrations):
         },
     )
     entry.add_to_hass(hass)
-    with patch(
-        "custom_components.climatiq.coordinator.assess", side_effect=BackendError
-    ):
+    with patch("custom_components.climatiq.ha_host.assess", side_effect=BackendError):
         assert not await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.SETUP_RETRY

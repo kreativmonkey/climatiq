@@ -1,17 +1,19 @@
 """Home Assistant implementation of the host port."""
 
+from datetime import timedelta
 from pathlib import Path
 import re
 
 from homeassistant.const import UnitOfTemperature
-from homeassistant.core import callback
+from homeassistant.core import CoreState, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from . import DOMAIN, api, mpc_forecast
-from .api import control, fan_plan, supports_report_interval
+from .api import assess, control, fan_plan, preview, supports_report_interval
 from .host import CommandError
 from .selection_repairs import update_selection_issues
 from .trip import settings as trip_settings
@@ -129,7 +131,78 @@ class HomeAssistantHost:
 
     @property
     def celsius(self):
-        return self.hass.config.units.temperature_unit == UnitOfTemperature.CELSIUS
+        return self.temperature_unit == UnitOfTemperature.CELSIUS
+
+    @property
+    def temperature_unit(self):
+        return self.hass.config.units.temperature_unit
+
+    @property
+    def starting(self):
+        return self.hass.state is not CoreState.running
+
+    async def assess(self, payload):
+        return await assess(self.hass, self.entry.data["url"], payload)
+
+    async def preview(self, payload):
+        return await preview(self.hass, self.entry.data["url"], payload)
+
+    async def report_history(self, entities, *, hours):
+        """Read history in the Recorder's own executor."""
+        from homeassistant.components.recorder import get_instance
+        from homeassistant.components.recorder.history import get_significant_states
+
+        end = self.now()
+
+        def read():
+            return get_significant_states(
+                self.hass,
+                end - timedelta(hours=hours),
+                end,
+                list(entities),
+                include_start_time_state=False,
+                significant_changes_only=False,
+            )
+
+        history = await get_instance(self.hass).async_add_executor_job(read)
+        return {
+            entity: [(state.last_updated.timestamp(), state.state) for state in states]
+            for entity, states in history.items()
+        }
+
+    def shared_device(self, first, second):
+        """Only trust a configured sibling with the same registered device."""
+        if not first or not second or first == second:
+            return None
+        registry = er.async_get(self.hass)
+        one, two = registry.async_get(first), registry.async_get(second)
+        if (
+            one
+            and two
+            and one.device_id
+            and not one.disabled
+            and not two.disabled
+            and one.device_id == two.device_id
+        ):
+            return one.device_id
+        return None
+
+    def sensor_silent(self, issue_id, sensor, silent):
+        issues = ir.async_get(self.hass)
+        if silent == (issues.async_get_issue(DOMAIN, issue_id) is not None):
+            return
+        if not silent:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="room_sensor_not_reporting",
+            translation_placeholders={"sensor": sensor},
+        )
 
     def states(self, domain):
         return self.hass.states.async_all(domain)

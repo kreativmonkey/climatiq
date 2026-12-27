@@ -150,7 +150,7 @@ async def test_monitoring_entities_are_registered_and_unknown_is_not_zero(
     hass.states.async_set("binary_sensor.defrost", "unknown")
     hass.states.async_set("sensor.frequency", "unknown")
     with patch(
-        "custom_components.climatiq.coordinator.assess",
+        "custom_components.climatiq.ha_host.assess",
         return_value=(["unknown"], None),
     ):
         assert await hass.config_entries.async_setup(config_entry.entry_id)
@@ -218,7 +218,7 @@ async def test_ventilation_sources_are_a_single_local_diagnostic(
     hass.states.async_set("sensor.return_air", "22", {"unit_of_measurement": "°C"})
     hass.states.async_set("sensor.flow", "150", {"unit_of_measurement": "m³/h"})
     with patch(
-        "custom_components.climatiq.coordinator.assess",
+        "custom_components.climatiq.ha_host.assess",
         return_value=(["unknown"] * 2, None),
     ) as backend:
         assert await hass.config_entries.async_setup(config.entry_id)

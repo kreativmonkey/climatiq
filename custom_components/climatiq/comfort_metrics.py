@@ -15,7 +15,8 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from . import DOMAIN
-from .coordinator import _reading
+from .cycle import _reading
+from .ha_host import HomeAssistantHost
 from . import cadence
 
 _LOGGER = logging.getLogger(__name__)
@@ -297,7 +298,11 @@ class ComfortMetrics(DataUpdateCoordinator):
         )
         if not 0 <= now - report <= limit:
             return None
-        room_c = _reading(self.hass, probe, climate=probe.startswith("climate."))
+        room_c = _reading(
+            HomeAssistantHost(self.hass, None),
+            probe,
+            climate=probe.startswith("climate."),
+        )
         if room_c is None or not 5 <= room_c <= 40:
             return None
         if any(
