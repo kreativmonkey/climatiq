@@ -30,7 +30,8 @@ ATTRS = {
 
 def no_control_store(store):
     assert store.called
-    assert "control" not in {call.args[1] for call in store.call_args_list}
+    names = {call.args[1] for call in store.call_args_list}
+    assert names <= {"thermal", "thermal.rejected"}
 
 
 @pytest.fixture
