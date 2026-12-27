@@ -146,6 +146,27 @@ async def main():
         raise AssertionError("poll without a backend succeeded")
     host.offline = False
 
+    # Missing history is no reason to fail. Unloading clears the user notice.
+    async def broken(*args, **kwargs):
+        raise OSError("no history")
+
+    history, host.report_history = host.report_history, broken
+    await cycle.seed_cadence()
+    host.report_history = history
+    host.silent.clear()
+    cycle.clear_sensor_issues()
+    assert host.silent == [("room_sensor_x_1", "sensor.a", False)]
+
+    # A preview is optional and never costs the poll.
+    async def unavailable(payload):
+        raise BackendError
+
+    host.preview = unavailable
+    monitor = PollingCycle(host, SimpleNamespace(entry_id="y", title="View", data={
+        "units": [unit], "url": "http://planner", "enable_preview": True,
+        "outdoor_temperature": "sensor.o", "outdoor_humidity": None}))
+    assert (await monitor.poll())[0]["preview_reason"] == "unavailable"
+
     # Learned data survives a restart.
     await cycle.learning.save(force=True)
     await cycle.native.mpc.save()
@@ -273,3 +294,26 @@ async def test_failed_poll_is_an_update_failure(hass):
     with patch.object(ClimatIQCoordinator, "poll", side_effect=ValueError):
         with pytest.raises(ValueError):
             await coordinator._async_update_data()
+
+
+async def test_report_history_covers_the_requested_day(hass, freezer):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from homeassistant.util import dt as dt_util
+
+    now = dt_util.utcnow()
+    row = SimpleNamespace(last_updated=now, state="20")
+    with (
+        patch("homeassistant.components.recorder.get_instance", return_value=hass),
+        patch(
+            "homeassistant.components.recorder.history.get_significant_states",
+            return_value={"sensor.a": [row]},
+        ) as read,
+    ):
+        history = await HomeAssistantHost(hass, None).report_history(
+            ["sensor.a"], hours=24
+        )
+    assert history == {"sensor.a": [(now.timestamp(), "20")]}
+    assert read.call_args.args[1:] == (now - timedelta(hours=24), now, ["sensor.a"])
