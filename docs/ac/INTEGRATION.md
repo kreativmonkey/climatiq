@@ -25,6 +25,20 @@ entity: sensor.living_room_comfort
 
 For a system card, use `type: custom:climatiq-system-card`. Any comfort sensor belonging to the system can be its `entity`. System card options can hide defrost with `show_defrost: false` or electricity metrics with `show_metrics: false`.
 
+### Why is ClimatIQ doing this?
+
+**ClimatIQ · Warum?** explains one room in plain language: what ClimatIQ is doing, why, and what it has learned. Pick the room in the visual editor or add the card manually. It follows your Home Assistant language and never sends commands.
+
+```yaml
+type: custom:climatiq-why-card
+entity: sensor.living_room_comfort
+```
+
+- **Planning paused:** If an input is missing, the card says so at the top and names the sensor, for example a power meter without a current reading.
+- **Expected temperature:** The dashed line shows the current plan. Without one, it shows the room forecast if the units carry on as they are. Neither is a measurement.
+- **Forecast accuracy:** The card compares the forecast one hour ahead with assuming no change, and says when the forecast is no better. These figures do not apply to the plan, which uses a separate model.
+- **Short cycles:** Once ClimatIQ has [observed short cycles](../heating.md#observing-short-cycles) on this unit, the card lists that as something learned. It is a past observation and does not mean that the unit is cycling now.
+
 ### Room history and MPC schedule
 
 The read-only history card currently displays its controls in German. To compare recorded temperatures with the model predictive control (MPC) plan, create a panel view and add a manual card. Substitute your entity IDs. The four meters below use W, kWh, °C and EUR/kWh respectively.

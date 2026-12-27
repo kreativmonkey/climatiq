@@ -2253,3 +2253,407 @@ def test_history_cost_horizon(page):
         expect(page.locator("footer")).to_contain_text(
             f"1,23 € ({hours} h)", timeout=1000
         )
+
+
+def why_card(page, language="de", dark=False, width=360, height=850):
+    """A living room with fictional entities. ``change`` merges new attributes."""
+    page.clock.set_fixed_time("2026-01-14T15:40:00Z")
+    page.set_viewport_size({"width": width, "height": height})
+    page.add_script_tag(path=str(SCRIPT.with_name("climatiq-history.js")))
+    page.evaluate(
+        """({language,dark}) => {
+      card.remove();
+      const iso = s => new Date(Date.now() + s*1000).toISOString();
+      const row = value => Array(8).fill(value);
+      window.plan = {generated_at:iso(-20),interval_minutes:15,room_c:[21.4,21.3,21.3,21.4,21.6,21.7,21.9,22],
+        setpoint_c:[22,22,22.5,22.5,22.5,22.5,22.5,22.5],fan_percent:row(20),mode:row("heat")};
+      window.attrs = {climatiq_system:"abc",system_name:"System",climate_entity:"climate.living",
+        temperature_entity:"sensor.living_temperature",min_c:21,max_c:23,room_c:21.5,native_control:true,
+        automation_state:"active",pause_until:null,
+        building_model:{selected_forecast_c:{15:21.4,30:21.2,60:20.9,120:20.6},
+          quality:{60:{samples:48,mae_c:0.21,persistence_mae_c:0.34}}},
+        last_readback:{requested_c:22,observed_c:22,result:"confirmed",at:iso(-3600)},
+        fan_decision:{reason:"mpc"},economic_decision:{action:"hold",reason:"no_forecast_need",control_enabled:true,relay:"idle"},
+        short_cycling:{status:"collecting",evidence:0,drive_zones_k:[]},
+        mpc_decision:{status:"active",reason:"hold",change:{},entity:null},mpc_plan:plan};
+      const states = {
+        "sensor.room":{entity_id:"sensor.room",state:"within",last_updated:iso(-20),attributes:attrs},
+        "climate.living":{entity_id:"climate.living",state:"heat",attributes:{friendly_name:"Wohnzimmer",temperature:22,fan_mode:"20%"}},
+        "sensor.meter":{entity_id:"sensor.meter",state:"unavailable",attributes:{friendly_name:"Example power meter"}}};
+      window.why = document.createElement("climatiq-why-card");
+      document.body.append(why);
+      window.renders = 0;
+      const update = why.update.bind(why);
+      why.update = () => {renders++; update();};
+      window.why_hass = {states,language,config:{unit_system:{temperature:"°C"},time_zone:"UTC"},themes:{darkMode:dark}};
+      window.change = (attributes = {}, climate = {}, state = "within") => {
+        const next = {...attrs,...attributes};
+        for (const key of Object.keys(next)) if (next[key] === undefined) delete next[key];
+        why_hass.states = {...states,
+          "sensor.room":{...states["sensor.room"],state,attributes:next},
+          "climate.living":{...states["climate.living"],...climate,
+            attributes:{...states["climate.living"].attributes,...climate.attributes}}};
+        why.hass = {...why_hass};
+      };
+      why.setConfig({entity:"sensor.room"});
+      change();
+    }""",
+        {"language": language, "dark": dark},
+    )
+    return page.locator("climatiq-why-card")
+
+
+WHY_POWER = {
+    "mpc_decision": {
+        "status": "fallback",
+        "reason": "inputs",
+        "input_issue": "power",
+        "input_entity": "sensor.meter",
+    },
+    "fan_decision": {"reason": "observing"},
+}
+WHY_OBSERVED = {
+    "short_cycling": {
+        "status": "detected",
+        "evidence": 3.4,
+        "drive_zones_k": [[-0.875, -0.375]],
+    }
+}
+
+
+def test_why_card_planning_paused_names_the_missing_input(page):
+    why = why_card(page)
+    page.evaluate("a => change({...a,mpc_plan:undefined})", WHY_POWER)
+    expect(why.locator("#say")).to_have_text(
+        "Hält 22,0 °C. Vorausplanen geht gerade nicht."
+    )
+    alert = why.locator("#why .alert")
+    expect(alert).to_contain_text("Der Stromzähler der Klimaanlage liefert keinen")
+    expect(alert).to_contain_text("regelt ClimatIQ nur nach der Raumtemperatur")
+    issue = why.locator("li", has_text="Stromzähler ohne aktuellen Wert")
+    expect(issue).to_contain_text("Example power meter")
+    expect(issue.get_by_role("img", name="Achtung")).to_have_count(1)
+    expect(why.locator("#checks")).to_contain_text("Keine Pause durch Handbedienung")
+    expect(why.locator("#caption")).to_contain_text("keine Messung")
+    expect(why.locator("#caption")).to_contain_text("so weiterlaufen")
+    assert page.evaluate("calls") == []
+
+
+def test_why_card_plans_ahead(page):
+    why = why_card(page)
+    expect(why.locator("#name")).to_have_text("Wohnzimmer")
+    expect(why.locator("#time")).to_have_text("Stand 15:39")
+    expect(why.locator("#say")).to_have_text("Will gegen 16:15 Uhr stärker heizen.")
+    expect(why.locator("#why")).to_contain_text("Ohne Änderung läge der Raum")
+    expect(why.locator("#why")).to_contain_text("in 60 Minuten unter 21,0 °C")
+    expect(why.locator("#why .alert")).to_have_count(0)
+    expect(why.locator("#plot")).to_contain_text("22,0 → 22,5 °C")
+    expect(why.locator("#caption")).to_have_text(
+        "Gestrichelt: Plan von ClimatIQ, keine Messung."
+    )
+    checks = why.locator("#checks")
+    expect(checks).to_contain_text("21,0 bis 23,0 °C")
+    expect(checks).to_contain_text("Teil der Planung")
+    expect(checks).to_contain_text("Vorheizen laut Vorhersage nicht nötig")
+    expect(checks).to_contain_text("Gerät hat Sollwert bestätigt")
+    assert (
+        "Takt" not in why.locator("ha-card").inner_text()
+        and "An und Aus" not in why.locator("ha-card").inner_text()
+    )
+    why.locator("summary").click()
+    expect(why.locator("#accuracy")).to_contain_text("0,21 °C daneben")
+    expect(why.locator("#accuracy")).to_contain_text("eigenes Modell")
+
+
+def test_why_card_short_cycling_is_only_an_observation(page):
+    why = why_card(page)
+    before = why.locator("#say").inner_text(), why.locator("#why").inner_text()
+    expect(why.locator("li")).to_have_count(4)
+    page.evaluate("a => change(a)", WHY_OBSERVED)
+    learned = why.locator("li", has_text="Gelernt: häufiges An und Aus")
+    expect(learned).to_contain_text("Bei diesem Gerät früher beobachtet")
+    assert "0,88" not in learned.inner_text() and "0.875" not in learned.inner_text()
+    # It never changes what the card says ClimatIQ is doing.
+    assert before == (
+        why.locator("#say").inner_text(),
+        why.locator("#why").inner_text(),
+    )
+    for status in ("avoiding", "future_code"):
+        page.evaluate("status => change({short_cycling:{status}})", status)
+        text = why.locator("ha-card").inner_text()
+        assert "Zurzeit keine Aussage möglich" in text
+        assert status not in text and "Gelernt" not in text
+    page.evaluate("change({short_cycling:undefined})")
+    expect(why.locator("li")).to_have_count(4)
+
+
+@pytest.mark.parametrize(
+    "decision,say",
+    [
+        (
+            {"reason": "more_heat", "change": {"setpoint_c": 22.5}},
+            "Stellt das Gerät auf 22,5 °C.",
+        ),
+        ({"reason": "quieter", "change": {"fan": 10}}, "Stellt den Lüfter leiser."),
+        ({"reason": "new", "change": {"fan": 10}}, "Passt den Lüfter an."),
+        ({"reason": "fan_trial", "change": {"fan": 40}}, "Probiert eine Lüfterstufe"),
+        (
+            {
+                "reason": "more_heat",
+                "change": {"setpoint_c": 25},
+                "entity": "climate.other",
+            },
+            "Will gegen 16:15 Uhr stärker heizen.",
+        ),
+    ],
+)
+def test_why_card_decision_belongs_to_its_room(page, decision, say):
+    why = why_card(page)
+    page.evaluate(
+        "d => change({mpc_decision:{status:'active',entity:'climate.living',...d}})",
+        decision,
+    )
+    expect(why.locator("#say")).to_contain_text(say)
+
+
+@pytest.mark.parametrize(
+    "attributes,climate,say,detail",
+    [
+        (
+            {"native_control": None, "automation_state": "disconnected"},
+            {},
+            "beobachtet nur",
+            "bestimmst du",
+        ),
+        (
+            {
+                "shadow_control": True,
+                "shadow_state": "proposed",
+                "shadow_setpoint_c": 22.5,
+            },
+            {},
+            "Schattenmodus",
+            "würde 22,5 °C einstellen",
+        ),
+        (
+            {
+                "automation_state": "paused",
+                "pause_until": "2026-01-14T16:10:00+00:00",
+            },
+            {},
+            "Pausiert",
+            "bis 16:10 Uhr nicht",
+        ),
+        (
+            {
+                "automation_state": "paused",
+                "pause_until": "2026-01-14T16:10:00+00:00",
+                "resume_required": True,
+            },
+            {"state": "off"},
+            "Pausiert",
+            "an die Automatik zurückgibst",
+        ),
+        ({}, {"state": "off"}, "ist aus", "nicht von selbst"),
+        ({}, {"state": "cool"}, "Betriebsart", "nur Geräte im Heizbetrieb"),
+        ({}, {"state": "unavailable"}, "meldet sich nicht", "Einstellungen"),
+        ({"automation_state": "holding"}, {}, "Hält 22,0 °C", "keine neue Temperatur"),
+        (
+            {"automation_state": "blocked", "automation_reason": "unverified_device"},
+            {},
+            "Wartet auf das Innengerät",
+            "nicht bestätigt",
+        ),
+        ({"automation_state": "other"}, {}, "ClimatIQ wartet", "Bestätigung"),
+        (
+            {"control_requires_confirmation": True},
+            {},
+            "gesperrt",
+            "keine andere Regelung",
+        ),
+    ],
+)
+def test_why_card_control_states(page, attributes, climate, say, detail):
+    why = why_card(page)
+    page.evaluate("([a,c]) => change(a,c)", [attributes, climate])
+    expect(why.locator("#say")).to_contain_text(say)
+    expect(why.locator("#why")).to_contain_text(detail)
+    assert (
+        "undefined" not in why.locator("ha-card").inner_text()
+        and "NaN" not in why.locator("ha-card").inner_text()
+    )
+
+
+@pytest.mark.parametrize("language", ["de-DE", "en-US"])
+def test_why_card_unknown_codes_stay_neutral(page, language):
+    why = why_card(page, language)
+    # "constructor" would match an object's prototype.
+    for code in ("future_code", "constructor", None, 7):
+        page.evaluate(
+            """code => change({mpc_plan:undefined,automation_state:"active",
+          mpc_decision:{status:"fallback",reason:code,input_issue:code,sub_reason:code},
+          fan_decision:{reason:code},economic_decision:{reason:code,relay:code},
+          last_readback:{result:code},short_cycling:{status:code}}, {}, String(code))""",
+            code,
+        )
+        text = why.locator("ha-card").inner_text()
+        for raw in ("future_code", "constructor", "function", "undefined", "null"):
+            assert raw not in text
+        assert ("Den genauen Grund" if language == "de-DE" else "exact reason") in text
+        assert why.locator("li small").evaluate_all(
+            "nodes => nodes.every(node => node.textContent.trim())"
+        )
+
+
+def test_why_card_missing_data(page):
+    why = why_card(page)
+    page.evaluate("""() => {
+      why_hass.states = {};
+      why.hass = {...why_hass};
+    }""")
+    expect(why.locator("#say")).to_have_text("ClimatIQ-Sensor nicht gefunden.")
+    expect(why.locator("#facts")).not_to_be_visible()
+    page.evaluate("change({}, {}, 'unavailable')")
+    expect(why.locator("#say")).to_have_text("Gerade keine Daten von ClimatIQ.")
+    page.evaluate("""() => {
+      for (const key of Object.keys(attrs)) if (!["climatiq_system","climate_entity"].includes(key)) delete attrs[key];
+      change({}, {}, "unknown");
+    }""")
+    expect(why.locator("#say")).to_have_text("ClimatIQ beobachtet nur.")
+    expect(why.locator("#checks")).to_contain_text("Komfort nicht bewertbar")
+    expect(why.locator("#chart")).not_to_be_visible()
+    page.evaluate("change({native_control:true,automation_state:'active'})")
+    expect(why.locator("#say")).to_have_text("Hält 22,0 °C.")
+    expect(why.locator("#why")).to_contain_text("gemessenen Raumtemperatur")
+
+
+def test_why_card_stale_plan_is_not_shown(page):
+    why = why_card(page)
+    page.evaluate("change({mpc_plan:{...plan,generated_at:'2026-01-14T15:30:00Z'}})")
+    expect(why.locator("#why .alert")).to_contain_text("kein aktueller Plan")
+    expect(why.locator("#plot")).not_to_contain_text("→")
+
+
+def test_why_card_brief_priority_does_not_claim_this_room(page):
+    why = why_card(page)
+    page.evaluate("""change({mpc_plan:undefined,mpc_decision:{status:"fallback",
+      reason:"emergency_correction",sub_reason:"prolonged_cold"}})""")
+    expect(why.locator("#say")).to_have_text(
+        "Hält 22,0 °C. Die Planung setzt kurz aus."
+    )
+    expect(why.locator("#why")).to_have_text(
+        "Ein Raum war länger als 30 Minuten zu kühl."
+    )
+
+
+def test_why_card_admits_a_weak_forecast(page):
+    why = why_card(page)
+    page.evaluate(
+        """a => {
+      window.quality = (samples,mae_c,persistence_mae_c) => change({...a,mpc_plan:undefined,
+        building_model:{...attrs.building_model,quality:{60:{samples,mae_c,persistence_mae_c}}}});
+      quality(48,0.4,0.3);
+    }""",
+        WHY_POWER,
+    )
+    expect(why.locator("#caption")).to_contain_text("Derzeit nicht besser")
+    expect(why.locator("#accuracy")).to_contain_text("derzeit nicht besser")
+    page.evaluate("quality(5,0.1,0.3)")
+    expect(why.locator("#caption")).to_contain_text("steht noch nicht fest")
+    expect(why.locator("#accuracy")).to_contain_text("5 von mindestens 12")
+
+
+def test_why_card_escapes_names(page):
+    why = why_card(page)
+    page.evaluate(
+        """a => {
+      const evil = '<img src=x onerror="window.hacked=1">';
+      why_hass.states["sensor.meter"].attributes.friendly_name = evil;
+      attrs.mpc_decision = {...a.mpc_decision};
+      change({}, {attributes:{friendly_name:evil,fan_mode:evil}});
+    }""",
+        WHY_POWER,
+    )
+    expect(why.locator("#name")).to_contain_text("<img src=x")
+    assert why.locator("img").count() == 0
+    assert page.evaluate("window.hacked") is None
+
+
+def test_why_card_english_and_fahrenheit(page):
+    why = why_card(page, "en")
+    expect(why.locator("#say")).to_contain_text("Plans to heat more at about ")
+    expect(why.locator("#checksTitle")).to_have_text("What matters right now")
+    page.evaluate("""() => {
+      why_hass.config = {...why_hass.config,unit_system:{temperature:"°F"}};
+      change({}, {attributes:{temperature:71.6}});
+    }""")
+    expect(why.locator("#checks")).to_contain_text("69.8 to 73.4 °F")
+    expect(why.locator("#accuracy")).to_contain_text("0.38 °F")
+    assert not re.search(
+        "[äöüß]", why.locator("ha-card").inner_text().replace("Wohnzimmer", "")
+    )
+
+
+@pytest.mark.parametrize("width", [320, 360, 430, 1000])
+@pytest.mark.parametrize("language", ["de", "en"])
+def test_why_card_fits_its_width(page, width, language):
+    why = why_card(page, language, width=width)
+    for attributes in ({}, {**WHY_POWER, "mpc_plan": None}, WHY_OBSERVED):
+        page.evaluate("a => change(a)", attributes)
+        expect(why.locator("#plot svg")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert why.evaluate("""node => {
+          const {left,right} = node.getBoundingClientRect();
+          return [...node.shadowRoot.querySelectorAll("h2,p,li *,svg text,summary")].every(e => {
+            const box = e.getBoundingClientRect();
+            return box.left >= left - 1 && box.right <= right + 1;
+          });
+        }""")
+
+
+def test_why_card_dark_theme_keyboard_and_render_guard(page):
+    why = why_card(page, dark=True)
+    assert why.evaluate("node => getComputedStyle(node).colorScheme") == "dark"
+    page.evaluate("a => change(a)", WHY_POWER)
+    dark = why.locator("#why svg").evaluate("node => getComputedStyle(node).color")
+    summary = why.locator("summary")
+    summary.focus()
+    page.keyboard.press("Enter")
+    expect(why.locator("#accuracy")).to_be_visible()
+    page.evaluate("""() => {
+      window.nodes = [...why.shadowRoot.querySelectorAll("#say,#checks li,#plot svg")];
+      renders = 0;
+      why_hass.states = {...why_hass.states,"sensor.unrelated":{state:"1",attributes:{}}};
+      why.hass = {...why_hass};
+    }""")
+    assert page.evaluate("renders") == 0
+    page.evaluate("a => change({...a,evidence:1})", WHY_POWER)
+    assert page.evaluate("renders") == 1
+    assert page.evaluate("nodes.every(node => node.isConnected)")
+    expect(summary).to_be_focused()
+    expect(why.locator("#accuracy")).to_be_visible()
+    page.evaluate("why.hass = {...why_hass,themes:{darkMode:false}}")
+    light = why.locator("#why svg").evaluate("node => getComputedStyle(node).color")
+    assert light != dark
+
+
+def test_why_card_picker_and_editor(page):
+    page.add_script_tag(path=str(SCRIPT.with_name("climatiq-history.js")))
+    kind = "climatiq-why-card"
+    assert page.evaluate(
+        "kind => customCards.filter(c => c.type === kind).length", kind
+    )
+    assert (
+        page.evaluate("kind => customElements.get(kind).getStubConfig(hass)", kind)
+    ) == {"entity": "sensor.room"}
+    editor = create_config_editor(page, kind)
+    expect(editor.locator("select#entity")).to_have_value("sensor.room")
+    expect(editor.locator("#label")).to_have_text("Raum")
+    for option in ("show_defrost", "animate", "show_metrics"):
+        expect(editor.locator("#" + option)).not_to_be_visible()
+    editor.locator("select#entity").select_option("sensor.other_plant")
+    assert page.evaluate("editorEvents[0].config.entity") == "sensor.other_plant"
+    with pytest.raises(Exception, match="entity must be sensor.xxx"):
+        page.evaluate(
+            "kind => document.createElement(kind).setConfig({entity:'light.x'})", kind
+        )

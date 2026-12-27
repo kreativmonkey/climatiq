@@ -1369,7 +1369,7 @@
       animate.parentElement.hidden = !flow;
       animate.checked = this._config.animate !== false;
       animate.nextElementSibling.textContent = de ? "Wärmefluss animieren" : "Animate heat flow";
-      defrost.parentElement.hidden = !system && isMulti(this._hass, selected);
+      defrost.parentElement.hidden = this.localName === "climatiq-why-card-editor" || (!system && isMulti(this._hass, selected));
       defrost.checked = this._config.show_defrost !== false;
       defrost.nextElementSibling.textContent = de ? "Abtauschätzung anzeigen" : "Show defrost estimate";
       const metrics = element("show_metrics");
@@ -1409,6 +1409,7 @@
   if (!customElements.get("climatiq-flow-card-editor")) customElements.define("climatiq-flow-card-editor", class extends ClimatIQEditor {});
   if (!customElements.get("climatiq-card-editor")) customElements.define("climatiq-card-editor", ClimatIQEditor);
   if (!customElements.get("climatiq-system-card-editor")) customElements.define("climatiq-system-card-editor", class extends ClimatIQEditor {});
+  if (!customElements.get("climatiq-why-card-editor")) customElements.define("climatiq-why-card-editor", class extends ClimatIQEditor {});
   if (!customElements.get("ll-strategy-dashboard-climatiq")) {
     customElements.define("ll-strategy-dashboard-climatiq", ClimatIQDashboard);
   }
