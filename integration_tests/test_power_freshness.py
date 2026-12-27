@@ -397,14 +397,17 @@ def test_heartbeat_meter_missing_beats_is_stale():
         (3141, "12"),
         (3741, "12"),
     ]
+    changed, last = 0, None
     for seconds, value in reports:
-        state = meter(seconds, value)
+        # Home Assistant keeps last_changed when a report repeats the value.
+        changed, last = seconds if value != last else changed, value
+        state = meter(seconds, value, changed)
         result = judge(tracker, plant, state, seconds)
     assert result["pattern"] == "on_change"
     assert result["heartbeat_s"] == pytest.approx(600)
-    one = judge(tracker, plant, meter(3741, "12"), 3741 + 2 * 600 + 30)
+    one = judge(tracker, plant, meter(3741, "12", 3141), 3741 + 2 * 600 + 30)
     assert one["status"] in ("fresh", "stable")
-    missed = judge(tracker, plant, meter(3741, "12"), 3741 + 2.5 * 600 + 30)
+    missed = judge(tracker, plant, meter(3741, "12", 3141), 3741 + 2.5 * 600 + 30)
     assert (missed["status"], missed["reason"]) == ("stale", "heartbeat_missed")
 
 
@@ -419,6 +422,22 @@ def burst_meter(spans, start=0):
         judge(tracker, plant, meter(t - 20, str(value)), t - 20 + span - 1)
         t += span
     return tracker, plant, t, value
+
+
+def test_a_value_that_returned_between_polls_is_no_heartbeat():
+    """Jitter 343 > 352 > 343 W inside one poll looks like a repeated value."""
+    tracker, plant = seeded(), PlantChange()
+    last = 0
+    for i, step in enumerate((31, 240, 62, 121, 30, 390, 90, 59, 180, 33)):
+        last += step
+        judge(tracker, plant, meter(last, ("343", "352")[i % 2]), last)
+    for step in (74, 41, 88, 133, 59, 74):
+        # Every report changed the value, although each poll reads the same.
+        last += step
+        result = judge(tracker, plant, meter(last, "343"), last)
+    assert result["pattern"] == "on_change" and result["heartbeat_s"] is None
+    silent = judge(tracker, plant, meter(last, "343"), last + 1500)
+    assert silent["status"] == "stable"
 
 
 def test_live_long_silences_outlast_report_bursts():
