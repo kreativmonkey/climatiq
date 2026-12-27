@@ -182,11 +182,11 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         self.thermal_models = {
             unit["climate"]: ThermalModel() for unit in entry.data["units"]
         }
-        self.learning = Learning(hass, entry, self.thermal_models)
-        self.planning = Planning(hass, entry)
-        self.habitat = Habitat(hass, entry) if self.native else None
+        self.learning = Learning(self.host, entry, self.thermal_models)
+        self.planning = Planning(self.host, entry)
+        self.habitat = Habitat(self.host, entry) if self.native else None
         self.reference = (
-            Reference(hass, entry)
+            Reference(self.host, entry)
             if self.native and self.native.mpc and entry.data.get("energy_sensor")
             else None
         )

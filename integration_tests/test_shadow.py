@@ -10,6 +10,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from app.control import control
+from custom_components.climatiq.ha_host import HomeAssistantHost
 from custom_components.climatiq import api
 
 CLIMATE = "climate.shadow_test"
@@ -25,6 +26,12 @@ ATTRS = {
     "supported_features": 1,
     "fan_mode": "low",
 }
+
+
+def no_control_store(store):
+    assert store.called
+    names = {call.args[1] for call in store.call_args_list}
+    assert names <= {"thermal", "thermal.rejected"}
 
 
 @pytest.fixture
@@ -90,13 +97,18 @@ async def shadow_plant(hass, enable_custom_integrations, request):
     # Shadow must not even construct the native persistence adapter.
     with (
         patch.object(api, "_request", side_effect=backend),
-        patch("custom_components.climatiq.ha_host.HomeAssistantHost.storage") as store,
+        patch.object(
+            HomeAssistantHost,
+            "storage",
+            autospec=True,
+            side_effect=HomeAssistantHost.storage,
+        ) as store,
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         yield entry, writes, requests, store
         assert writes == []
-        store.assert_not_called()
+        no_control_store(store)
         assert entry.runtime_data.native is None
 
 
@@ -161,7 +173,7 @@ async def test_proposal_is_stateless_every_cycle(hass, shadow_plant, step):
     assert len(requests) == count + 3
     assert len({item["request_id"] for item in requests[-3:]}) == 3
     assert writes == []
-    store.assert_not_called()
+    no_control_store(store)
 
 
 @pytest.mark.parametrize("mode", ["cool", "dry", "unavailable"])
@@ -187,7 +199,7 @@ async def test_shadow_takes_precedence_over_native_flag(hass, shadow_plant):
     assert all(hass.states.get(entity) is state for entity, state in before.items())
     assert entry.runtime_data.native is None
     assert writes == []
-    store.assert_not_called()
+    no_control_store(store)
 
 
 async def test_another_active_controller_does_not_block_hypothetical_proposal(

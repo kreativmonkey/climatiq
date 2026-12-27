@@ -1,25 +1,16 @@
-"""Passive HA adapter for the virtual thermostat. Never submit model inputs or commands."""
+"""Passive adapter for the virtual thermostat. Never submit model inputs or commands."""
 
 from datetime import timedelta
 import logging
 from math import isfinite
 
-from homeassistant.helpers.storage import Store
-from homeassistant.util import dt as dt_util
-from homeassistant.util.unit_conversion import EnergyConverter
-
-from . import DOMAIN
 from .core.reference import ReferenceRun, WEEK
 from .economic_slots import slots, _integral, _intervals, _time
 from .mpc import _level, _verified, sources
+from .readings import timestamp
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def reference_store(hass, entry_id):
-    return Store(
-        hass, 1, f"{DOMAIN}.{entry_id}.reference", private=True, atomic_writes=True
-    )
+PER_KWH = {"Wh": 1000, "kWh": 1, "MWh": 1 / 1000}
 
 
 def tariff(plan, config, now):
@@ -70,9 +61,9 @@ def energy_reading(state):
         return None
     try:
         unit = state.attributes.get("unit_of_measurement")
-        if unit not in ("Wh", "kWh", "MWh"):
+        if unit not in PER_KWH:
             return None
-        value = EnergyConverter.convert(float(state.state), unit, "kWh")
+        value = float(state.state) / PER_KWH[unit]
         if isfinite(value) and value >= 0:
             return state.last_reported.timestamp(), value
     except (ValueError, TypeError, OverflowError):
@@ -81,10 +72,10 @@ def energy_reading(state):
 
 
 class Reference:
-    def __init__(self, hass, entry):
-        self.hass = hass
+    def __init__(self, host, entry):
+        self.host = host
         self.config = entry.data
-        self.store = reference_store(hass, entry.entry_id)
+        self.store = host.storage("reference")
         self.run = ReferenceRun()
         self.data = {}
         self.saved_end = None
@@ -112,7 +103,7 @@ class Reference:
         try:
             saved = await self.store.async_load()
             if saved and saved.get("mapping") == self.mapping:
-                now = dt_util.utcnow().timestamp()
+                now = self.host.now().timestamp()
                 rows = saved["rows"]
                 if (
                     not isinstance(rows, list)
@@ -140,13 +131,13 @@ class Reference:
         units = []
         for unit, profile, room in zip(frame["units"], profiles, rooms, strict=True):
             entity = unit["entity"]
-            device = self.hass.states.get(entity)
+            device = self.host.state(entity)
             until = data["paused"].get(entity)
             if (
                 not _verified(device)
                 or room.get("automation_state") not in ("active", "holding", "blocked")
                 or data.get("held", {}).get(entity)
-                or (until and dt_util.parse_datetime(until) > dt_util.utcnow())
+                or (until and timestamp(until) > self.host.now())
                 or room.get("room_sensor_quality", {}).get("status")
                 in ("missing", "suspect", "stale")
             ):
@@ -179,8 +170,8 @@ class Reference:
     async def update(self, mpc, profiles, rooms):
         """Observe only after the actual controller has finished its cycle."""
         try:
-            now = dt_util.utcnow()
-            meter = energy_reading(self.hass.states.get(self.config["energy_sensor"]))
+            now = self.host.now()
+            meter = energy_reading(self.host.state(self.config["energy_sensor"]))
             frame = self._frame(mpc, profiles, rooms)
             issue = None
             if frame and meter:

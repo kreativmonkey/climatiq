@@ -10,12 +10,20 @@ BUCKET_HOURS = 3
 FAN_MODE_FEATURE = 8
 # ClimateEntityFeature.TARGET_TEMPERATURE
 TARGET_TEMPERATURE_FEATURE = 1
-_CLIMATE_ID = re.compile(r"(?!.+__)climate\.(?!_)[\da-z_]+(?<!_)$")
+_ENTITY_ID = re.compile(r"^(?!.+__)(?!_)[\da-z_]+(?<!_)\.(?!_)[\da-z_]+(?<!_)$")
+
+
+def entity_id(value, domain):
+    """Whether value is a valid entity ID of this domain."""
+    return (
+        isinstance(value, str)
+        and value.startswith(domain + ".")
+        and _ENTITY_ID.match(value) is not None
+    )
 
 
 def climate_id(value):
-    """Whether value is a valid climate entity ID."""
-    return isinstance(value, str) and _CLIMATE_ID.match(value) is not None
+    return entity_id(value, "climate")
 
 
 def fan_window(config, local, remaining=0):

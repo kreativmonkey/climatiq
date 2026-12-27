@@ -14,13 +14,13 @@ from custom_components.climatiq.thermal import (
     MAX_TRAIN,
     ThermalModel,
 )
+from custom_components.climatiq.ha_host import thermal_store as store
 from custom_components.climatiq.thermal_store import (
     FORMAT_VERSION,
     MAX_AGE_SECONDS,
     dump_model,
     fingerprint,
     restore_model,
-    store,
 )
 
 

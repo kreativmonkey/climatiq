@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 from homeassistant.util import dt as dt_util
 
+from custom_components.climatiq.ha_host import HomeAssistantHost
 from custom_components.climatiq.core.short_cycle import CycleObserver
 from custom_components.climatiq.diagnostics import async_get_config_entry_diagnostics
 from custom_components.climatiq.inference import PlantEstimator
@@ -333,13 +334,17 @@ async def test_coordinator_learns_stores_and_restores(hass, fan_plant, freezer):
     learned = deepcopy(coordinator.learning.cycles.state)
     assert set(learned) == {CLIMATE}
     await coordinator.learning.save(force=True)
-    again = Learning(hass, entry, dict(coordinator.thermal_models))
+    again = Learning(
+        HomeAssistantHost(hass, entry), entry, dict(coordinator.thermal_models)
+    )
     await again.load()
     assert again.cycles.state == learned and again.rows[CLIMATE]
     # A damaged record costs neither the room history nor control.
     saved = await again.storage.async_load()
     await again.storage.async_save({**saved, "short_cycles": {CLIMATE: "x"}})
-    broken = Learning(hass, entry, dict(coordinator.thermal_models))
+    broken = Learning(
+        HomeAssistantHost(hass, entry), entry, dict(coordinator.thermal_models)
+    )
     await broken.load()
     assert broken.cycles.state == {} and broken.writable
     assert broken.rows[CLIMATE] == again.rows[CLIMATE]

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from homeassistant.core import SupportsResponse
 
+from custom_components.climatiq.ha_host import HomeAssistantHost
 from custom_components.climatiq.energy_plan import EnergyPlanner
 
 NOW = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
@@ -17,7 +18,7 @@ def put(hass, entity, value, attrs, now=NOW):
 
 
 async def test_missing_and_invalid_clock(hass):
-    planner = EnergyPlanner(hass)
+    planner = EnergyPlanner(HomeAssistantHost(hass, None))
     result = await planner.async_plan({}, NOW)
     assert result["status"] == "unavailable"
     assert result["favorable_heating_windows"] == []
@@ -27,7 +28,7 @@ async def test_missing_and_invalid_clock(hass):
 
 
 async def test_tariffs_zero_negative_generic_and_surplus(hass):
-    hass.config.time_zone = "Europe/Berlin"
+    await hass.config.async_set_time_zone("Europe/Berlin")
     put(
         hass,
         "sensor.price",
@@ -51,7 +52,7 @@ async def test_tariffs_zero_negative_generic_and_surplus(hass):
         {"detailedForecast": [{"period_start": NOW.isoformat(), "pv_estimate": 2.5}]},
     )
     put(hass, "sensor.surplus", 1500, {"unit_of_measurement": "W"})
-    result = await EnergyPlanner(hass).async_plan(
+    result = await EnergyPlanner(HomeAssistantHost(hass, None)).async_plan(
         {
             "price_entity": "sensor.price",
             "pv_entity": "sensor.pv",
@@ -70,7 +71,7 @@ async def test_tariffs_zero_negative_generic_and_surplus(hass):
 
 @pytest.mark.parametrize("day,count", [("2026-03-29", 92), ("2026-10-25", 100)])
 async def test_dst_elapsed_slots_and_ambiguous_arrays(hass, day, count):
-    hass.config.time_zone = "Europe/Berlin"
+    await hass.config.async_set_time_zone("Europe/Berlin")
     from zoneinfo import ZoneInfo
 
     now = datetime.fromisoformat(day).replace(tzinfo=ZoneInfo("Europe/Berlin"))
@@ -81,7 +82,7 @@ async def test_dst_elapsed_slots_and_ambiguous_arrays(hass, day, count):
         {"unit_of_measurement": "EUR/kWh", "today": [{"total": 0.1}] * count},
         now,
     )
-    planner = EnergyPlanner(hass)
+    planner = EnergyPlanner(HomeAssistantHost(hass, None))
     result = await planner.async_plan({"price_entity": "sensor.price"}, now)
     assert len(result["prices"]) == count
     assert len({row["start"] for row in result["prices"]}) == count
@@ -117,7 +118,7 @@ async def test_weather_service_cache_is_per_instance(hass):
         "weather", "get_forecasts", forecast, supports_response=SupportsResponse.ONLY
     )
     put(hass, "weather.test", "cloudy", {"temperature": 32, "temperature_unit": "°F"})
-    planner = EnergyPlanner(hass)
+    planner = EnergyPlanner(HomeAssistantHost(hass, None))
     result = await planner.async_plan({"weather_entity": "weather.test"}, NOW)
     assert result["current_weather_c"] == 0
     assert result["hourly_weather"][0]["temperature_c"] == 5
@@ -125,7 +126,9 @@ async def test_weather_service_cache_is_per_instance(hass):
         {"weather_entity": "weather.test"}, NOW + timedelta(minutes=29)
     )
     assert len(calls) == 1
-    await EnergyPlanner(hass).async_plan({"weather_entity": "weather.test"}, NOW)
+    await EnergyPlanner(HomeAssistantHost(hass, None)).async_plan(
+        {"weather_entity": "weather.test"}, NOW
+    )
     assert len(calls) == 2
     put(
         hass,
@@ -143,7 +146,7 @@ async def test_weather_service_cache_is_per_instance(hass):
 
 async def test_failed_weather_stale_sources_and_invalid_intervals(hass):
     put(hass, "weather.test", "sunny", {"temperature": 12, "temperature_unit": "°C"})
-    planner = EnergyPlanner(hass)
+    planner = EnergyPlanner(HomeAssistantHost(hass, None))
     result = await planner.async_plan({"weather_entity": "weather.test"}, NOW)
     assert "hourly_weather_unavailable" in result["reasons"]
     put(
@@ -197,11 +200,15 @@ async def test_generic_price_units_timestamp_offsets_and_unknown(hass):
             ],
         },
     )
-    result = await EnergyPlanner(hass).async_plan({"price_entity": "sensor.price"}, NOW)
+    result = await EnergyPlanner(HomeAssistantHost(hass, None)).async_plan(
+        {"price_entity": "sensor.price"}, NOW
+    )
     assert len(result["prices"]) == 1
     assert result["prices"][0]["eur_per_kwh"] == -1
     put(hass, "sensor.price", "unavailable", {})
-    result = await EnergyPlanner(hass).async_plan({"price_entity": "sensor.price"}, NOW)
+    result = await EnergyPlanner(HomeAssistantHost(hass, None)).async_plan(
+        {"price_entity": "sensor.price"}, NOW
+    )
     assert result["prices"] == []
 
 
@@ -256,7 +263,7 @@ async def test_slow_feeds_readonly_rows_tomorrow_and_quality(hass):
         "pv_tomorrow_entity": "sensor.pv_tomorrow",
         "price_entity": "sensor.price",
     }
-    planner = EnergyPlanner(hass)
+    planner = EnergyPlanner(HomeAssistantHost(hass, None))
     result = await planner.async_plan(config, NOW)
     assert [row["production_kw"] for row in result["pv_production"]] == [1, 3]
     assert result["prices"][0]["eur_per_kwh"] == 0
@@ -299,7 +306,7 @@ async def test_weather_timeout_is_bounded(hass):
             wraps=__import__("asyncio").timeout,
         ) as timeout,
     ):
-        result = await EnergyPlanner(hass).async_plan(
+        result = await EnergyPlanner(HomeAssistantHost(hass, None)).async_plan(
             {"weather_entity": "weather.test"}, NOW
         )
     timeout.assert_called_once_with(10)

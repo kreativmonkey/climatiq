@@ -3,7 +3,7 @@
 dump_model/restore_model are synchronous CPU work: call them in an executor and
 serialize access with observe(). One snapshot contains one room. The caller owns
 the entry-level envelope and checks fingerprint(data, unit) before restoring.
-Store.async_save/load own filesystem I/O; no file is accessed by the pure codec.
+The host's storage owns filesystem I/O; no file is accessed by the pure codec.
 
 Version 1 stores canonical training rows and frozen out-of-sample absolute errors.
 Normal-equation matrices are rebuilt, not trusted from disk. Pending forecasts,
@@ -14,12 +14,8 @@ from collections.abc import Mapping
 from hashlib import sha256
 import json
 import math
-import re
 
-from homeassistant.core import valid_entity_id
-from homeassistant.helpers.storage import Store
-
-from . import DOMAIN
+from .readings import entity_id
 from .thermal import (
     HORIZONS,
     INTERVAL,
@@ -215,30 +211,11 @@ def _close(left, right):
     return math.isclose(left, right, rel_tol=1e-8, abs_tol=1e-7)
 
 
-def store(hass, entry_id, *, rejected=False) -> Store:
-    """Separate atomic private storage: climatiq.<entry_id>.thermal, version 1."""
-    _require(
-        type(entry_id) is str
-        and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", entry_id) is not None
-    )
-    return Store(
-        hass,
-        FORMAT_VERSION,
-        f"{DOMAIN}.{entry_id}.thermal" + (".rejected" if rejected else ""),
-        private=True,
-        atomic_writes=True,
-        serialize_in_event_loop=False,
-    )
-
-
 def _entity(value, domain, optional=False):
     if value is None and optional:
         return None
     _require(
-        type(value) is str
-        and len(value) <= 255
-        and valid_entity_id(value)
-        and value.startswith(f"{domain}."),
+        type(value) is str and len(value) <= 255 and entity_id(value, domain),
         "Invalid thermal source mapping",
     )
     return value

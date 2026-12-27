@@ -9,9 +9,10 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from scripts.prepare_history import prepare
+from custom_components.climatiq.ha_host import HomeAssistantHost
 from custom_components.climatiq.learning import Learning
 from custom_components.climatiq.thermal import ThermalModel
-from custom_components.climatiq.thermal_store import store
+from custom_components.climatiq.ha_host import thermal_store as store
 from integration_tests.test_native import ATTRS, CLIMATE, ROOM, plant as plant, refresh
 
 
@@ -31,7 +32,7 @@ def observations(now):
 async def test_real_store_roundtrip_and_mapping(hass, plant, tmp_path):
     entry, writes, _ = plant
     now = dt_util.utcnow().timestamp()
-    model = Learning(hass, entry, {CLIMATE: ThermalModel()})
+    model = Learning(HomeAssistantHost(hass, entry), entry, {CLIMATE: ThermalModel()})
     src = prepare(
         {"entry_id": entry.entry_id, "data": entry.data}, observations(now), now
     )
@@ -43,7 +44,9 @@ async def test_real_store_roundtrip_and_mapping(hass, plant, tmp_path):
     assert model.imported[CLIMATE] == 240
     assert len(model.models[CLIMATE].models[30][0].rows) == 234
     assert not model.models[CLIMATE].pending[30]
-    restored = Learning(hass, entry, {CLIMATE: ThermalModel()})
+    restored = Learning(
+        HomeAssistantHost(hass, entry), entry, {CLIMATE: ThermalModel()}
+    )
     await restored.load()
     assert restored.sources[CLIMATE] == "restored"
     assert (
@@ -52,7 +55,7 @@ async def test_real_store_roundtrip_and_mapping(hass, plant, tmp_path):
     bad = await model.storage.async_load()
     bad["rooms"][CLIMATE]["fingerprint"] = "changed"
     await model.storage.async_save(bad)
-    changed = Learning(hass, entry, {CLIMATE: ThermalModel()})
+    changed = Learning(HomeAssistantHost(hass, entry), entry, {CLIMATE: ThermalModel()})
     await changed.load()
     assert not changed.sources and not changed.models[CLIMATE].models[30][0].rows
     assert writes == []
@@ -60,7 +63,7 @@ async def test_real_store_roundtrip_and_mapping(hass, plant, tmp_path):
 
 async def test_wrong_seed_never_installed(hass, plant, tmp_path):
     entry, writes, _ = plant
-    model = Learning(hass, entry, {CLIMATE: ThermalModel()})
+    model = Learning(HomeAssistantHost(hass, entry), entry, {CLIMATE: ThermalModel()})
     await model.storage.async_remove()
     model.seed = tmp_path / "wrong.json"
     await hass.async_add_executor_job(
@@ -120,7 +123,7 @@ async def test_sensor_failure_leaves_confirmed_step_unchanged(
 
 async def test_learning_breaks_windows_on_conflicts(hass, plant):
     entry, _, _ = plant
-    learner = Learning(hass, entry, {CLIMATE: ThermalModel()})
+    learner = Learning(HomeAssistantHost(hass, entry), entry, {CLIMATE: ThermalModel()})
     at = dt_util.utcnow().timestamp()
     for i, flags in enumerate(
         (
@@ -571,7 +574,7 @@ async def test_last_known_rejects_economy_even_with_favorable_validated_plan(
 @pytest.mark.parametrize("mismatch", [{"schema": 2}, {"entry_id": "other"}])
 async def test_mismatched_checkpoint_is_preserved_and_replaced(hass, plant, mismatch):
     entry, _, _ = plant
-    model = Learning(hass, entry, {CLIMATE: ThermalModel()})
+    model = Learning(HomeAssistantHost(hass, entry), entry, {CLIMATE: ThermalModel()})
     bad = {"schema": 1, "entry_id": entry.entry_id, "rooms": {}, **mismatch}
     await model.storage.async_save(bad)
     await model.load()
@@ -582,7 +585,9 @@ async def test_mismatched_checkpoint_is_preserved_and_replaced(hass, plant, mism
     )
     await model.save(force=True)
     assert await store(hass, entry.entry_id, rejected=True).async_load() == bad
-    restored = Learning(hass, entry, {CLIMATE: ThermalModel()})
+    restored = Learning(
+        HomeAssistantHost(hass, entry), entry, {CLIMATE: ThermalModel()}
+    )
     await restored.load()
     assert restored.sources[CLIMATE] == "restored"
     assert len(restored.rows[CLIMATE]) == 1
