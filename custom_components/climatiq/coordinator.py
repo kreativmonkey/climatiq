@@ -181,8 +181,6 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             unit["climate"]: ThermalModel() for unit in entry.data["units"]
         }
         self.learning = Learning(hass, entry, self.thermal_models)
-        if self.native:
-            self.native.cycles = self.learning.cycles
         self.planning = Planning(hass, entry)
         self.habitat = Habitat(hass, entry) if self.native else None
         self.reference = (
@@ -1262,10 +1260,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             stamp = dt_util.utcnow().timestamp()
             for room, unit in zip(results, config["units"], strict=True):
                 entity = unit["climate"]
-                room["short_cycling"] = {
-                    **self.learning.cycles.summary(entity, stamp),
-                    "reason": self.native.held.get(entity) if self.native else None,
-                }
+                room["short_cycling"] = self.learning.cycles.summary(entity, stamp)
         if self.planning.configured:
             self.planning.summary["room_decisions"] = [
                 {"unit": i + 1, **room["economic_decision"]}

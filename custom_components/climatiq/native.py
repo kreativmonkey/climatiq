@@ -23,7 +23,6 @@ from .economic import economic_step_valid
 from .fan_control import MPC_ACTIONS, FanControl
 from .selection import DeviceSelection
 from .core.selection import needs_recovery
-from .core.short_cycle import CycleGuard, holds
 from .selection_repairs import update_selection_issues
 from . import cadence
 from .quality import LAST_KNOWN_MAX_AGE_S
@@ -658,10 +657,6 @@ class NativeControl:
         )
         self.economics = []
         self.economic_status = {}
-        # Learned short-cycling drives, shared by the coordinator, and the
-        # reason per climate entity when they withheld a step this cycle.
-        self.cycles = CycleGuard()
-        self.held = {}
         self.advance = None
         self.advance_pending = None
         self.heat_requests = {}
@@ -1422,26 +1417,11 @@ class NativeControl:
         unit = units[index]
         if "last_known" in unit or not economic_step_valid(unit, action):
             return
-        if action == "return":
-            room = unit["samples"][-1][1]
-            cycling = self.cycles.zone(
-                entity, unit.get("head_c"), room, now.timestamp()
-            )
-            if holds(
-                {**unit, "room_c": room, "cycling": cycling}, unit["setpoint_c"] - 0.5
-            ):
-                # Hand the setting to normal control. Waiting for the return
-                # would keep the planner and unit selection locked meanwhile.
-                self.advance = None
-                self.economic_status[entity] = "held_short_cycling"
-                self.held[entity] = "short_cycling"
-                return
         unit["economic_step"] = action
         self.economic_status[entity] = "offered_" + action
 
     async def cycle(self, profiles, outdoor, snapshot):
         self.economic_status = {}
-        self.held = {}
         self.fan.diagnostics = {}
         if not self.running or not self._compatible() or snapshot != self.snapshot():
             self.fan.stable.clear()

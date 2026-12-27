@@ -261,3 +261,17 @@ def test_known_standby_needs_no_clear_drop():
         result = sample(model, at, 180)
     assert result["compressor_state"] == "running"
     assert sample(model, 420, 100)["compressor_state"] == "idle"
+
+
+def test_high_standby_does_not_latch_on_running():
+    """Without standby measured while off, a small drop stays ambiguous."""
+    model, idle = PlantEstimator(), []
+    calibration = ([800] * 20 + [100] * 8) * 3
+    calibration += [800] * 20 + [400] * 4 + [250] * 2 + [190] * 20
+    cycles = ([100] * 8 + [190] * 8) * 12
+    for i, power in enumerate(calibration + cycles):
+        result = sample(model, 30 * i, power, rate=0.5)
+        if i >= len(calibration) and power == 100:
+            idle.append(result["compressor_state"])
+    # Only the reports right at a stop may still belong to the run.
+    assert idle.count("running") <= len(idle) / 4

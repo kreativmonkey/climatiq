@@ -12,7 +12,6 @@ from statistics import mean, median
 from time import monotonic
 
 from . import response_score
-from .short_cycle import holds
 
 HORIZON = 8
 DAY = 96
@@ -140,8 +139,6 @@ def _moves(path, initial, coarse=False):
                 and not (key == "setpoint_c" and _response_target(u, target))
                 and original[key] not in (target, u[key])
             ):
-                continue
-            if key == "setpoint_c" and holds(u, target):
                 continue
             if (
                 key == "mode"

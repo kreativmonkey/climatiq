@@ -40,6 +40,8 @@ STATES = {
 ABSENCE = {
     "away",
     "occupancy_plan",
+    # The active preset can be "away". The available presets stay readable.
+    "preset_mode",
     "return_band",
     "return_bands",
     "return_ts",
@@ -106,7 +108,6 @@ MODES = ("fan_modes", "preset_modes", "swing_modes")
 LABELS = {
     *MODES,
     "fan_mode",
-    "preset_mode",
     "swing_mode",
     "label",
     "unit_of_measurement",
@@ -282,16 +283,17 @@ def _native(native):
 
 
 def _mpc(mpc):
+    # Planned consumption would show the return from an absence.
+    planned = ("power_w", "energy_kwh", "cost_eur")
     return {
-        "decision": mpc.diagnostics,
+        "decision": {k: v for k, v in mpc.diagnostics.items() if k not in planned},
         "samples": mpc.model.get("samples", 0),
         "imported": mpc.imported,
         "errors": mpc.response_metrics,
         "device_response": mpc.device_response,
         "fan_response": mpc.fan_response,
         "fan_feedback": mpc.fan_feedback,
-        # Planned consumption would show the return from an absence.
-        "forecast": {k: v for k, v in mpc.forecast.items() if k != "power_w"},
+        "forecast": {k: v for k, v in mpc.forecast.items() if k not in planned},
     }
 
 

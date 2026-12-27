@@ -94,7 +94,7 @@ Download the diagnostics under **Settings → Devices & services → ClimatIQ �
 
 The file has two parts:
 
-- **ClimatIQ (`data`)** replaces entity IDs with aliases such as `climate_1` and hides names, addresses and absence plans. It contains timestamps, up to 48 hours of room temperatures and setpoints, current sensor readings, and the manufacturer, model and mode names of your devices. Lower temperatures and setpoints can still suggest when nobody was home.
+- **ClimatIQ (`data`)** replaces entity IDs with aliases such as `climate_1` and hides names, addresses and absence plans. It contains timestamps, up to 48 hours of room temperatures and setpoints, current sensor readings, and the manufacturer, model and mode names of your devices. Lower temperatures and setpoints can still suggest when nobody was home. Manufacturer and model names you entered yourself, for example for MQTT devices, are included as written.
 - **Home Assistant** adds system details such as its version and time zone, and a list of your custom integrations.
 
 Read the file before you publish it. Remove identifying details and private measurements from logs.
