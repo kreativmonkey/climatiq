@@ -212,6 +212,26 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return error
         return None
 
+    def _fan_feedback_valid(self, entity_id: Any, taken: set) -> bool:
+        """An existing source sensor of any kind, not a room input or our own."""
+        if (
+            not isinstance(entity_id, str)
+            or not entity_id.startswith("sensor.")
+            or entity_id in taken
+        ):
+            return False
+        entry = er.async_get(self.hass).async_get(entity_id)
+        state = self.hass.states.get(entity_id)
+        if (entry is not None and entry.platform == DOMAIN) or (
+            state is not None
+            and (
+                "climatiq_system" in state.attributes
+                or "climatiq_metric" in state.attributes
+            )
+        ):
+            return False
+        return state is not None or entry is not None
+
     def _suggest_temperature(self, climate: str) -> str | None:
         if (area := self._area(climate)) is None:
             return None
@@ -1123,6 +1143,18 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else:
                     unit[key] = source
                     taken.add(source)
+            unit.pop("fan_feedback", None)
+            if feedback := user_input.get("fan_feedback"):
+                # One feedback per unit, and no room sensor of any unit.
+                claimed = taken | {humidity}
+                for other in self._units:
+                    claimed.update(
+                        (other.get("temperature"), other.get("fan_feedback"))
+                    )
+                if self._fan_feedback_valid(feedback, claimed):
+                    unit["fan_feedback"] = feedback
+                else:
+                    errors["fan_feedback"] = "invalid_fan_feedback"
             unit.pop("step_override_c", None)
             if humidity:
                 unit["humidity"] = humidity
@@ -1162,6 +1194,10 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     vol.Optional(key): _sensor_selector(kind)
                     for key, kind in _LOCAL_AIR.items()
                 },
+                # Any sensor: numeric (vibration, rpm, %) or text (speed names).
+                vol.Optional("fan_feedback"): selector.EntitySelector(
+                    selector.EntitySelectorConfig(domain="sensor")
+                ),
                 vol.Optional("step_override_c"): selector.SelectSelector(
                     selector.SelectSelectorConfig(
                         options=["auto", "1.0"],

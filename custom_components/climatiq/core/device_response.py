@@ -147,6 +147,14 @@ def _valid_device(dev):
         )
         and type(dev.get("shared", False)) is bool
         and (
+            "activity" not in dev
+            or (
+                isinstance(dev["activity"], dict)
+                and set(dev["activity"]) == {"active", "idle"}
+                and all(_number(v, 0, WINDOW + 1) for v in dev["activity"].values())
+            )
+        )
+        and (
             "range" not in dev
             or (
                 isinstance(dev["range"], list)
@@ -340,6 +348,15 @@ def observe(state, result):
         dev["run"] = {"end": end, "key": key, "since": since}
         if a["mode"] != "heat" or o["mode"] != "heat":
             continue
+        if type(o.get("fan_active")) is bool:
+            # Optional fan feedback: whether the unit was actually delivering.
+            # Recorded as evidence only; the learned response does not use it.
+            seen = dev.setdefault("activity", {"active": 0.0, "idle": 0.0})
+            for name, hit in (
+                ("active", o["fan_active"]),
+                ("idle", not o["fan_active"]),
+            ):
+                seen[name] = round(DECAY * seen[name] + hit, 6)
         room = o["room_c"]
         head = o.get("head_c")
         if (
@@ -545,6 +562,8 @@ def summary(state, entity):
             if v[0] >= PROVEN
         },
     }
+    if "activity" in dev:
+        out["activity"] = {k: round(v, 2) for k, v in dev["activity"].items()}
     if best is not None and totals["weight"] >= 1:
         c, a, b = dev["fits"][best]["w"]
         out.update(

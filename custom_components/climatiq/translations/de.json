@@ -73,11 +73,13 @@
           "local_extract_temperature": "Dezentrale Lüftung · Abluft",
           "quiet_kind": "Leisebetrieb",
           "quiet_entity": "Schalter für Leisebetrieb",
-          "quiet_label": "Exakter Name der Voreinstellung oder Lüfterstufe"
+          "quiet_label": "Exakter Name der Voreinstellung oder Lüfterstufe",
+          "fan_feedback": "Lüfterrückmeldung (optional)"
         },
         "data_description": {
           "local_ventilation_flow": "Optional je Raumfühler einmal. Für ein dezentrales Gerät mit Zulufttemperatur. Ohne Abluftfühler dient die Raumtemperatur als Näherung.",
-          "quiet_label": "Bei einem Offline-Gerät bleibt die bisherige Einstellung erhalten. ClimatIQ prüft sie wieder, sobald das Gerät erreichbar ist."
+          "quiet_label": "Bei einem Offline-Gerät bleibt die bisherige Einstellung erhalten. ClimatIQ prüft sie wieder, sobald das Gerät erreichbar ist.",
+          "fan_feedback": "Optional. Ein beliebiger Sensor, der zeigt, was der Lüfter tatsächlich tut: Vibration oder Drehzahl, Lüfter-Prozent oder ein Textzustand wie SPEED 1–5. ClimatIQ lernt jeden Zustand aus den Daten. Ein Sensor, der nur den Befehl wiederholt, wird erkannt und nicht als Nachweis verwendet."
         }
       },
       "reconfigure": {
@@ -250,7 +252,8 @@
       "invalid_fan_schedule": "Ganzzahlige Lüfterwerte im zulässigen Bereich eingeben; der Start muss vor dem Ende liegen.",
       "invalid_heated_area": "Gib eine beheizte Fläche von 1 bis 100.000 m² ein.",
       "invalid_quiet": "Wähle einen eigenen Schalter oder eine gemeldete Stufe.",
-      "stop_requires_start": "Ausschalten setzt den Heizstart voraus, sonst könnte ein Raum kalt bleiben."
+      "stop_requires_start": "Ausschalten setzt den Heizstart voraus, sonst könnte ein Raum kalt bleiben.",
+      "invalid_fan_feedback": "Wähle einen vorhandenen Sensor, der nicht bereits als Raum-, Außen- oder Lüftungseingang dient."
     },
     "abort": {
       "duplicate_climate": "Ein Innengerät wurde während der Einrichtung einem anderen ClimatIQ-Eintrag zugeordnet. Starte die Einrichtung erneut.",
