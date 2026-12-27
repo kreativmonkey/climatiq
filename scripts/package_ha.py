@@ -41,6 +41,7 @@ INTEGRATION = (
     "brand/logo.png",
     "__init__.py",
     "actions.py",
+    "diagnostics.py",
     "comfort.py",
     "thermal.py",
     "learning.py",

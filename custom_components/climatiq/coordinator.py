@@ -166,6 +166,16 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             unit["climate"]: deque(maxlen=32) for unit in entry.data["units"]
         }
         self.last_valid_report = {}
+        # Issue IDs end up in shared diagnostics, so they must not name the sensor.
+        sensors = dict.fromkeys(
+            unit["temperature"]
+            for unit in entry.data["units"]
+            if unit.get("temperature")
+        )
+        self.sensor_issue_ids = {
+            sensor: f"room_sensor_{entry.entry_id}_{number}"
+            for number, sensor in enumerate(sensors, 1)
+        }
         self.thermal_models = {
             unit["climate"]: ThermalModel() for unit in entry.data["units"]
         }
@@ -372,7 +382,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             and 5 <= float(source.state) <= 35
         ):
             last = self.last_valid_report[sensor] = source.last_reported
-        issue_id = f"room_sensor_{self.config_entry.entry_id}_{sensor}"
+        issue_id = self.sensor_issue_ids[sensor]
         # Three missed reports at the learned cadence; 30 min while unknown.
         # Plausible silence (quiet on_change sensor in a stable room) never alerts.
         silent = quality.get("silence") != "plausible" and now - last >= timedelta(
@@ -439,9 +449,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
 
     def clear_sensor_issues(self):
         for sensor in self.last_valid_report:
-            ir.async_delete_issue(
-                self.hass, DOMAIN, f"room_sensor_{self.config_entry.entry_id}_{sensor}"
-            )
+            ir.async_delete_issue(self.hass, DOMAIN, self.sensor_issue_ids[sensor])
 
     def _quality(self, unit, now):
         key = unit["climate"]

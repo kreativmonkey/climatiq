@@ -88,4 +88,13 @@ Shadow shows proposals only. Native checks each change. A manual toggle pauses c
 | Inspect the local app and its HTTP requests | [App and API reference](app/DOCS.md) |
 | Build and test the integration | [Contributing](CONTRIBUTING.md) |
 
-[Report a problem](https://github.com/kreativmonkey/climatiq/issues). Remove identifying details and private measurements from logs before sharing them.
+## Report a problem
+
+Download the diagnostics under **Settings → Devices & services → ClimatIQ → ⋮ → Download diagnostics** and attach the file to a [new issue](https://github.com/kreativmonkey/climatiq/issues/new/choose).
+
+The file has two parts:
+
+- **ClimatIQ (`data`)** replaces entity IDs with aliases such as `climate_1` and hides names, addresses and absence plans. It contains timestamps, up to 48 hours of room temperatures and setpoints, current sensor readings, and the manufacturer, model and mode names of your devices. Lower temperatures and setpoints can still suggest when nobody was home.
+- **Home Assistant** adds system details such as its version and time zone, and a list of your custom integrations.
+
+Read the file before you publish it. Remove identifying details and private measurements from logs.
