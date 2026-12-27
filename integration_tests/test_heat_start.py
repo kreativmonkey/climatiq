@@ -859,13 +859,16 @@ async def test_manual_off_needs_explicit_resume_after_timeout(
 
 
 async def test_heat_start_does_not_double_count_shared_sensor(hass, heat_plant):
+    from custom_components.climatiq.ha_host import HomeAssistantHost
     from custom_components.climatiq.native import _permit_starts
 
     first = {"climate": CLIMATE, "temperature": ROOM}
     second = {"climate": OTHER, "temperature": ROOM}
     profiles = [{"mode": "off"}, {"mode": "heat"}]
     _permit_starts(
-        hass, {"units": [first, second], "automatic_heat": [CLIMATE]}, profiles
+        HomeAssistantHost(hass, None),
+        {"units": [first, second], "automatic_heat": [CLIMATE]},
+        profiles,
     )
     assert "allow_heat_start" not in profiles[0]
 

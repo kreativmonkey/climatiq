@@ -70,7 +70,7 @@ async def async_setup_selection_issues(hass, entry, native):
     ):
         return
 
-    from .native import controller_store
+    from .ha_host import controller_store
 
     try:
         data = await controller_store(hass, entry.entry_id).async_load()

@@ -11,6 +11,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from app.control import control
+from custom_components.climatiq.ha_host import HomeAssistantHost
 from custom_components.climatiq import api
 
 CLIMATE = "climate.native_test"
@@ -202,7 +203,7 @@ async def restart_native(hass, plant, freezer):
     async def restart(saved, initial, paused):
         start = dt_util.utcnow()
         until = (start + timedelta(minutes=20)).isoformat() if paused else None
-        controller = NativeControl(hass, entry)
+        controller = NativeControl(HomeAssistantHost(hass, entry), entry)
         await controller.store.async_save(
             {
                 "observed": {CLIMATE: saved},
@@ -481,7 +482,7 @@ async def test_corrupt_restore_is_not_treated_as_a_new_controller(hass, plant, s
     entry, writes, _ = plant
     from custom_components.climatiq.native import NativeControl
 
-    controller = NativeControl(hass, entry)
+    controller = NativeControl(HomeAssistantHost(hass, entry), entry)
     with (
         patch.object(controller.store, "async_load", return_value=stored),
         patch.object(controller.store, "async_save") as save,
@@ -500,9 +501,15 @@ def test_public_conflict_query_preserves_exact_mapping_veto(hass, mode):
     hass.states.async_set(
         "sensor.owner", mode, {"managed_climates": {"alias": CLIMATE}}
     )
-    assert conflicting_controller(hass, [CLIMATE]) == "sensor.owner"
-    assert conflicting_controller(hass, ["climate.unrelated"]) is None
-    assert conflicting_controller(hass, []) is None
+    assert (
+        conflicting_controller(HomeAssistantHost(hass, None), [CLIMATE])
+        == "sensor.owner"
+    )
+    assert (
+        conflicting_controller(HomeAssistantHost(hass, None), ["climate.unrelated"])
+        is None
+    )
+    assert conflicting_controller(HomeAssistantHost(hass, None), []) is None
 
 
 def test_explicit_entity_mapping_takes_precedence_over_aliases(hass):
@@ -516,8 +523,11 @@ def test_explicit_entity_mapping_takes_precedence_over_aliases(hass):
             "managed_heads": ["native_test"],
         },
     )
-    assert conflicting_controller(hass, [CLIMATE]) is None
-    assert conflicting_controller(hass, ["climate.unrelated"]) == "sensor.owner"
+    assert conflicting_controller(HomeAssistantHost(hass, None), [CLIMATE]) is None
+    assert (
+        conflicting_controller(HomeAssistantHost(hass, None), ["climate.unrelated"])
+        == "sensor.owner"
+    )
 
 
 @pytest.mark.parametrize(
@@ -532,9 +542,12 @@ def test_stale_or_restored_maintenance_cannot_release_legacy_owner(
         "sensor.owner", "wartung", {"managed_heads": ["alias"], **attributes}
     )
     if not attributes:
-        assert conflicting_controller(hass, [CLIMATE]) is None
+        assert conflicting_controller(HomeAssistantHost(hass, None), [CLIMATE]) is None
         freezer.tick(timedelta(seconds=301))
-    assert conflicting_controller(hass, [CLIMATE]) == "sensor.owner"
+    assert (
+        conflicting_controller(HomeAssistantHost(hass, None), [CLIMATE])
+        == "sensor.owner"
+    )
 
 
 def test_maintenance_release_does_not_hide_a_second_controller(hass):
@@ -544,7 +557,10 @@ def test_maintenance_release_does_not_hide_a_second_controller(hass):
     hass.states.async_set(
         "sensor.owner", "active", {"managed_climates": {"alias": CLIMATE}}
     )
-    assert conflicting_controller(hass, [CLIMATE]) == "sensor.owner"
+    assert (
+        conflicting_controller(HomeAssistantHost(hass, None), [CLIMATE])
+        == "sensor.owner"
+    )
 
 
 async def test_new_owner_while_waiting_for_cycle_lock_prevents_backend_call(
@@ -687,7 +703,7 @@ async def test_invalid_safety_fields_fail_restore_closed(hass, plant, field, val
         "next_at": None,
         field: value,
     }
-    controller = NativeControl(hass, entry)
+    controller = NativeControl(HomeAssistantHost(hass, entry), entry)
     with patch.object(controller.store, "async_load", return_value=data):
         with pytest.raises(HomeAssistantError):
             await controller.load()
@@ -734,7 +750,7 @@ def test_freshness_requires_a_numeric_external_room_reading(hass, value):
     from custom_components.climatiq.native import fresh_temperature
 
     hass.states.async_set(ROOM, value, {"unit_of_measurement": "°C"})
-    assert not fresh_temperature(hass, {"temperature": ROOM})
+    assert not fresh_temperature(HomeAssistantHost(hass, None), {"temperature": ROOM})
 
 
 async def test_concurrent_refresh_does_not_double_write(hass, plant):

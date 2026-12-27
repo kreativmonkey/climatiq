@@ -90,7 +90,7 @@ async def shadow_plant(hass, enable_custom_integrations, request):
     # Shadow must not even construct the native persistence adapter.
     with (
         patch.object(api, "_request", side_effect=backend),
-        patch("custom_components.climatiq.native.controller_store") as store,
+        patch("custom_components.climatiq.ha_host.HomeAssistantHost.storage") as store,
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()

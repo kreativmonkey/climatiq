@@ -3,13 +3,9 @@
 A host supplies readings, time, storage and background work. State objects
 carry `state`, `attributes`, `last_reported` and `last_updated`. Only the native
 relay and its fan controller may send commands.
-
-The MPC and the fan controller also use the native controller object for
-permissions, pauses and readback. That part still depends on Home Assistant and
-is not described here.
 """
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Any, Protocol
@@ -68,3 +64,39 @@ class Host(Protocol):
 
     def fan_plan(self, payload: dict) -> Awaitable[str]:
         """Ask the planner for one fan action. Raises BackendError."""
+
+    def control(self, payload: dict, *, mode: str, readback=None) -> Awaitable:
+        """Ask the planner for one heating step. Raises BackendError."""
+
+    def economy(self, payload: dict) -> Awaitable[Any]:
+        """Compare heating now and later. Raises BackendError."""
+
+    @property
+    def celsius(self) -> bool:
+        """Whether temperatures are in degrees Celsius."""
+
+    def states(self, domain: str) -> Iterable[Any]:
+        """Latest reports of all entities in a domain."""
+
+    def watch(
+        self, entities: Iterable[str], changed: Callable[[str, Any, Any], None]
+    ) -> None:
+        """Call changed(entity, old, new) on the event loop until unload."""
+
+    def task(self, work: Coroutine, name: str) -> None:
+        """Run work that ends with this installation."""
+
+    def trip_settings(self) -> dict:
+        """Current absence settings."""
+
+    def refresh(self, entity: str | None = None) -> None:
+        """Republish one unit's sensor, or all of them."""
+
+    def selection_issues(self, data: Mapping) -> None:
+        """Tell the user about units that need a hand-back."""
+
+    def fault(self, message: str) -> Exception:
+        """Error for an unusable controller state, raised by the caller."""
+
+    def rejection(self, message: str) -> Exception:
+        """Error for a user request that no longer applies."""

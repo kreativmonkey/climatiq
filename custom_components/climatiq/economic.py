@@ -5,7 +5,7 @@ from datetime import datetime
 import logging
 from statistics import median
 
-from . import api, cadence
+from . import cadence
 from .economic_slots import slots
 
 _LOGGER = logging.getLogger(__name__)
@@ -101,7 +101,7 @@ def _decision(item, unit, window):
     return result
 
 
-async def compare(hass, config, plan, rooms, profiles, learning, now, watts):
+async def compare(host, config, plan, rooms, profiles, learning, now, watts):
     """At most one indoor unit can use a measured plant load as its proxy."""
     try:
         if (
@@ -142,7 +142,7 @@ async def compare(hass, config, plan, rooms, profiles, learning, now, watts):
             "export_eur_kwh": config.get("export_eur_kwh"),
         }
         async with asyncio.timeout(2):
-            data = await api._request(hass, config["url"], "economy", payload)
+            data = await host.economy(payload)
         decisions = data["decisions"]
         if not isinstance(decisions, list) or len(decisions) != len(units):
             raise ValueError

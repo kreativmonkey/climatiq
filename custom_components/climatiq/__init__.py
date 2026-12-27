@@ -142,7 +142,7 @@ async def async_unload_entry(hass, entry):
 async def async_remove_entry(hass, entry):
     from .actions import history
     from .comfort_metrics import comfort_metrics_store
-    from .native import controller_store
+    from .ha_host import controller_store, entry_store
     from .selection_repairs import clear_selection_issue
     from .thermal_store import store
     from .habitat import building_store
@@ -155,7 +155,6 @@ async def async_remove_entry(hass, entry):
     await history(hass, entry.entry_id).async_remove()
     await controller_store(hass, entry.entry_id).async_remove()
     clear_selection_issue(hass, entry)
-    from .ha_host import entry_store
     from .reference import reference_store
 
     await reference_store(hass, entry.entry_id).async_remove()

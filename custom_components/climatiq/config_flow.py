@@ -712,7 +712,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         Only explicit mappings are used for previous controllers; unknown
         pause data blocks selection conservatively. This never clears a pause.
         """
-        from .native import controller_store
+        from .ha_host import controller_store
 
         devices = {unit["climate"] for unit in self._units}
         blocked = set()
@@ -817,6 +817,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # These synchronous checks run AFTER every awaited read. A switch or
         # competing controller changing during backend checks cannot slip by.
         if self._data.get("native_control"):
+            from .ha_host import HomeAssistantHost
             from .native import conflicting_controller
 
             enable = self._data.get("control_enable")
@@ -826,7 +827,9 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 or state.state != "on"
             ):
                 errors["base"] = "control_enable_off"
-            self._conflict = conflicting_controller(self.hass, climates)
+            self._conflict = conflicting_controller(
+                HomeAssistantHost(self.hass, self._existing), climates
+            )
             if self._conflict is not None:
                 errors["base"] = "native_controller_conflict"
         return errors

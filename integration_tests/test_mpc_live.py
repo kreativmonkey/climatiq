@@ -472,7 +472,7 @@ async def test_mpc_conventional_heating_survives_solver_exception(
     await refresh(hass, entry)
     with (
         patch(
-            "custom_components.climatiq.native.control",
+            "custom_components.climatiq.ha_host.control",
             return_value={"index": 0, "from_c": 24, "to_c": 23.5},
         ),
         patch(
@@ -552,7 +552,7 @@ async def test_mpc_overrides_correction(hass, fan_plant, freezer, fan):
     plan = chosen(0, {"fan": 20}, [22.4]) if fan else chosen(None, {}, [22.4])
     with (
         patch(
-            "custom_components.climatiq.native.control",
+            "custom_components.climatiq.ha_host.control",
             return_value={"index": 0, "from_c": 24, "to_c": 23.5},
         ),
         patch("custom_components.climatiq.core.mpc_policy.plan", return_value=plan),
@@ -575,7 +575,7 @@ async def test_cold_emergency_at_thirty_minutes(hass, fan_plant, freezer, recove
     plan["rooms_c"][1] = [21.5 if recovery else 21.49]
     with (
         patch(
-            "custom_components.climatiq.native.control",
+            "custom_components.climatiq.ha_host.control",
             return_value={"index": 0, "from_c": 22, "to_c": 22.5},
         ),
         patch("custom_components.climatiq.core.mpc_policy.plan", return_value=plan),
@@ -641,7 +641,7 @@ async def test_other_room_move_wins(hass, enable_custom_integrations, freezer):
         hass.states.async_set("sensor.b", "22.25", ROOM_ATTRS)
         with (
             patch(
-                "custom_components.climatiq.native.control",
+                "custom_components.climatiq.ha_host.control",
                 return_value={"index": 0, "from_c": 22, "to_c": 22.5},
             ),
             patch(
@@ -775,7 +775,7 @@ async def test_stale_meter_cannot_veto_native_correction(hass, fan_plant, freeze
     await observe(hass, entry, freezer, 412, "21.0")
     with (
         patch(
-            "custom_components.climatiq.native.control",
+            "custom_components.climatiq.ha_host.control",
             return_value={"index": 0, "from_c": 22, "to_c": 22.5},
         ),
         patch(
@@ -807,7 +807,7 @@ async def test_emergency_uses_observed_recovery(hass, fan_plant, freezer, case):
         return_value=chosen(None, {}, [22.0]),
     ):
         with patch(
-            "custom_components.climatiq.native.control",
+            "custom_components.climatiq.ha_host.control",
             return_value=None if cold else command,
         ):
             await observe(hass, entry, freezer, 129, value)
@@ -817,7 +817,7 @@ async def test_emergency_uses_observed_recovery(hass, fan_plant, freezer, case):
             meters(hass)
             reading = "22.2" if case == "recovered" and k == 3 else value
             with patch(
-                "custom_components.climatiq.native.control",
+                "custom_components.climatiq.ha_host.control",
                 return_value=None
                 if cold or (case == "recovered" and k in (3, 4))
                 else command,
@@ -825,7 +825,7 @@ async def test_emergency_uses_observed_recovery(hass, fan_plant, freezer, case):
                 await observe(hass, entry, freezer, seconds, reading)
         assert not writes
         meters(hass)
-        with patch("custom_components.climatiq.native.control", return_value=command):
+        with patch("custom_components.climatiq.ha_host.control", return_value=command):
             await observe(hass, entry, freezer, 43, value)
     if case == "recovered":
         assert not writes

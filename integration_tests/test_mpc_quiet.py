@@ -242,7 +242,7 @@ async def test_review_quiet_heat_first(hass, fan_plant, freezer):
     for _ in range(3):
         await observe(hass, entry, freezer)
     with patch(
-        "custom_components.climatiq.native.control",
+        "custom_components.climatiq.ha_host.control",
         return_value={"index": 0, "from_c": 22, "to_c": 22.5},
     ):
         await observe(hass, entry, freezer)

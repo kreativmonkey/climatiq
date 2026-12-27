@@ -2,11 +2,20 @@
 
 from datetime import datetime
 import json
+import re
 
 # Local comfort feedback is grouped into blocks of this many hours.
 BUCKET_HOURS = 3
 # ClimateEntityFeature.FAN_MODE
 FAN_MODE_FEATURE = 8
+# ClimateEntityFeature.TARGET_TEMPERATURE
+TARGET_TEMPERATURE_FEATURE = 1
+_CLIMATE_ID = re.compile(r"(?!.+__)climate\.(?!_)[\da-z_]+(?<!_)$")
+
+
+def climate_id(value):
+    """Whether value is a valid climate entity ID."""
+    return isinstance(value, str) and _CLIMATE_ID.match(value) is not None
 
 
 def fan_window(config, local, remaining=0):

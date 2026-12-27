@@ -322,7 +322,7 @@ async def test_real_ha_store_private_atomic_namespace_and_roundtrip(
     assert loaded == payload
     assert dump_model(restore_model(loaded, learned.last_observed_at + 60)) == payload
     assert await store(hass, "different-entry").async_load() is None
-    from custom_components.climatiq.native import controller_store
+    from custom_components.climatiq.ha_host import controller_store
 
     assert await controller_store(hass, "synthetic-entry").async_load() is None
     envelope = hass_storage[thermal.key]

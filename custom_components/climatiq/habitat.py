@@ -13,6 +13,7 @@ from .core.controller import evaluate
 from .economic_slots import slots
 from .fan_levels import _percent
 from .readings import _read_seed
+from .ha_host import HomeAssistantHost
 from .native import _permit_starts, _eligible
 
 _LOGGER = logging.getLogger(__name__)
@@ -126,7 +127,7 @@ class Habitat:
         defrost = config.get("defrost_active")
         inhibited = bool(defrost and self.hass.states.is_state(defrost, "on"))
         candidates = [p.copy() for p in profiles]
-        _permit_starts(self.hass, config, candidates)
+        _permit_starts(HomeAssistantHost(self.hass, self.entry), config, candidates)
         for unit, room, profile in zip(config["units"], rooms, candidates, strict=True):
             entity = unit["climate"]
             sensor = unit["temperature"] or entity

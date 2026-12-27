@@ -159,8 +159,9 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         )
         self.feedback_lock = asyncio.Lock()
         self.shadow = entry.data.get("shadow_control") is True
+        self.host = HomeAssistantHost(hass, entry)
         self.native = (
-            NativeControl(hass, entry)
+            NativeControl(self.host, entry)
             if not self.shadow and entry.data.get("native_control") is True
             else None
         )
@@ -912,7 +913,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
         config = self.config_entry.data
         snapshot = self.native.snapshot() if self.native else None
         if self.shadow:
-            snapshot = input_snapshot(self.hass, config["units"])
+            snapshot = input_snapshot(self.host, config["units"])
         now = dt_util.utcnow()
         humidity = _reading(self.hass, config["outdoor_humidity"], humidity=True)
         # Assess, plan and display the same band. Saved votes always refer
@@ -1059,7 +1060,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             current = dt_util.utcnow()
             watts = self.power[0]
             economics = await compare(
-                self.hass,
+                self.host,
                 config,
                 self.planning.plan,
                 results,
@@ -1154,7 +1155,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 )
         if self.shadow:
             decisions = await shadow_assessment(
-                self.hass, config, profiles, payload["outdoor_c"], snapshot
+                self.host, config, profiles, payload["outdoor_c"], snapshot
             )
             for unit, profile, result, decision in zip(
                 config["units"], profiles, results, decisions, strict=True
@@ -1181,7 +1182,7 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                         else None
                     )
                     proposal = quiet_step(
-                        HomeAssistantHost(self.hass, self.config_entry),
+                        self.host,
                         config,
                         unit,
                         profile,
