@@ -54,6 +54,7 @@ Refresh Home Assistant, edit a dashboard and choose **Add card**. Search for **C
 | Room | Temperature and a marker in the comfort band. Tap to open the [room dialog](docs/ac/room-dialog.png). |
 | System | Shared outdoor conditions, optional defrost estimate and optional electricity readings. Each multi-split system appears once in the picker. |
 | Flow | [Live equipment diagram](docs/ac/flow-card.png) with room temperatures, unit states, total power and today's energy. |
+| Why? | What ClimatIQ is doing with a room and why, in plain language, with the expected temperature for the next two hours. |
 
 To generate a new dashboard, paste the [dashboard template](custom_components/climatiq/dashboard.yaml) into the raw configuration editor of an empty dashboard.
 

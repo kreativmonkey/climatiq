@@ -412,4 +412,405 @@
     }
   }
   if (!customElements.get("climatiq-history-card")) customElements.define("climatiq-history-card", HistoryCard);
+
+  // "Why?" card: one room's comfort sensor in plain language. Every code maps to
+  // [English, German]. Unknown codes use a neutral sentence, never the raw code.
+  const pick = (table,code,fallback) => typeof code === "string" && Object.hasOwn(table,code) ? table[code] : fallback;
+  // Title in the list, sentence below the headline.
+  const planningInputs = {
+    power:[["Power meter without a current reading","Stromzähler ohne aktuellen Wert"],
+      ["The heat pump's power meter has no current reading.","Der Stromzähler der Klimaanlage liefert keinen aktuellen Wert."]],
+    room:[["Room sensor without a current reading","Raumfühler ohne aktuellen Wert"],
+      ["A room sensor has no current reading.","Ein Raumfühler liefert keinen aktuellen Wert."]],
+    outdoor:[["Outdoor temperature without a current reading","Außentemperatur ohne aktuellen Wert"],
+      ["The outdoor temperature has no current reading.","Die Außentemperatur hat keinen aktuellen Wert."]],
+    climate:[["Indoor unit data incomplete","Gerätedaten unvollständig"],
+      ["An indoor unit does not report everything the planner needs.","Ein Innengerät meldet nicht alles, was die Planung braucht."]],
+    defrost:[["Outdoor unit may be defrosting","Außengerät taut vermutlich ab"],
+      ["The outdoor unit is defrosting, or probably is.","Das Außengerät taut ab oder tut es vermutlich."]]
+  };
+  const planningReasons = {
+    storage:["The learned data is not loaded yet.","Die Lerndaten sind noch nicht geladen."],
+    inputs:["The planner does not have everything it needs yet.","Der Planung fehlen noch Angaben."],
+    model_reset_invalid_state:["The learned data was unusable. ClimatIQ is starting over.","Die Lerndaten waren unbrauchbar. ClimatIQ lernt neu."],
+    planner_error:["Planning failed. The Home Assistant log has details.","Bei der Planung ist ein Fehler aufgetreten. Details stehen im Home-Assistant-Protokoll."],
+    native_priority:["Another step has priority and is finished first.","Ein anderer Schritt hat Vorrang und wird zuerst abgeschlossen."],
+    comfort_correction:["A direct correction of the room temperature has priority.","Eine direkte Korrektur der Raumtemperatur hat Vorrang."],
+    emergency_correction:["The plan would not bring a room back into its comfort range soon enough.","Der Plan würde einen Raum nicht schnell genug in den Komfortbereich zurückbringen."],
+    prediction_missed:["A room did not return to its comfort range as predicted.","Ein Raum kam nicht wie vorhergesagt in den Komfortbereich zurück."],
+    prolonged_cold:["A room has been too cool for more than 30 minutes.","Ein Raum war länger als 30 Minuten zu kühl."]
+  };
+  const planningStates = {
+    starting:["ClimatIQ is still starting.","ClimatIQ startet noch."],
+    inactive:["Planning is not running at the moment.","Die Planung läuft gerade nicht."],
+    stale:["Something changed while planning. ClimatIQ will plan again shortly.","Während der Planung hat sich etwas geändert. ClimatIQ plant gleich neu."],
+    active:["There is no current plan for this room.","Für diesen Raum liegt kein aktueller Plan vor."]
+  };
+  const fanReasons = {
+    mpc:["Part of the plan","Teil der Planung"],
+    mpc_trial:["Trying a higher level","Probiert eine höhere Stufe aus"],
+    explore:["Trying a higher level","Probiert eine höhere Stufe aus"],
+    assist:["Supports heating for a while","Unterstützt vorübergehend das Heizen"],
+    return_blocked:["Cannot return to the previous level yet","Kann noch nicht auf die vorige Stufe zurück"],
+    requested_mpc:["Higher level requested","Höhere Stufe angefordert"],
+    requested_assist:["Higher level requested","Höhere Stufe angefordert"],
+    requested_explore:["Higher level requested as a trial","Höhere Stufe zur Probe angefordert"],
+    requested_mpc_trial:["Higher level requested as a trial","Höhere Stufe zur Probe angefordert"],
+    requested_quieter:["Quieter level requested","Leisere Stufe angefordert"],
+    requested_return:["Previous level requested","Vorige Stufe angefordert"],
+    requested_quiet_on:["Quiet mode requested","Leisebetrieb angefordert"],
+    requested_quiet_off:["End of quiet mode requested","Ende des Leisebetriebs angefordert"],
+    not_heating:["The unit is not heating","Das Gerät heizt nicht"],
+    waiting_for_report:["Waiting for a new room reading","Wartet auf einen neuen Raumwert"],
+    holding:["Unchanged until the room sensor reports again","Unverändert, bis der Raumfühler wieder meldet"],
+    blocked:["Cannot be adjusted right now","Kann gerade nicht verstellt werden"],
+    plant_inhibited:["Unchanged while the outdoor unit pauses or defrosts","Unverändert, solange das Außengerät pausiert oder abtaut"],
+    quiet_unavailable:["Quiet mode state unknown","Zustand des Leisebetriebs unbekannt"],
+    quiet_hours:["Outside the permitted fan hours","Außerhalb der erlaubten Lüfterzeiten"],
+    quiet_feedback:["Stays quiet after your feedback","Bleibt nach deiner Rückmeldung leise"],
+    no_adjacent_level:["No further level permitted","Keine weitere Stufe erlaubt"],
+    stabilizing:["Waiting after the last change","Wartet nach der letzten Änderung ab"],
+    observing:["Unchanged, effect is being observed","Unverändert, Wirkung wird beobachtet"],
+    cooldown:["Waiting after the last attempt","Wartet nach dem letzten Versuch ab"],
+    negative_trial:["More fan did not help here in a trial","Mehr Lüfter hat hier bei einem Versuch nicht geholfen"],
+    planner_unavailable:["Fan planning unavailable","Lüfterplanung nicht erreichbar"],
+    shadow:["Preview only","Nur Vorschau"]
+  };
+  const missingPrice = ["Not enough data to compare prices","Für einen Preisvergleich fehlen Angaben"];
+  const implausiblePrice = ["Price comparison not plausible","Preisvergleich nicht plausibel"];
+  const noPreheat = ["No preheating needed according to the forecast","Vorheizen laut Vorhersage nicht nötig"];
+  const roughPrice = ["Rough price comparison only","Nur ein grober Preisvergleich"];
+  const forPreheat = ["The estimate favours heating earlier","Die Schätzung spricht für früheres Heizen"];
+  const priceReasons = {
+    economic_advantage:forPreheat, economic_estimated_loss:forPreheat,
+    insufficient_saving:["The estimate does not favour heating earlier","Die Schätzung spricht nicht für früheres Heizen"],
+    no_forecast_need:noPreheat, need_beyond_horizon:noPreheat,
+    midpoint_guard:["The room is warm enough without preheating","Der Raum ist ohne Vorheizen warm genug"],
+    outside_comfort:["No preheating outside the comfort range","Kein Vorheizen außerhalb des Komfortbereichs"],
+    normalized_power:roughPrice, diagnostic_need:roughPrice,
+    missing_room:missingPrice, missing_need_evidence:missingPrice, missing_slots:missingPrice,
+    missing_weather:missingPrice, missing_export_price:missingPrice, comparison_unavailable:missingPrice,
+    implausible_comfort:implausiblePrice, implausible_forecast:implausiblePrice,
+    implausible_heating_delta:implausiblePrice, implausible_load:implausiblePrice
+  };
+  const icons = {
+    ok:'<path d="M4 9.5l3.5 3.5L14 5.5"/>', warn:'<path d="M9 3v7M9 13v2"/>', info:'<circle cx="9" cy="9" r="2"/>'
+  };
+  const icon = kind => `<svg class="${kind}" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">${icons[kind]}</svg>`;
+  const whyStyles = `
+    :host {display:block;--muted:var(--secondary-text-color,#5b6770);--border:var(--divider-color,#d6dde1);
+      --paper:var(--ha-card-background,var(--card-background-color,#fff));--curve:var(--primary-color,#007fa1);
+      --heat:light-dark(#a8480a,#f0935a);color:var(--primary-text-color,#171717);
+      font-variant-numeric:tabular-nums;line-height:1.45;container-type:inline-size}
+    * {box-sizing:border-box} [hidden] {display:none!important}
+    ha-card {display:block;padding:18px;overflow-wrap:anywhere}
+    .top {display:flex;justify-content:space-between;gap:12px;font-size:13px;color:var(--muted)}
+    #time {white-space:nowrap}
+    h2 {font-size:21px;line-height:1.25;font-weight:600;letter-spacing:-.2px;margin:8px 0 6px;text-wrap:balance}
+    h3 {font-size:14px;font-weight:600;margin:18px 0 6px} p {margin:0} #why {font-size:15px}
+    .alert {margin-top:10px;display:grid;grid-template-columns:18px 1fr;gap:10px;padding:10px 12px;border-radius:10px;
+      background:color-mix(in srgb,var(--heat) 12%,transparent)}
+    .alert svg {margin-top:2px}
+    small {display:block;font-size:13px;color:var(--muted)}
+    .warn {color:var(--heat)} .info {color:var(--muted)}
+    #plot svg {display:block;width:100%;height:auto}
+    #plot text {font-size:12px;font-family:inherit;fill:var(--muted);stroke:var(--paper);stroke-width:4px;paint-order:stroke;stroke-linejoin:round}
+    #plot .v {fill:var(--primary-text-color,#171717);font-weight:600}
+    ul {list-style:none;margin:0;padding:0}
+    li {display:grid;grid-template-columns:18px minmax(0,1fr) auto;gap:10px;padding:8px 0;border-top:1px solid var(--border);font-size:15px}
+    li:first-child {border-top:0} li svg,.alert svg {width:18px;height:18px} li svg {margin-top:2px}
+    li b {font-weight:550} li > span:last-child {white-space:nowrap}
+    details {margin-top:14px;border-top:1px solid var(--border);padding-top:6px;font-size:14px}
+    summary {cursor:pointer;min-height:44px;display:list-item;padding:11px 0;font-weight:600}
+    summary:focus-visible {outline:2px solid var(--curve);outline-offset:2px}
+    @container (min-width:640px) {
+      .columns {display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:0 32px}
+    }`;
+
+  function planning(a,plan) {
+    const d = a.mpc_decision;
+    if (!d || typeof d !== "object" || (d.status === "active" && (plan || d.reason === "fan_trial"))) return null;
+    const input = pick(planningInputs,d.input_issue,null);
+    if (input) return {title:input[0], text:input[1], entity:d.input_entity, input:true};
+    // The decision covers the whole system, so a correction may concern another room.
+    const brief = d.status === "fallback" && ["native_priority","comfort_correction","emergency_correction"].includes(d.reason);
+    const text = pick(planningStates,d.status,null) || pick(planningReasons,d.sub_reason,null) || pick(planningReasons,d.reason,null)
+      || ["This card does not know the exact reason.","Den genauen Grund kennt diese Karte nicht."];
+    return {title:brief ? ["Planning ahead takes a short break","Vorausplanung setzt kurz aus"] : ["Planning ahead is paused","Vorausplanung pausiert"], text, entity:d.input_entity, brief};
+  }
+
+  // Everything the card says, derived from attributes. No DOM, no guesses.
+  function explain(hass,entity,now) {
+    const {tr,format,time,dateTime} = presentation(hass);
+    const sensor = hass.states[entity], a = sensor?.attributes || {};
+    const unit = hass.config?.unit_system?.temperature === "°F" ? "°F" : "°C";
+    const say = pair => tr(...pair);
+    const deg = v => `${format(v)}\u00a0${unit}`, celsius = v => deg(fromC(v,unit));
+    const clock = at => tr(time(at),`${time(at)}\u00a0Uhr`);
+    // Every cycle shifts the plan a little. A quarter-hour is as precise as it gets.
+    const about = at => clock(Math.round(at/(15*minute))*15*minute);
+    const day = at => dateTime(at).replace(time(at),"");
+    const moment = at => day(at) === day(now) ? clock(at) : tr(dateTime(at),`${dateTime(at)}\u00a0Uhr`);
+    const nameOf = id => hass.states[id]?.attributes?.friendly_name || id;
+    const climate = hass.states[a.climate_entity], device_ = device(climate);
+    const view = {name:String(climate?.attributes?.friendly_name || a.system_name || a.friendly_name || "ClimatIQ"),
+      time:"", say:"", why:"", alert:false, checks:[], points:[], accuracy:[]};
+    const headline = (title,why,alert = false) => Object.assign(view,{say:say(title),why:why ? say(why) : "",alert});
+    if (!sensor) return headline(["ClimatIQ sensor not found.","ClimatIQ-Sensor nicht gefunden."],
+      ["Choose a room in the card settings.","Wähle in den Karteneinstellungen einen Raum aus."],true);
+    if (sensor.state === "unavailable" || !a.climatiq_system) return headline(
+      ["No data from ClimatIQ right now.","Gerade keine Daten von ClimatIQ."],
+      ["As soon as the integration reports again, the explanation appears here.","Sobald sich die Integration wieder meldet, steht hier die Erklärung."],true);
+    const updated = timestamp(sensor);
+    if (Number.isFinite(updated)) view.time = tr("As of ","Stand ") + (day(updated) === day(now) ? time(updated) : dateTime(updated));
+
+    const shadow = a.shadow_control === true, native = a.native_control === true && !shadow;
+    const automation = native ? a.automation_state : null;
+    const target = device_.target;
+    const holds = target == null ? ["Keeps the current setting.","Behält die aktuelle Einstellung."] : [`Holds ${deg(target)}.`,`Hält ${deg(target)}.`];
+    const plan = native && device_.mode === "heat" ? getPlan(a,now,unit,unit,2) : null;
+    const issue = native ? planning(a,plan) : null;
+    const decision = a.mpc_decision || {};
+    const change = decision.status === "active" && decision.entity === a.climate_entity && decision.change || {};
+    const room = number(a.room_c), low = number(a.min_c), high = number(a.max_c);
+    const quality = a.building_model?.quality?.["60"] || {};
+    const samples = number(quality.samples) || 0, mae = number(quality.mae_c), base = number(quality.persistence_mae_c);
+    const judged = samples >= 12 && mae != null && base != null, better = judged && mae < base;
+
+    // Chart: the reading now, then the plan or the forecast without new steps.
+    const forecast = a.building_model?.selected_forecast_c || {};
+    let step = null;
+    if (plan) for (let i = 1; i < plan.rows.length && !step; i++) {
+      const [from,to] = [plan.rows[i-1],plan.rows[i]];
+      if (from.target != null && to.target != null && from.target !== to.target)
+        step = {at:to.start, up:to.target > from.target, label:`${format(from.target)} → ${deg(to.target)}`};
+      else if (from.fan != null && to.fan != null && from.fan !== to.fan)
+        step = {at:to.start, up:to.fan > from.fan, fan:true, label:`${tr("Fan","Lüfter")} ${format(to.fan,0)} %`};
+    }
+    const future = plan ? plan.rows.map(r => [(r.end-now)/minute,r.temp])
+      : [15,30,60,120].map(m => [m,fromC(forecast[m],unit)]);
+    if (room != null && future.some(p => p[1] != null)) view.points = [[0,fromC(room,unit)],...future.filter(p => p[1] != null)];
+    view.step = step && {x:(step.at-now)/minute, label:step.label};
+    view.band = low != null && high != null && low < high ? [fromC(low,unit),fromC(high,unit)] : null;
+    view.caption = plan ? tr("Dashed: ClimatIQ's plan, not a measurement.","Gestrichelt: Plan von ClimatIQ, keine Messung.")
+      : tr("Dashed: forecast if the units carry on as they are, not a measurement.","Gestrichelt: Vorhersage, wenn die Geräte so weiterlaufen, keine Messung.")
+        + (better ? "" : judged ? tr(" Currently no better than assuming no change."," Derzeit nicht besser als die Annahme, dass es so bleibt.")
+          : tr(" Its accuracy is not known yet."," Wie genau sie ist, steht noch nicht fest."));
+
+    // Headline: control state first, then planning, then what the plan does.
+    if (a.control_requires_confirmation === true) headline(["Control is locked.","Die Steuerung ist gesperrt."],
+      ["Reconfigure ClimatIQ and confirm that no other controller is active.","Konfiguriere ClimatIQ neu und bestätige, dass keine andere Regelung aktiv ist."],true);
+    else if (!climate || ["unavailable","unknown"].includes(climate.state)) headline(
+      ["The indoor unit is not reporting.","Das Innengerät meldet sich nicht."],
+      ["ClimatIQ cannot see its settings right now.","ClimatIQ sieht seine Einstellungen gerade nicht."],true);
+    else if (shadow) {
+      const proposal = a.shadow_hvac_mode === "heat" ? ["ClimatIQ would start heating.","ClimatIQ würde das Heizen starten."]
+        : number(a.shadow_setpoint_c) == null ? ["ClimatIQ would change the setpoint.","ClimatIQ würde den Sollwert ändern."]
+        : [`ClimatIQ would set ${celsius(a.shadow_setpoint_c)}.`,`ClimatIQ würde ${celsius(a.shadow_setpoint_c)} einstellen.`];
+      headline(["Shadow mode: nothing is changed.","Schattenmodus: Es wird nichts verstellt."],
+        pick({proposed:proposal, hold:["ClimatIQ would keep the current setting.","ClimatIQ würde die aktuelle Einstellung behalten."],
+          waiting:["It is still waiting for enough readings.","Es fehlen noch Messwerte."],
+          blocked:["ClimatIQ could not control the unit in its current state.","Im jetzigen Zustand könnte ClimatIQ das Gerät nicht regeln."]},
+          a.shadow_state,["There is no proposal right now.","Gerade liegt kein Vorschlag vor."]));
+    }
+    else if (!native) headline(["ClimatIQ is only observing.","ClimatIQ beobachtet nur."],
+      ["Automatic control is off. You decide what the unit does.","Die automatische Regelung ist aus. Was das Gerät tut, bestimmst du."]);
+    else if (automation === "paused") {
+      const until = Date.parse(a.pause_until);
+      headline(["Paused after a change outside ClimatIQ.","Pausiert nach einer Änderung außerhalb von ClimatIQ."],
+        a.resume_required || !Number.isFinite(until)
+          ? ["ClimatIQ will not change this unit until you return it to automation.","ClimatIQ verstellt dieses Gerät erst wieder, wenn du es an die Automatik zurückgibst."]
+          : [`ClimatIQ leaves this unit alone until ${moment(until)}.`,`ClimatIQ verstellt dieses Gerät bis ${moment(until)} nicht.`]);
+    }
+    else if (a.automation_reason === "unverified_device") headline(["Waiting for the indoor unit.","Wartet auf das Innengerät."],
+      ["Its settings are not confirmed yet. Until then ClimatIQ changes nothing.","Seine Einstellungen sind noch nicht bestätigt. Bis dahin verstellt ClimatIQ nichts."],true);
+    else if (automation === "disconnected") headline(["Automatic control is interrupted.","Die automatische Regelung ist unterbrochen."],
+      ["ClimatIQ changes nothing until the connection and settings are in order.","ClimatIQ verstellt nichts, bis Verbindung und Einstellungen wieder stimmen."],true);
+    else if (climate.state === "off") headline(["The indoor unit is off.","Das Innengerät ist aus."],
+      a.auto_stopped_at ? ["ClimatIQ switched it off and may start it again when needed.","ClimatIQ hat es ausgeschaltet und darf es bei Bedarf wieder starten."]
+        : a.automatic_heat ? ["ClimatIQ may start it when the room needs heat.","ClimatIQ darf es starten, wenn der Raum Wärme braucht."]
+        : ["ClimatIQ does not switch it on by itself.","ClimatIQ schaltet es nicht von selbst ein."]);
+    else if (climate.state !== "heat") headline(["ClimatIQ is not controlling this mode.","In dieser Betriebsart regelt ClimatIQ nicht."],
+      ["It only controls units in heating mode.","ClimatIQ regelt nur Geräte im Heizbetrieb."]);
+    else if (automation === "holding") headline(holds,
+      ["The room sensor has not sent a new temperature. Until it does, ClimatIQ keeps the setting.","Der Raumfühler hat keine neue Temperatur geschickt. Bis dahin lässt ClimatIQ die Einstellung stehen."],true);
+    else if (automation !== "active") headline(["ClimatIQ is waiting.","ClimatIQ wartet gerade."],
+      ["The unit cannot be adjusted right now, for example while a command is awaiting confirmation.","Das Gerät lässt sich gerade nicht verstellen, zum Beispiel solange ein Befehl auf Bestätigung wartet."]);
+    else if (issue?.brief) headline([`${holds[0]} The plan takes a short break.`,`${holds[1]} Die Planung setzt kurz aus.`],issue.text);
+    else if (issue) headline([`${holds[0]} Planning ahead is paused.`,`${holds[1]} Vorausplanen geht gerade nicht.`],
+      decision.input_issue === "room" ? [`${issue.text[0]} Meanwhile, ClimatIQ does not plan ahead.`,`${issue.text[1]} Solange plant ClimatIQ nicht voraus.`]
+        : [`${issue.text[0]} Meanwhile, ClimatIQ only goes by the room temperature.`,`${issue.text[1]} Solange regelt ClimatIQ nur nach der Raumtemperatur.`],true);
+    else {
+      const temps = plan ? plan.rows.map(r => r.temp).filter(v => v != null) : [];
+      const [min,max] = [Math.min(...temps),Math.max(...temps)];
+      const soon = better && low != null ? [30,60,120].find(m => number(forecast[m]) != null && forecast[m] < low) : null;
+      const inside = temps.length && view.band && min >= view.band[0] && max <= view.band[1];
+      const expected = !temps.length ? ["",""] : inside
+        ? ["The plan keeps the room in its comfort range for the next two hours.","Laut Plan bleibt der Raum in den nächsten zwei Stunden im Komfortbereich."]
+        : [`The plan expects ${format(min)} to ${deg(max)} in the room over the next two hours.`,`Der Plan erwartet in den nächsten zwei Stunden ${format(min)} bis ${deg(max)} im Raum.`];
+      const otherwise = soon ? [`Without a change, the forecast puts the room below ${celsius(low)} in ${soon} minutes. `,
+        `Ohne Änderung läge der Raum laut Vorhersage in ${soon} Minuten unter ${celsius(low)}. `] : ["",""];
+      const both = [otherwise[0] + expected[0],otherwise[1] + expected[1]];
+      const setpoint = number(change.setpoint_c), fan = number(change.fan);
+      if (decision.reason === "fan_trial" && decision.status === "active") headline(
+        fan != null ? ["Trying out a fan level.","Probiert eine Lüfterstufe aus."] : holds,
+        fan != null ? ["This is how ClimatIQ learns what the fan does in this room.","So lernt ClimatIQ, was der Lüfter in diesem Raum bewirkt."]
+          : ["ClimatIQ is running a fan trial on another unit. The plan pauses briefly.","ClimatIQ probiert gerade den Lüfter an einem anderen Gerät aus. Der Plan setzt kurz aus."]);
+      else if (setpoint != null) headline([`Sets the unit to ${celsius(setpoint)}.`,`Stellt das Gerät auf ${celsius(setpoint)}.`],
+        pick({more_heat:both},decision.reason,expected));
+      else if (fan != null || typeof change.quiet === "boolean") headline(
+        pick({more_heat:["Lets the fan run stronger.","Lässt den Lüfter stärker laufen."],quieter:["Makes the fan quieter.","Stellt den Lüfter leiser."]},
+          decision.reason,["Adjusts the fan.","Passt den Lüfter an."]),expected);
+      else if (step) headline(step.fan
+        ? step.up ? [`Plans a stronger fan at about ${about(step.at)}.`,`Will gegen ${about(step.at)} den Lüfter stärker stellen.`]
+          : [`Plans a quieter fan at about ${about(step.at)}.`,`Will gegen ${about(step.at)} den Lüfter leiser stellen.`]
+        : step.up ? [`Plans to heat more at about ${about(step.at)}.`,`Will gegen ${about(step.at)} stärker heizen.`]
+          : [`Plans to heat less at about ${about(step.at)}.`,`Will gegen ${about(step.at)} schwächer heizen.`],
+        step.up && !step.fan ? both : expected);
+      else headline(holds,plan ? expected : ["ClimatIQ goes by the measured room temperature.","ClimatIQ regelt nach der gemessenen Raumtemperatur."]);
+    }
+
+    const check = (kind,title,detail = "",value = "") => view.checks.push({kind,title,detail,value});
+    const comfort = pick({within:["ok",["Room in its comfort range","Raum im Komfortbereich"]],below:["warn",["Room too cool","Raum zu kühl"]],
+      above:["warn",["Room too warm","Raum zu warm"]]},sensor.state,["info",["Comfort cannot be assessed","Komfort nicht bewertbar"]]);
+    const age = a.room_sensor_quality?.status === "last_known" && number(a.room_sensor_quality.age_s);
+    check(comfort[0],say(comfort[1]),[view.band && tr(`${format(view.band[0])} to ${deg(view.band[1])}`,`${format(view.band[0])} bis ${deg(view.band[1])}`),
+      age && tr(`Reading ${format(age/60,0)} min old`,`Messwert ${format(age/60,0)} min alt`)].filter(Boolean).join(" · "),room == null ? "" : celsius(room));
+    if (issue && (issue.input || automation === "active")) check(issue.brief ? "info" : "warn",say(issue.title),
+      issue.entity ? String(nameOf(issue.entity)) : issue.input ? tr("Planning ahead is waiting","Vorausplanung wartet") : say(issue.text));
+    // Learned from past observations. It says nothing about this moment.
+    const cycling = a.short_cycling?.status;
+    if (cycling != null && cycling !== "collecting") {
+      const learned = pick({detected:[["Learned: frequent switching at some settings","Gelernt: häufiges An und Aus bei manchen Einstellungen"],
+        ["Observed on this unit in the past","Bei diesem Gerät früher beobachtet"]]},cycling,
+        [["Switching on and off","An- und Ausgehen des Geräts"],["Nothing to report at the moment","Zurzeit keine Aussage möglich"]]);
+      check("info",say(learned[0]),say(learned[1]));
+    }
+    if (a.fan_decision && device_.mode && device_.mode !== "off") {
+      const mode = String(climate.attributes?.fan_mode ?? "");
+      check("info",tr("Fan","Lüfter"),say(pick(fanReasons,a.fan_decision.reason,["ClimatIQ takes the fan into account","ClimatIQ berücksichtigt den Lüfter"])),
+        device_.fan != null ? `${format(device_.fan,0)} %` : device_.auto ? "Auto" : mode);
+    }
+    const economy = a.economic_decision;
+    if (economy) check("info",tr("Electricity price","Strompreis"),
+      ["preheating","requested_advance"].includes(economy.relay) ? tr("Heating a little earlier because of the price","Heizt wegen des Preises etwas früher")
+        : say(pick(priceReasons,economy.reason,["No price comparison available","Kein Preisvergleich verfügbar"]))
+          + (economy.control_enabled === true ? "" : tr(" · for information only"," · nur zur Information")));
+    const echo = a.last_readback;
+    if (native && echo) {
+      const at = Date.parse(echo.at), off = echo.requested_mode === "off";
+      const result = pick({confirmed:["ok",off ? ["Unit confirmed switching off","Gerät hat das Ausschalten bestätigt"] : ["Unit confirmed the setpoint","Gerät hat Sollwert bestätigt"]],
+        timeout:["warn",["Unit did not confirm the last command","Gerät hat den letzten Befehl nicht bestätigt"]],
+        changed:["warn",["Unit reported a different setting","Gerät meldete eine andere Einstellung"]]},
+        echo.result,["info",["Last reply from the unit unclear","Letzte Rückmeldung des Geräts unklar"]]);
+      const value = echo.result === "changed" ? echo.observed_c : echo.requested_c;
+      check(result[0],say(result[1]),Number.isFinite(at) ? moment(at) : "",off || number(value) == null ? "" : celsius(value));
+    }
+    if (issue && automation === "active") check("ok",tr("Not paused by a manual change","Keine Pause durch Handbedienung"));
+
+    const difference = v => `${format(unit === "°F" ? v*1.8 : v,2)} ${unit}`;
+    view.accuracy = judged ? [tr(`One hour ahead, the forecast for this room was off by ${difference(mae)} on average. Assuming “stays as it is” was off by ${difference(base)}. Based on ${format(samples,0)} comparisons.`,
+        `Eine Stunde im Voraus lag die Vorhersage für diesen Raum im Mittel ${difference(mae)} daneben. Die Annahme „bleibt wie jetzt“ lag ${difference(base)} daneben. Grundlage: ${format(samples,0)} Vergleiche.`),
+      better ? "" : tr("So the forecast is currently no better than assuming no change.","Die Vorhersage ist also derzeit nicht besser als die Annahme, dass sich nichts ändert.")]
+      : [tr(`Not known yet: ${format(samples,0)} of at least 12 comparisons with measurements.`,`Das steht noch nicht fest: bisher ${format(samples,0)} von mindestens 12 Vergleichen mit Messwerten.`)];
+    if (plan) view.accuracy.push(tr("The plan in the chart uses a separate model. These figures do not apply to it.","Der Plan im Diagramm nutzt ein eigenes Modell. Für ihn gelten diese Zahlen nicht."));
+    return view;
+  }
+
+  class WhyCard extends HTMLElement {
+    constructor() {
+      super();
+      this.root = this.attachShadow({mode:"open"});
+      this.root.innerHTML = `<style>${whyStyles}</style><ha-card>
+        <div class="top"><span id="name"></span><span id="time"></span></div>
+        <div class="columns"><div>
+          <h2 id="say" aria-live="polite"></h2><div id="why"></div>
+          <div id="chart" hidden><h3 id="chartTitle"></h3><div id="plot"></div><small id="caption"></small></div>
+        </div><div id="facts"><h3 id="checksTitle"></h3><ul id="checks"></ul>
+          <details><summary id="accuracyTitle"></summary><p id="accuracy"></p></details>
+        </div></div></ha-card>`;
+      this.resize = new ResizeObserver(() => this.draw());
+      this.html = {};
+    }
+    static getConfigElement() { return document.createElement("climatiq-why-card-editor"); }
+    static getStubConfig(hass) {
+      const sensor = Object.values(hass?.states || {}).find(s => s.attributes?.climatiq_system && s.attributes.climate_entity);
+      return {entity:sensor?.entity_id || "sensor.climatiq"};
+    }
+    getCardSize() { return 8; }
+    getGridOptions() { return {columns:12, rows:"auto", min_columns:6}; }
+    setConfig(config) {
+      if (typeof config?.entity !== "string" || !/^sensor\.[a-z0-9_]+$/.test(config.entity)) throw Error("ClimatIQ: entity must be sensor.xxx");
+      this.config = {...config};
+      this.update();
+    }
+    connectedCallback() {
+      this.resize.observe(this.root.querySelector("#plot"));
+      this.timer = setInterval(() => this.update(), 30000);
+      this.update();
+    }
+    disconnectedCallback() { this.resize.disconnect(); clearInterval(this.timer); }
+    set hass(hass) {
+      const old = this._hass;
+      const unchanged = old && old.themes?.darkMode === hass.themes?.darkMode &&
+        old.config === hass.config && old.locale === hass.locale && old.language === hass.language;
+      this._hass = hass;
+      if (unchanged && this.watch?.every(([id, s]) => hass.states[id] === s)) return;
+      this.update();
+    }
+    // Untouched nodes keep focus and open details, and are not announced again.
+    put(id,html) {
+      if (this.html[id] === html) return;
+      this.html[id] = html;
+      this.root.querySelector(`#${id}`).innerHTML = html;
+    }
+    update() {
+      if (!this.config || !this._hass || !this.isConnected) return;
+      const hass = this._hass, {tr} = presentation(hass), a = hass.states[this.config.entity]?.attributes;
+      this.style.colorScheme = hass.themes?.darkMode ? "dark" : "light";
+      this.lang = tr("en","de");
+      this.watch = [this.config.entity,a?.climate_entity,a?.mpc_decision?.input_entity].filter(Boolean).map(id => [id,hass.states[id]]);
+      const view = this.view = explain(hass,this.config.entity,Date.now());
+      for (const id of ["name","time","say"]) this.put(id,escape(view[id]));
+      this.put("why",view.why && `<p${view.alert ? ` class="alert">${icon("warn")}<span>${escape(view.why)}</span>` : `>${escape(view.why)}`}</p>`);
+      this.root.querySelector("#facts").hidden = !view.checks.length;
+      this.put("checksTitle",tr("What matters right now","Was gerade zählt"));
+      const status = {ok:tr("OK","In Ordnung"),warn:tr("Attention","Achtung"),info:""};
+      this.put("checks",view.checks.map(c => `<li>${icon(c.kind).replace('aria-hidden="true"',status[c.kind] ? `role="img" aria-label="${status[c.kind]}"` : 'aria-hidden="true"')}
+        <span><b>${escape(c.title)}</b>${c.detail ? `<small>${escape(c.detail)}</small>` : ""}</span><span>${escape(c.value)}</span></li>`).join(""));
+      this.put("accuracyTitle",tr("How good is the forecast?","Wie gut ist die Vorhersage?"));
+      this.put("accuracy",escape(view.accuracy.filter(Boolean).join(" ")));
+      this.root.querySelector("#chart").hidden = !view.points.length;
+      this.put("chartTitle",tr("Expected room temperature","Erwartete Raumtemperatur"));
+      this.put("caption",escape(view.caption || ""));
+      this.draw();
+    }
+    draw() {
+      const w = Math.round(this.root.querySelector("#plot").getBoundingClientRect().width);
+      if (!w || !this.view?.points.length) return;
+      const {points,band,step} = this.view, {tr,format} = presentation(this._hass);
+      const unit = this._hass.config?.unit_system?.temperature === "°F" ? "°F" : "°C";
+      const h = 178, left = 34, right = w - 14, top = 26, bottom = h - 26;
+      const values = [...points.map(p => p[1]),...(band || [])];
+      const low = Math.min(...values) - .4, high = Math.max(...values) + .4;
+      const x = m => left + Math.max(0,Math.min(120,m))/120*(right-left), y = v => top + (high-v)/(high-low)*(bottom-top);
+      const text = (px,py,value,anchor = "start",cls = "") => `<text x="${px.toFixed(1)}" y="${py.toFixed(1)}" text-anchor="${anchor}" class="${cls}">${escape(value)}</text>`;
+      const range = band ? tr(`Comfort range ${format(band[0])} to ${format(band[1])} ${unit}.`,`Komfortbereich ${format(band[0])} bis ${format(band[1])} ${unit}.`) : "";
+      const label = tr(`Now ${format(points[0][1])} ${unit}, expected at the end ${format(points.at(-1)[1])} ${unit}. `,`Jetzt ${format(points[0][1])} ${unit}, am Ende erwartet ${format(points.at(-1)[1])} ${unit}. `) + range;
+      const mark = step && x(step.x), edge = 45;
+      this.put("plot",`<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="${escape(label)}">
+        ${band ? `<rect x="${left}" y="${y(band[1])}" width="${right-left}" height="${y(band[0])-y(band[1])}" rx="4" fill="var(--curve)" opacity=".12"/>` : ""}
+        ${step ? `<line x1="${mark}" x2="${mark}" y1="${top-6}" y2="${bottom}" stroke="var(--heat)" stroke-width="1.5"/>` : ""}
+        <path d="${points.map(([m,v],i) => `${i ? "L" : "M"}${x(m).toFixed(1)} ${y(v).toFixed(1)}`).join("")}" fill="none" stroke="var(--curve)" stroke-width="2.5" stroke-dasharray="2 6" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="${x(0)}" cy="${y(points[0][1])}" r="5" fill="var(--curve)" stroke="var(--paper)" stroke-width="2"/>
+        ${band ? text(right-8,y(band[0])-7,tr("Comfort range","Komfortbereich"),"end") + band.map(v => text(left-8,y(v)+4,format(v),"end")).join("") : ""}
+        ${step ? text(Math.max(left+edge,Math.min(right-edge,mark)),14,step.label,"middle","v") : ""}
+        ${text(x(0)+8,y(points[0][1])-10,`${format(points[0][1])} ${unit}`,"start","v")}
+        ${text(left,h-6,tr("now","jetzt"))}${text(x(60),h-6,tr("in 1 h","in 1 h"),"middle")}${text(right,h-6,tr("in 2 h","in 2 h"),"end")}</svg>`);
+    }
+  }
+  if (!customElements.get("climatiq-why-card")) customElements.define("climatiq-why-card", WhyCard);
+  window.customCards = window.customCards || [];
+  if (!window.customCards.some(card => card.type === "climatiq-why-card"))
+    window.customCards.push({type:"climatiq-why-card",name:"ClimatIQ · Warum?",description:"Why ClimatIQ does what it does in a room / Warum ClimatIQ in einem Raum so handelt",preview:true});
 })();
