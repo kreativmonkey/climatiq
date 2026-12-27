@@ -448,7 +448,8 @@ async def test_heating_response_veto_lasts_until_new_temperature(
         CLIMATE, "heat", {**ATTRS, "temperature": 23, "current_temperature": 22}
     )
     with patch(
-        "custom_components.climatiq.coordinator._shared_device", return_value="shared"
+        "custom_components.climatiq.ha_host.HomeAssistantHost.shared_device",
+        return_value="shared",
     ):
         await refresh(hass, entry)
         for tick in range(1, 9):
@@ -600,7 +601,8 @@ async def test_heater_rise_veto_with_sparse_updates(hass, plant, freezer, scenar
     attrs = {**ATTRS, "temperature": 23, "current_temperature": 22}
     hass.states.async_set(CLIMATE, "heat", attrs)
     with patch(
-        "custom_components.climatiq.coordinator._shared_device", return_value="shared"
+        "custom_components.climatiq.ha_host.HomeAssistantHost.shared_device",
+        return_value="shared",
     ):
         await refresh(hass, entry)
         if scenario == "rise_before_room":

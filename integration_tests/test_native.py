@@ -1087,7 +1087,11 @@ async def test_learned_limits_drive_real_planner_without_changing_configuration(
     from custom_components.climatiq.actions import history
 
     entry, writes, requests = plant
+    # Preferences apply per three local hours. Stay clear of the boundary.
     now = dt_util.now()
+    if (now + timedelta(minutes=5)).hour // 3 != now.hour // 3:
+        freezer.tick(timedelta(minutes=5))
+        now = dt_util.now()
     records = [
         {
             "id": str(day),

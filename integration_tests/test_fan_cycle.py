@@ -85,7 +85,7 @@ async def test_measured_trial_and_restore(hass, fan_plant, freezer, outcome):
 
     with (
         patch(
-            "custom_components.climatiq.coordinator._thermal_reading",
+            "custom_components.climatiq.cycle._thermal_reading",
             side_effect=input_value,
         ),
         patch.object(coordinator, "_judge_power", side_effect=judged_meter),
@@ -257,7 +257,7 @@ async def test_negative_assist_without_meter_or_weather(
         return {"temperature": outdoor, "power": watts}.get(kind)
 
     with patch(
-        "custom_components.climatiq.coordinator._thermal_reading", side_effect=reading
+        "custom_components.climatiq.cycle._thermal_reading", side_effect=reading
     ):
         await stalled(hass, fan_plant, freezer)
     assert writes == ([] if blocked else [UP])

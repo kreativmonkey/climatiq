@@ -111,7 +111,7 @@ async def test_forecast_registered_with_mpc_and_coordinator_updates(
     with (
         patch.object(ClimatIQCoordinator, "mpc_forecast", {}, create=True),
         patch(
-            "custom_components.climatiq.coordinator.assess",
+            "custom_components.climatiq.ha_host.assess",
             return_value=(["within"], None),
         ),
     ):

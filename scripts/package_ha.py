@@ -76,6 +76,8 @@ INTEGRATION = (
     "api.py",
     "config_flow.py",
     "coordinator.py",
+    "cycle.py",
+    "units.py",
     "sensor.py",
     "manifest.json",
     "strings.json",

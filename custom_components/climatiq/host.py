@@ -15,6 +15,10 @@ class BackendError(Exception):
     """The planner is unreachable or does not speak ClimatIQ v1."""
 
 
+class PollError(Exception):
+    """A polling cycle ended without a result."""
+
+
 class CommandError(Exception):
     """The platform rejected a device command."""
 
@@ -77,6 +81,29 @@ class Host(Protocol):
     @property
     def celsius(self) -> bool:
         """Whether temperatures are in degrees Celsius."""
+
+    @property
+    def temperature_unit(self) -> str:
+        """Unit of climate temperatures, °C or °F."""
+
+    @property
+    def starting(self) -> bool:
+        """Whether the platform is starting, so first values may be restored."""
+
+    def assess(self, payload: dict) -> Awaitable[tuple]:
+        """Comfort per unit and defrost rate. Raises BackendError."""
+
+    def preview(self, payload: dict) -> Awaitable[list]:
+        """Heating proposals without control. Raises BackendError."""
+
+    def report_history(self, entities: Iterable[str], *, hours: int) -> Awaitable:
+        """Recorded (timestamp, state) pairs by entity, oldest first."""
+
+    def shared_device(self, first: str | None, second: str | None) -> str | None:
+        """Identity of the device that both sensors belong to, if any."""
+
+    def sensor_silent(self, issue_id: str, sensor: str, silent: bool) -> None:
+        """Tell the user about a room sensor that stopped reporting, or clear it."""
 
     def states(self, domain: str) -> Iterable[Any]:
         """Latest reports of all entities in a domain."""

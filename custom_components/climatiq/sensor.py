@@ -18,7 +18,7 @@ from . import DOMAIN, quiet
 from .actions import history
 from .comfort import load_records, suggestion
 from .comfort_metrics import ComfortMetrics
-from .coordinator import VENTILATION_INPUTS
+from .cycle import VENTILATION_INPUTS
 from .core.response_score import CATEGORIES
 from .performance import PlantMetric, plant_metrics
 

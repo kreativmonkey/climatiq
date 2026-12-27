@@ -48,7 +48,7 @@ def metrics(hass, entry):
 async def setup(hass, entry):
     entry.add_to_hass(hass)
     with patch(
-        "custom_components.climatiq.coordinator.assess",
+        "custom_components.climatiq.ha_host.assess",
         return_value=(["within", "within"], None),
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
@@ -140,7 +140,7 @@ async def test_two_independent_plants_and_live_power(
         },
     )
     with patch(
-        "custom_components.climatiq.coordinator.assess",
+        "custom_components.climatiq.ha_host.assess",
         return_value=(["within", "within"], None),
     ):
         assert await hass.config_entries.async_reload(one.entry_id)
@@ -283,7 +283,7 @@ async def test_activity_source_priority_and_snapshot_isolation(
     coordinator = one.runtime_data
     with (
         patch(
-            "custom_components.climatiq.coordinator.assess",
+            "custom_components.climatiq.ha_host.assess",
             return_value=(["within", "within"], 0.26),
         ) as assess,
         patch.object(
