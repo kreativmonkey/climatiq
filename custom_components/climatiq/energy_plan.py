@@ -9,9 +9,8 @@ import asyncio
 import math
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 
-from homeassistant.exceptions import HomeAssistantError
+from .host import CommandError
 
 UTC = timezone.utc
 
@@ -47,10 +46,10 @@ def _iso(stamp):
 
 
 class EnergyPlanner:
-    """Read HA state and the weather forecast service; cache per instance."""
+    """Read states and the weather forecast; cache per instance."""
 
-    def __init__(self, hass):
-        self.hass = hass
+    def __init__(self, host):
+        self.host = host
         self._weather = None
         self._lock = asyncio.Lock()
 
@@ -64,17 +63,10 @@ class EnergyPlanner:
                     return rows
             try:
                 async with asyncio.timeout(10):
-                    response = await self.hass.services.async_call(
-                        "weather",
-                        "get_forecasts",
-                        {"entity_id": entity, "type": "hourly"},
-                        blocking=True,
-                        return_response=True,
-                    )
-                rows = response.get(entity, {}).get("forecast", [])
+                    rows = await self.host.hourly_weather(entity)
                 rows = rows if _rows(rows) else []
             except (
-                HomeAssistantError,
+                CommandError,
                 TypeError,
                 AttributeError,
                 ValueError,
@@ -102,7 +94,7 @@ class EnergyPlanner:
 
         def state(key):
             entity = config.get(key)
-            item = self.hass.states.get(entity) if isinstance(entity, str) else None
+            item = self.host.state(entity) if isinstance(entity, str) else None
             good = item is not None and item.state not in ("unknown", "unavailable")
             ttl = {
                 "weather_entity": 180,
@@ -156,7 +148,7 @@ class EnergyPlanner:
             prices = None
         if prices:
             attrs = prices.attributes
-            local = now.astimezone(ZoneInfo(self.hass.config.time_zone))
+            local = now.astimezone(self.host.zone)
             for offset, key in enumerate(("today", "tomorrow")):
                 rows = attrs.get(key)
                 if not _rows(rows) or not rows:

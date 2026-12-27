@@ -4,15 +4,12 @@ import asyncio
 from collections import deque
 import logging
 import math
-from pathlib import Path
-
-from homeassistant.util import dt as dt_util
 
 from . import cadence
 from .core.short_cycle import CycleObserver
 from .readings import _read_seed
 from .thermal import MAX_TRAIN
-from .thermal_store import dump_model, fingerprint, restore_model, store
+from .thermal_store import dump_model, fingerprint, restore_model
 
 _LOGGER = logging.getLogger(__name__)
 WEEK = 7 * 86400
@@ -105,8 +102,8 @@ def _references(curve):
 
 
 class Learning:
-    def __init__(self, hass, entry, models):
-        self.hass = hass
+    def __init__(self, host, entry, models):
+        self.host = host
         self.entry = entry
         self.models = models
         self.units = {unit["climate"]: unit for unit in entry.data["units"]}
@@ -120,8 +117,8 @@ class Learning:
         self.last_save = None
         self.lock = asyncio.Lock()
         self.writable = False
-        self.storage = store(hass, entry.entry_id)
-        self.seed = Path(hass.config.path("climatiq_import", entry.entry_id + ".json"))
+        self.storage = host.storage("thermal")
+        self.seed = host.seed_path(".json")
 
     def _restore(self, snapshot, now, first):
         if (
@@ -176,13 +173,13 @@ class Learning:
             snapshot = await self.storage.async_load()
             first = snapshot is None
             if first:
-                snapshot = await self.hass.async_add_executor_job(_read_seed, self.seed)
+                snapshot = await self.host.run(_read_seed, self.seed)
             if snapshot is not None:
-                valid = await self.hass.async_add_executor_job(
-                    self._restore, snapshot, dt_util.utcnow().timestamp(), first
+                valid = await self.host.run(
+                    self._restore, snapshot, self.host.now().timestamp(), first
                 )
                 if not valid:
-                    backup = store(self.hass, self.entry.entry_id, rejected=True)
+                    backup = self.host.storage("thermal.rejected")
                     await backup.async_save(snapshot)
                     self.sources.update(
                         dict.fromkeys(self.units, "checkpoint_mismatch")
@@ -251,7 +248,7 @@ class Learning:
         if not self.writable:
             return
         async with self.lock:
-            now = dt_util.utcnow().timestamp()
+            now = self.host.now().timestamp()
             if (
                 not force
                 and self.last_save is not None
@@ -259,7 +256,7 @@ class Learning:
             ):
                 return
             try:
-                snapshot = await self.hass.async_add_executor_job(self._snapshot)
+                snapshot = await self.host.run(self._snapshot)
                 if snapshot["rooms"] or "short_cycles" in snapshot:
                     await self.storage.async_save(snapshot)
                 self.failed = False

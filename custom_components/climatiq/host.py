@@ -59,6 +59,9 @@ class Host(Protocol):
     def command(self, domain: str, service: str, data: dict) -> Awaitable[None]:
         """Send one device command and wait for it. Raises CommandError."""
 
+    def hourly_weather(self, entity: str) -> Awaitable[list]:
+        """Hourly forecast rows of a weather entity. Raises CommandError."""
+
     def supports_report_interval(self) -> Awaitable[bool]:
         """Whether the planner accepts learned report intervals."""
 

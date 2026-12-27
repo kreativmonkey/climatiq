@@ -1,28 +1,17 @@
-"""Home Assistant adapter for the portable building and return planner."""
+"""Adapter for the portable building and return planner."""
 
 import asyncio
 from copy import deepcopy
 import logging
-from pathlib import Path
 
-from homeassistant.helpers.storage import Store
-
-from . import DOMAIN, trip
 from .core import recovery_score
 from .core.controller import evaluate
 from .economic_slots import slots
 from .fan_levels import _percent
 from .readings import _read_seed
-from .ha_host import HomeAssistantHost
 from .native import _permit_starts, _eligible
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def building_store(hass, entry_id):
-    return Store(
-        hass, 1, f"{DOMAIN}.{entry_id}.building", private=True, atomic_writes=True
-    )
 
 
 def _calculate(state, frame, settings, energy, config, now):
@@ -43,10 +32,10 @@ def _measured(state):
 class Habitat:
     """Learn by thermometer identity. Never persist an operating mode in the model."""
 
-    def __init__(self, hass, entry):
-        self.hass = hass
+    def __init__(self, host, entry):
+        self.host = host
         self.entry = entry
-        self.store = building_store(hass, entry.entry_id)
+        self.store = host.storage("building")
         self.lock = asyncio.Lock()
         self.state = {}
         self.recovery = {}
@@ -58,12 +47,9 @@ class Habitat:
         try:
             saved = await self.store.async_load()
             if saved is None:
-                path = Path(
-                    self.hass.config.path(
-                        "climatiq_import", self.entry.entry_id + ".building.json"
-                    )
+                saved = await self.host.run(
+                    _read_seed, self.host.seed_path(".building.json")
                 )
-                saved = await self.hass.async_add_executor_job(_read_seed, path)
                 if saved and saved.get("sources") != self.sources():
                     raise ValueError("Building seed does not match this installation")
             if saved:
@@ -122,17 +108,18 @@ class Habitat:
         if not self.loaded:
             return [{"building_status": "storage_error"} for _ in rooms]
         config = self.entry.data
-        settings = trip.settings(self.hass, self.entry.entry_id)
+        settings = self.host.trip_settings()
         units = []
         defrost = config.get("defrost_active")
-        inhibited = bool(defrost and self.hass.states.is_state(defrost, "on"))
+        state = self.host.state(defrost) if defrost else None
+        inhibited = state is not None and state.state == "on"
         candidates = [p.copy() for p in profiles]
-        _permit_starts(HomeAssistantHost(self.hass, self.entry), config, candidates)
+        _permit_starts(self.host, config, candidates)
         for unit, room, profile in zip(config["units"], rooms, candidates, strict=True):
             entity = unit["climate"]
             sensor = unit["temperature"] or entity
-            probe = self.hass.states.get(sensor)
-            device = self.hass.states.get(entity)
+            probe = self.host.state(sensor)
+            device = self.host.state(entity)
             valid = _measured(probe) and entity not in suspect
             measured = _measured(device) and not inhibited
             units.append(
@@ -168,7 +155,7 @@ class Habitat:
             **(air or {}),
         }
         async with self.lock:
-            result = await self.hass.async_add_executor_job(
+            result = await self.host.run(
                 _calculate, self.state, frame, settings, energy, config, now
             )
             try:

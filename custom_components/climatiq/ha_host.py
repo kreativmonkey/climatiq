@@ -1,6 +1,7 @@
 """Home Assistant implementation of the host port."""
 
 from pathlib import Path
+import re
 
 from homeassistant.const import UnitOfTemperature
 from homeassistant.core import callback
@@ -19,6 +20,23 @@ from .trip import settings as trip_settings
 def entry_store(hass, entry_id, name):
     return Store(
         hass, 1, f"{DOMAIN}.{entry_id}.{name}", private=True, atomic_writes=True
+    )
+
+
+def thermal_store(hass, entry_id, *, rejected=False):
+    """Thermal history is large, so it is serialized off the event loop."""
+    if (
+        type(entry_id) is not str
+        or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", entry_id) is None
+    ):
+        raise ValueError("Invalid entry ID")
+    return Store(
+        hass,
+        1,
+        f"{DOMAIN}.{entry_id}.thermal" + (".rejected" if rejected else ""),
+        private=True,
+        atomic_writes=True,
+        serialize_in_event_loop=False,
     )
 
 
@@ -47,6 +65,10 @@ class HomeAssistantHost:
         return self.hass.states.get(entity)
 
     def storage(self, name):
+        if name in ("thermal", "thermal.rejected"):
+            return thermal_store(
+                self.hass, self.entry.entry_id, rejected=name != "thermal"
+            )
         return entry_store(self.hass, self.entry.entry_id, name)
 
     def seed_path(self, suffix):
@@ -77,6 +99,19 @@ class HomeAssistantHost:
             await self.hass.services.async_call(domain, service, data, blocking=True)
         except HomeAssistantError as exc:
             raise CommandError from exc
+
+    async def hourly_weather(self, entity):
+        try:
+            response = await self.hass.services.async_call(
+                "weather",
+                "get_forecasts",
+                {"entity_id": entity, "type": "hourly"},
+                blocking=True,
+                return_response=True,
+            )
+        except HomeAssistantError as exc:
+            raise CommandError from exc
+        return response.get(entity, {}).get("forecast", [])
 
     async def supports_report_interval(self):
         return await supports_report_interval(self.hass, self.entry.data["url"])

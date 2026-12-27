@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from custom_components.climatiq.ha_host import HomeAssistantHost
 from custom_components.climatiq.economic_slots import slots
 from custom_components.climatiq.energy_plan import EnergyPlanner
 
@@ -189,13 +190,20 @@ async def test_real_planner_contract_units(hass):
     hass.states.get("sensor.price").last_reported = NOW
     hass.states.async_set("sensor.surplus", "1500", {"unit_of_measurement": "W"})
     hass.states.get("sensor.surplus").last_reported = NOW
-    data = await EnergyPlanner(hass).async_plan(CONFIG, NOW)
+    data = await EnergyPlanner(HomeAssistantHost(hass, None)).async_plan(CONFIG, NOW)
     result = slots(data, CONFIG, NOW)
     assert len(result) == 4
     assert result[0] == {"price": -0.2, "outdoor_c": None, "solar_kw": 1.5}
     hass.states.async_set("sensor.price", "0", {"unit_of_measurement": "ct/kWh"})
     hass.states.get("sensor.price").last_reported = NOW
-    assert slots(await EnergyPlanner(hass).async_plan(CONFIG, NOW), CONFIG, NOW) == []
+    assert (
+        slots(
+            await EnergyPlanner(HomeAssistantHost(hass, None)).async_plan(CONFIG, NOW),
+            CONFIG,
+            NOW,
+        )
+        == []
+    )
 
 
 @pytest.mark.parametrize("microseconds", [1, 123000, 999999])

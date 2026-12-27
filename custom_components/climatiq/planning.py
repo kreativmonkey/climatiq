@@ -52,8 +52,8 @@ def summarize(plan):
 
 
 class Planning:
-    def __init__(self, hass, entry):
-        self.planner = EnergyPlanner(hass)
+    def __init__(self, host, entry):
+        self.planner = EnergyPlanner(host)
         self.entry = entry
         self.summary = {}
         self.plan = None
