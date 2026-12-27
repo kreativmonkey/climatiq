@@ -6,10 +6,11 @@ import math
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
+from .readings import BUCKET_HOURS
+
 THERMAL = {"too_cold": 1, "comfortable": 0, "too_warm": -1}
 REQUIRED_DAYS = 3
 LOOKBACK_DAYS = 60
-BUCKET_HOURS = 3
 MIN_C = 16.0
 MAX_C = 28.0
 MAX_SHIFT_C = 0.5

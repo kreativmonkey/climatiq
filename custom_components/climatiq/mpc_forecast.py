@@ -6,8 +6,6 @@ import logging
 import math
 from statistics import median
 
-from homeassistant.util import dt as dt_util
-
 QUARTER = 900
 HORIZON = 48 * 4
 HISTORY_SECONDS = 14 * 86400
@@ -133,12 +131,12 @@ def merge_quarters(history, buckets):
     return len(quarters) - before
 
 
-def _local_quarter(stamp):
-    local = datetime.fromtimestamp(stamp, dt_util.DEFAULT_TIME_ZONE)
+def _local_quarter(stamp, zone):
+    local = datetime.fromtimestamp(stamp, zone)
     return local.date(), local.hour * 4 + local.minute // 15
 
 
-def _profile(state, start):
+def _profile(state, start, zone):
     daily = defaultdict(dict)
     for key, (watt_seconds, seconds) in state.get("quarters", {}).items():
         stamp = int(key)
@@ -148,7 +146,7 @@ def _profile(state, start):
         ):
             watts = watt_seconds / seconds
             if _watts(watts):
-                day, quarter = _local_quarter(stamp)
+                day, quarter = _local_quarter(stamp, zone)
                 # During the autumn clock change both occurrences count as one day.
                 daily[quarter].setdefault(day, []).append(watts)
     profile = {}
@@ -168,7 +166,7 @@ def _profile(state, start):
     return profile
 
 
-def forecast(state, frame, plan, slots):
+def forecast(state, frame, plan, slots, zone=UTC):
     """Publish mean W for the remaining current quarter and each following full quarter."""
     # Validate before integration as well as profile lookup. The next meter
     # sample may still belong to a damaged bucket restored from storage.
@@ -211,7 +209,7 @@ def forecast(state, frame, plan, slots):
     if not _timestamp(now) or now < state["sample"][0]:
         return {}
     start = int(now // QUARTER) * QUARTER
-    profile = _profile(state, start)
+    profile = _profile(state, start, zone)
     planned = plan.get("power_w") or []
     # MPC intervals start at observation time. The consumer's intervals start
     # on the wall clock, so a single quarter can overlap two MPC intervals.
@@ -219,7 +217,7 @@ def forecast(state, frame, plan, slots):
     for i in range(HORIZON):
         quarter = start + i * QUARTER
         left, right = max(quarter, now), quarter + QUARTER
-        day, local_quarter = _local_quarter(quarter)
+        day, local_quarter = _local_quarter(quarter, zone)
         historical = profile.get((day.weekday() >= 5, local_quarter))
         elapsed = left
         watt_seconds = 0

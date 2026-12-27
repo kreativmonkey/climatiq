@@ -1,8 +1,9 @@
-"""Per-head quiet capabilities. Only explicit, reversible transitions are offered."""
+"""Per-head quiet capabilities. Only explicit, reversible transitions are offered.
+
+`state` looks up the latest report of an entity by its ID.
+"""
 
 import re
-
-from homeassistant.helpers import entity_registry as er
 
 from .fan_levels import _percent, lowest_level
 
@@ -32,26 +33,23 @@ def _normal_preset(device, label):
     )
 
 
-def valid(hass, climate, control):
+def valid(state, climate, control):
     kind = control["kind"]
     if kind == "switch":
         entity = control.get("entity")
-        return bool(
-            entity and entity.partition(".")[0] in DOMAINS and hass.states.get(entity)
-        )
+        return bool(entity and entity.partition(".")[0] in DOMAINS and state(entity))
     label = control.get("label")
     return (
         kind in ATTR
-        and label in labels(hass.states.get(climate), kind)
+        and label in labels(state(climate), kind)
         and (kind != "fan_mode" or _percent(label) is None)
-        and (
-            kind != "preset"
-            or _normal_preset(hass.states.get(climate), label) is not None
-        )
+        and (kind != "preset" or _normal_preset(state(climate), label) is not None)
     )
 
 
 def suggest(hass, climate):
+    from homeassistant.helpers import entity_registry as er
+
     device = hass.states.get(climate)
     if not device:
         return {}
@@ -106,32 +104,32 @@ def suggest(hass, climate):
     for kind in ATTR:
         for label in labels(device, kind):
             control = {"kind": kind, "label": label}
-            if matches(label) and valid(hass, climate, control):
+            if matches(label) and valid(hass.states.get, climate, control):
                 return control
     return {}
 
 
-def read(hass, unit, device=None, switch=None):
+def read(state, unit, device=None, switch=None):
     control = unit.get("quiet_control", {})
     kind = control.get("kind")
     if kind not in (*ATTR, "switch"):
         return None
-    state = (
-        (switch or hass.states.get(control["entity"]))
+    report = (
+        (switch or state(control["entity"]))
         if kind == "switch"
-        else device or hass.states.get(unit["climate"])
+        else device or state(unit["climate"])
     )
     if (
-        not state
-        or state.state in ("unknown", "unavailable")
-        or state.attributes.get("assumed_state")
-        or state.attributes.get("restored")
+        not report
+        or report.state in ("unknown", "unavailable")
+        or report.attributes.get("assumed_state")
+        or report.attributes.get("restored")
     ):
         return None
     if kind == "switch":
-        return {"on": True, "off": False}.get(state.state)
-    current = state.attributes.get(ATTR[kind])
-    modes = labels(state, kind)
+        return {"on": True, "off": False}.get(report.state)
+    current = report.attributes.get(ATTR[kind])
+    modes = labels(report, kind)
     if current in modes and control["label"] in modes:
         return current == control["label"]
     return None
@@ -154,16 +152,16 @@ def fan_label(device, unit, config):
     return current
 
 
-def service(hass, unit, config, on):
+def service(state, unit, config, on):
     """Return a service descriptor only for a known adjacent step."""
     control = unit.get("quiet_control", {})
     entity = unit["climate"]
-    device = hass.states.get(entity)
-    active = read(hass, unit)
+    device = state(entity)
+    active = read(state, unit)
     if not device or device.state != "heat" or active is None or active == on:
         return None
     kind = control["kind"]
-    if not valid(hass, entity, control):
+    if not valid(state, entity, control):
         return None
     if kind == "switch":
         switch = control["entity"]

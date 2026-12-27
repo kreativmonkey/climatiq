@@ -36,7 +36,6 @@ def test_missing_meter_is_unknown_and_old_observations_cannot_rewind(bad):
     assert state["sample"][0] == 12000
 
 
-@patch("homeassistant.util.dt.DEFAULT_TIME_ZONE", ZoneInfo("Europe/Berlin"))
 def test_profile_uses_elapsed_meter_power_and_combines_with_plan():
     # Local 08:15 is an hour later in UTC after the clocks change in Berlin.
     berlin = ZoneInfo("Europe/Berlin")
@@ -46,7 +45,7 @@ def test_profile_uses_elapsed_meter_power_and_combines_with_plan():
         for offset, watts in ((0, 1000), (225, 100), (525, 100), (900, 0)):
             observe_power(history, frame(at + offset, watts))
     now = datetime(2026, 10, 26, 8, 5, tzinfo=berlin).timestamp()
-    result = forecast(history, frame(now, 600), {"power_w": [400]}, [])
+    result = forecast(history, frame(now, 600), {"power_w": [400]}, [], berlin)
     profile_w = (1000 * 225 + 100 * 675) / 900
     assert result["power_w"][:3] == [
         400,
@@ -57,7 +56,7 @@ def test_profile_uses_elapsed_meter_power_and_combines_with_plan():
     assert result["power_w"][97] == profile_w
     assert result["sources"][97] == "profile"
     no_meter = {"ts": now + 600, "power_w": None, "power_fresh": False}
-    profile_only = forecast(history, no_meter, {}, [])
+    profile_only = forecast(history, no_meter, {}, [], berlin)
     assert profile_only["power_w"][0] == profile_w
     assert profile_only["sources"][0] == "profile"
 

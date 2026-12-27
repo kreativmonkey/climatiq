@@ -2,7 +2,6 @@
 
 import asyncio
 from collections import deque
-import json
 import logging
 import math
 from pathlib import Path
@@ -11,6 +10,7 @@ from homeassistant.util import dt as dt_util
 
 from . import cadence
 from .core.short_cycle import CycleObserver
+from .readings import _read_seed
 from .thermal import MAX_TRAIN
 from .thermal_store import dump_model, fingerprint, restore_model, store
 
@@ -102,14 +102,6 @@ def _references(curve):
                 item[key] = row[key]
         output.append(item)
     return output
-
-
-def _read_seed(path):
-    if not path.is_file():
-        return None
-    if path.stat().st_size > 32 * 1024 * 1024:
-        raise ValueError("Oversized history file")
-    return json.loads(path.read_bytes())
 
 
 class Learning:

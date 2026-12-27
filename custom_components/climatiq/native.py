@@ -26,6 +26,7 @@ from .core.selection import needs_recovery
 from .selection_repairs import update_selection_issues
 from . import cadence
 from .quality import LAST_KNOWN_MAX_AGE_S
+from .ha_host import HomeAssistantHost
 from .mpc import PredictiveControl
 from .trip import settings as trip_settings
 
@@ -652,8 +653,11 @@ class NativeControl:
         # A new controller instance has no continuous proof of ownership.
         self.selection = DeviceSelection(self)
         self.fan = FanControl(self)
+        self.host = HomeAssistantHost(hass, entry)
         self.mpc = (
-            PredictiveControl(self) if entry.data.get("mpc_control") is True else None
+            PredictiveControl(self, self.host)
+            if entry.data.get("mpc_control") is True
+            else None
         )
         self.economics = []
         self.economic_status = {}
@@ -866,7 +870,7 @@ class NativeControl:
         ):
             return False
         unit = self.units[self.devices.index(entity)]
-        active = quiet.read(self.hass, unit, device, switch)
+        active = quiet.read(self.hass.states.get, unit, device, switch)
         previous = self.data.get("quiet_observed", {}).get(entity, {})
         changed_quiet = False
         if active is not None:

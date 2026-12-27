@@ -10,6 +10,7 @@ import pytest
 from homeassistant.util import dt as dt_util
 
 from custom_components.climatiq import mpc, mpc_forecast as meter
+from custom_components.climatiq.ha_host import HomeAssistantHost
 from custom_components.climatiq.core import (
     mpc_policy as policy,
     mpc_learning,
@@ -287,7 +288,7 @@ async def test_seed_once(hass):
             data={"power_sensor": "sensor.p", "units": []}, entry_id="test"
         ),
     )
-    control = mpc.PredictiveControl(native)
+    control = mpc.PredictiveControl(native, HomeAssistantHost(hass, native.entry))
     with patch.object(meter, "recorder_quarters", return_value={}) as read:
         await control.load()
         with patch(

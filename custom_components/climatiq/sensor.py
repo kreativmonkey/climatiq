@@ -443,7 +443,7 @@ class ComfortSensor(CoordinatorEntity, SensorEntity):
         result = self.coordinator.data[self._index].copy()
         result.pop("comfort")
         control = self.unit.get("quiet_control", {"kind": "none"})
-        current = quiet.read(self.coordinator.hass, self.unit)
+        current = quiet.read(self.coordinator.hass.states.get, self.unit)
         info = result.get("fan_decision", {})
         decision = None
         if control["kind"] != "none" and "quiet" in info:

@@ -190,7 +190,7 @@ async def test_real_native_seed_reload_and_no_data_leak(
     path = tmp_path / "test.mpc.json"
     await hass.async_add_executor_job(path.write_text, json.dumps(seed))
     await mpc.store.async_remove()
-    check = PredictiveControl(entry.runtime_data.native)
+    check = PredictiveControl(entry.runtime_data.native, entry.runtime_data.native.host)
     from custom_components.climatiq.learning import _read_seed
 
     with patch(
@@ -199,7 +199,7 @@ async def test_real_native_seed_reload_and_no_data_leak(
     ):
         await check.load()
     assert check.loaded and check.imported == 1 and "pending" not in check.model
-    after = PredictiveControl(entry.runtime_data.native)
+    after = PredictiveControl(entry.runtime_data.native, entry.runtime_data.native.host)
     with patch("custom_components.climatiq.mpc._read_seed", side_effect=AssertionError):
         await after.load()
     assert after.loaded and after.model == check.model and after.imported == 1
@@ -233,18 +233,18 @@ async def test_device_response_diagnostics_and_store_round_trip(
     await mpc.save()
     saved = await mpc.store.async_load()
     assert saved["device_response"] == mpc.device_response
-    after = PredictiveControl(native)
+    after = PredictiveControl(native, native.host)
     await after.load()
     assert after.device_response == mpc.device_response
     # A damaged device record is dropped per device without touching the model.
     damaged = {**saved["device_response"], "climate.other": {"x": 1}}
     await mpc.store.async_save({**saved, "device_response": damaged})
-    broken = PredictiveControl(native)
+    broken = PredictiveControl(native, native.host)
     await broken.load()
     assert broken.device_response == mpc.device_response
     assert broken.model == after.model and not broken.model_reset
     await mpc.store.async_save({**saved, "device_response": "garbage"})
-    broken = PredictiveControl(native)
+    broken = PredictiveControl(native, native.host)
     await broken.load()
     assert broken.device_response == {} and broken.model == after.model
 
@@ -278,7 +278,7 @@ async def test_unvalidated_device_response_changes_no_control(hass, fan_plant, f
     compared = []
 
     async def twice(self, units, command, priority):
-        keep = ("native", "hass", "config", "store", "_profile_lock")
+        keep = ("native", "host", "config", "store", "_profile_lock")
         before = {k: deepcopy(v) for k, v in vars(self).items() if k not in keep}
         outcomes = []
         for state in ({}, deepcopy(learned)):
@@ -415,7 +415,9 @@ async def test_device_response_failures_never_cost_a_command(hass, fan_plant, fr
     with patch(
         "custom_components.climatiq.core.device_response.restore", side_effect=boom
     ):
-        check = PredictiveControl(entry.runtime_data.native)
+        check = PredictiveControl(
+            entry.runtime_data.native, entry.runtime_data.native.host
+        )
         await check.load()
     assert check.loaded and check.device_response == {} and check.model
 
@@ -666,7 +668,7 @@ async def test_invalid_model_quarantined(hass, fan_plant, restore, freezer):
     broken["covariance"][0][0] = -1
     if restore:
         await mpc.store.async_save({"sources": sources(entry.data), "model": broken})
-        native.mpc = mpc = PredictiveControl(native)
+        native.mpc = mpc = PredictiveControl(native, native.host)
         await mpc.load()
     else:
         mpc.model = broken

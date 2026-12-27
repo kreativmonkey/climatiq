@@ -251,7 +251,7 @@ async def test_no_feedback_configured_behaves_exactly_as_before(
     compared = []
 
     async def twice(self, units, command, priority):
-        keep = ("native", "hass", "config", "store", "_profile_lock")
+        keep = ("native", "host", "config", "store", "_profile_lock")
         before = {k: deepcopy(v) for k, v in vars(self).items() if k not in keep}
         plain = native.units
         outcomes = []
