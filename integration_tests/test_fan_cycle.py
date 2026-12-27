@@ -89,7 +89,7 @@ async def test_measured_trial_and_restore(hass, fan_plant, freezer, outcome):
             side_effect=input_value,
         ),
         patch.object(coordinator, "_judge_power", side_effect=judged_meter),
-        patch("custom_components.climatiq.fan_control.fan_plan", side_effect=planner),
+        patch("custom_components.climatiq.ha_host.fan_plan", side_effect=planner),
     ):
         await refresh(hass, entry)
         for _ in range(29):

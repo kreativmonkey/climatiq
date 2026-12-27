@@ -636,6 +636,7 @@ class NativeControl:
             for u in self.units
             if u.get("quiet_control", {}).get("kind") == "switch"
         }
+        self.host = HomeAssistantHost(hass, entry)
         self.store = controller_store(hass, entry.entry_id)
         self.lock = asyncio.Lock()
         self.running = False
@@ -653,7 +654,6 @@ class NativeControl:
         # A new controller instance has no continuous proof of ownership.
         self.selection = DeviceSelection(self)
         self.fan = FanControl(self)
-        self.host = HomeAssistantHost(hass, entry)
         self.mpc = (
             PredictiveControl(self, self.host)
             if entry.data.get("mpc_control") is True

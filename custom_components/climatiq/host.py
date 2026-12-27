@@ -1,17 +1,26 @@
 """What the controller needs from its surroundings, free of Home Assistant.
 
 A host supplies readings, time, storage and background work. State objects
-carry `state`, `attributes`, `last_reported` and `last_updated`. Device writes
-are not part of this port: the native relay remains the sole writer.
+carry `state`, `attributes`, `last_reported` and `last_updated`. Only the native
+relay and its fan controller may send commands.
 
-The MPC also uses the native controller object for permissions, pauses and fan
-steps. That part still depends on Home Assistant and is not described here.
+The MPC and the fan controller also use the native controller object for
+permissions, pauses and readback. That part still depends on Home Assistant and
+is not described here.
 """
 
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Any, Protocol
+
+
+class BackendError(Exception):
+    """The planner is unreachable or does not speak ClimatIQ v1."""
+
+
+class CommandError(Exception):
+    """The platform rejected a device command."""
 
 
 class Storage(Protocol):
@@ -50,3 +59,12 @@ class Host(Protocol):
 
     def comfort_sensors(self) -> Mapping[str, Any]:
         """Comfort feedback by climate entity."""
+
+    def command(self, domain: str, service: str, data: dict) -> Awaitable[None]:
+        """Send one device command and wait for it. Raises CommandError."""
+
+    def supports_report_interval(self) -> Awaitable[bool]:
+        """Whether the planner accepts learned report intervals."""
+
+    def fan_plan(self, payload: dict) -> Awaitable[str]:
+        """Ask the planner for one fan action. Raises BackendError."""

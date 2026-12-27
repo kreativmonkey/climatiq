@@ -9,9 +9,17 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from homeassistant.components.climate import ClimateEntityFeature
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util import dt as dt_util
+import pytest
 
-from custom_components.climatiq import mpc_forecast, readings
+from custom_components.climatiq import (
+    api,
+    comfort,
+    host as port,
+    mpc_forecast,
+    readings,
+)
 from custom_components.climatiq.ha_host import HomeAssistantHost, entry_store
 from custom_components.climatiq.mpc import PredictiveControl
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -56,6 +64,7 @@ class Storage:
 class Host:
     def __init__(self):
         self.clock, self.states, self.stores = NOW, {}, {}
+        self.commands = []
 
     def now(self):
         return self.clock
@@ -82,6 +91,15 @@ class Host:
 
     def comfort_sensors(self):
         return {}
+
+    async def command(self, domain, service, data):
+        self.commands.append((domain, service, data))
+
+    async def supports_report_interval(self):
+        return True
+
+    async def fan_plan(self, payload):
+        return "assist"
 
     def report(self, entity, value, **attributes):
         self.states[entity] = SimpleNamespace(
@@ -127,11 +145,54 @@ async def main():
     print("headless ok")
 
 
+async def fan():
+    # The real fan controller raises a cold room's fan through the host.
+    from climatiq.fan_control import FanControl
+
+    host = Host()
+    unit = {"climate": "climate.a", "temperature": "sensor.a"}
+    entry = SimpleNamespace(entry_id="x", data={
+        "units": [unit], "url": "http://planner", "fan_control": True,
+        "fan_start_hour": 0, "fan_end_hour": 24})
+    sensor = SimpleNamespace(
+        climate="climate.a", comfort_records=[], comfort_storage_valid=True)
+    host.comfort_sensors = lambda: {"climate.a": sensor}
+    host.report("climate.a", "heat", temperature=21, fan_mode="20%",
+                fan_modes=["20%", "40%", "60%"], supported_features=9)
+
+    async def saved():
+        pass
+
+    native = SimpleNamespace(
+        host=host, devices=["climate.a"], units=[unit], entry=entry,
+        data={"observed": {"climate.a": ["heat", 21, "20%"]}, "pending": None,
+              "next_at": None},
+        allowed={"climate.a"}, last_known=set(), holding=set(), running=True,
+        _paused=lambda e: False, _fresh=lambda i: True, _save=saved,
+        _compatible=lambda: True, snapshot=lambda: 1)
+    control = FanControl(native)
+    assert control._next("climate.a", "20%") == "40%"
+    step = {"action": "assist", "before": "20%", "room_c": 20.5, "key": None}
+    control.diagnostics["climate.a"] = {}
+    await control._issue("climate.a", "40%", step, NOW, 1)
+    assert host.commands == [
+        ("climate", "set_fan_mode", {"entity_id": "climate.a", "fan_mode": "40%"})]
+    assert native.data["pending"]["settings"][2] == "40%"
+    # Recent "too warm" feedback blocks a trial.
+    assert control._quiet("climate.a", NOW, trial=True) is False
+    sensor.comfort_records.append(
+        {"climate": "climate.a", "feedback": "too_warm", "at": NOW.isoformat()})
+    assert control._quiet("climate.a", NOW, trial=True) is True
+    assert not any(m.partition(".")[0] == "homeassistant" for m in sys.modules)
+
+
 asyncio.run(main())
+asyncio.run(fan())
+print("fan ok")
 """
 
 
-def test_mpc_plans_learns_and_restores_without_home_assistant(tmp_path):
+def test_mpc_and_fan_controller_run_without_home_assistant(tmp_path):
     script = tmp_path / "headless.py"
     script.write_text(HEADLESS)
     done = subprocess.run(
@@ -141,7 +202,7 @@ def test_mpc_plans_learns_and_restores_without_home_assistant(tmp_path):
         timeout=120,
     )
     assert done.returncode == 0, done.stderr
-    assert "headless ok" in done.stdout
+    assert "headless ok" in done.stdout and "fan ok" in done.stdout
 
 
 def test_fan_feature_matches_home_assistant():
@@ -201,3 +262,39 @@ async def test_removing_the_entry_removes_the_mpc_store(hass, hass_storage):
     assert "climatiq.abc.mpc" in hass_storage
     await async_remove_entry(hass, entry)
     assert "climatiq.abc.mpc" not in hass_storage
+
+
+@pytest.mark.parametrize("error", [HomeAssistantError, ServiceValidationError])
+async def test_rejected_commands_become_command_errors(hass, error):
+    host = HomeAssistantHost(hass, MockConfigEntry(domain="climatiq", data={}))
+    calls = []
+
+    async def service(call):
+        calls.append(dict(call.data))
+        if len(calls) > 1:
+            raise error("rejected")
+
+    hass.services.async_register("climate", "set_fan_mode", service)
+    data = {"entity_id": "climate.a", "fan_mode": "40%"}
+    await host.command("climate", "set_fan_mode", data)
+    assert calls == [data]
+    with pytest.raises(port.CommandError):
+        await host.command("climate", "set_fan_mode", data)
+
+
+def test_shared_names_keep_their_meaning():
+    assert api.BackendError is port.BackendError
+    for value in (
+        "2026-12-27T12:00:00+00:00",
+        "2026-12-27T12:00:00.123456+01:00",
+        "2026-12-27T12:00:00Z",
+        "2026-12-27T12:00:00",
+        "2026-12-27",
+        "",
+        "yesterday",
+        None,
+        5,
+    ):
+        assert readings.timestamp(value) == comfort.timestamp(value), value
+    # Home Assistant raises here. A damaged record must not stop the controller.
+    assert readings.timestamp("2026-13-27T12:00:00+00:00") is None

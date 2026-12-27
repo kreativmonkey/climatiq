@@ -10,8 +10,8 @@ from homeassistant.util import dt as dt_util
 
 from . import cadence, quiet
 from .core import selection
-from .fan_control import _window
 from .core.selection_history import History
+from .readings import fan_window
 
 MIN_HEAT = timedelta(minutes=30)
 MIN_OFF = timedelta(minutes=15)
@@ -200,7 +200,7 @@ class DeviceSelection:
 
     def _overheat_allowed(self, entity, now, excess):
         config = self.control.entry.data
-        if excess <= 1 and not _window(config, now):
+        if excess <= 1 and not fan_window(config, dt_util.as_local(now)):
             return False
         cycle = self.control.data.get("overheat_cycles", {}).get(entity)
         return (

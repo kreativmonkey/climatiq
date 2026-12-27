@@ -1,5 +1,6 @@
 """Small readings of profiles, devices and seed files. Standard library only."""
 
+from datetime import datetime
 import json
 
 # Local comfort feedback is grouped into blocks of this many hours.
@@ -41,6 +42,29 @@ def _modes(device):
     ):
         return None
     return attrs.get("fan_modes")
+
+
+def without_cadence(unit):
+    """Unit without cadence fields, and without the synthetic age-0 sample
+    that only means something together with silence="plausible"."""
+    stripped = {
+        k: v for k, v in unit.items() if k not in ("report_interval_s", "silence")
+    }
+    samples = unit.get("samples")
+    if unit.get("silence") == "plausible" and samples and samples[-1][0] == 0:
+        stripped["samples"] = samples[:-1]
+    return stripped
+
+
+def timestamp(value):
+    """An aware ISO timestamp, else None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else None
 
 
 def _read_seed(path):

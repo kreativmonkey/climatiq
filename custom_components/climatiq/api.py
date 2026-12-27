@@ -13,9 +13,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-
-class BackendError(Exception):
-    """The endpoint is unreachable or does not speak ClimatIQ v1."""
+from .host import BackendError
+from .readings import without_cadence
 
 
 class _UnsupportedRequest(BackendError):
@@ -111,18 +110,6 @@ async def _supports_full_range(hass, url):
 async def supports_report_interval(hass, url):
     """Older apps reject the learned report interval as an unknown field."""
     return (await _capabilities(hass, url))[1]
-
-
-def without_cadence(unit):
-    """Unit without cadence fields, and without the synthetic age-0 sample
-    that only means something together with silence="plausible"."""
-    stripped = {
-        k: v for k, v in unit.items() if k not in ("report_interval_s", "silence")
-    }
-    samples = unit.get("samples")
-    if unit.get("silence") == "plausible" and samples and samples[-1][0] == 0:
-        stripped["samples"] = samples[:-1]
-    return stripped
 
 
 def _without_interval(payload):
