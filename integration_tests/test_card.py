@@ -2657,3 +2657,15 @@ def test_why_card_picker_and_editor(page):
         page.evaluate(
             "kind => document.createElement(kind).setConfig({entity:'light.x'})", kind
         )
+
+
+def test_why_card_switched_off_unit_is_no_paused_planning(page):
+    """MPC runs, there is just nothing to plan for a unit that is off."""
+    why = why_card(page)
+    page.evaluate("change({}, {state:'off'})")
+    expect(why.locator("#say")).to_have_text("Das Innengerät ist aus.")
+    expect(why.locator("#checks")).not_to_contain_text("Vorausplanung pausiert")
+    expect(why.get_by_role("img", name="Achtung")).to_have_count(0)
+    # A missing input still matters: ClimatIQ may have to start the unit.
+    page.evaluate("a => change({...a,mpc_plan:undefined}, {state:'off'})", WHY_POWER)
+    expect(why.locator("#checks")).to_contain_text("Stromzähler ohne aktuellen Wert")

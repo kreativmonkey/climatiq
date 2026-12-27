@@ -527,9 +527,9 @@
       .columns {display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:0 32px}
     }`;
 
-  function planning(a,plan) {
+  function planning(a,plan,heating) {
     const d = a.mpc_decision;
-    if (!d || typeof d !== "object" || (d.status === "active" && (plan || d.reason === "fan_trial"))) return null;
+    if (!d || typeof d !== "object" || (d.status === "active" && (plan || !heating || d.reason === "fan_trial"))) return null;
     const input = pick(planningInputs,d.input_issue,null);
     if (input) return {title:input[0], text:input[1], entity:d.input_entity, input:true};
     // The decision covers the whole system, so a correction may concern another room.
@@ -569,7 +569,7 @@
     const target = device_.target;
     const holds = target == null ? ["Keeps the current setting.","Behält die aktuelle Einstellung."] : [`Holds ${deg(target)}.`,`Hält ${deg(target)}.`];
     const plan = native && device_.mode === "heat" ? getPlan(a,now,unit,unit,2) : null;
-    const issue = native ? planning(a,plan) : null;
+    const issue = native ? planning(a,plan,device_.mode === "heat") : null;
     const decision = a.mpc_decision || {};
     const change = decision.status === "active" && decision.entity === a.climate_entity && decision.change || {};
     const room = number(a.room_c), low = number(a.min_c), high = number(a.max_c);
