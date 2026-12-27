@@ -155,8 +155,8 @@ async def async_remove_entry(hass, entry):
     await history(hass, entry.entry_id).async_remove()
     await controller_store(hass, entry.entry_id).async_remove()
     clear_selection_issue(hass, entry)
-    from .mpc import mpc_store
+    from .ha_host import entry_store
     from .reference import reference_store
 
     await reference_store(hass, entry.entry_id).async_remove()
-    await mpc_store(hass, entry.entry_id).async_remove()
+    await entry_store(hass, entry.entry_id, "mpc").async_remove()

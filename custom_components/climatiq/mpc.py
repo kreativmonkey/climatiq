@@ -1,4 +1,4 @@
-"""HA boundary for predictive heating. The native relay remains the sole writer."""
+"""Predictive heating behind a host port. The native relay remains the sole writer."""
 
 import asyncio
 from copy import deepcopy
@@ -6,14 +6,9 @@ from datetime import UTC, datetime
 from functools import partial
 import logging
 from math import isfinite
-from pathlib import Path
 from statistics import mean
 
-from homeassistant.helpers.storage import Store
-from homeassistant.util import dt as dt_util
-
-from . import DOMAIN, cadence, fan_trials, mpc_forecast, quiet
-from .comfort import BUCKET_HOURS
+from . import cadence, fan_trials, mpc_forecast, quiet
 from .core import (
     device_response,
     fan_feedback,
@@ -23,10 +18,9 @@ from .core import (
     response_score,
 )
 from .economic_slots import slots
-from .fan_control import _modes, _trend, _window
 from .fan_levels import _percent
-from .learning import _read_seed
 from .quality import _activity
+from .readings import BUCKET_HOURS, _modes, _read_seed, _trend, fan_window
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,10 +59,6 @@ def _price_window(raw, config, now, meter):
         elif slot["price"] is None:
             slot.update(price=fallback, ranking_only=True)
     return window
-
-
-def mpc_store(hass, entry_id):
-    return Store(hass, 1, f"{DOMAIN}.{entry_id}.mpc", private=True, atomic_writes=True)
 
 
 def sources(config):
@@ -139,7 +129,7 @@ def _fan_choices(native, i, p, u, now):
     # A planned level stays until the planner lowers it again.
     planned = owned.get("entity") == entity and owned.get("action") == "mpc"
     if planned or u["target_c"] <= u["room_c"] <= u["max_c"] + 0.3:
-        for label in _modes(native.hass.states.get(entity)) or ():
+        for label in _modes(native.host.state(entity)) or ():
             if _level(label) and fan._next(entity, label) == current:
                 choices[_level(label)] = label
     return choices
@@ -331,11 +321,11 @@ def _room_plans(frame, plan, responses=None):
 class PredictiveControl:
     """Shared model and forecast, scoped to one native config entry."""
 
-    def __init__(self, native):
+    def __init__(self, native, host):
         self.native = native
-        self.hass = native.hass
+        self.host = host
         self.config = native.entry.data
-        self.store = mpc_store(self.hass, native.entry.entry_id)
+        self.store = host.storage("mpc")
         self.model, self.history = {}, {}
         self.device_response = {}
         # Learned fan effects and running MPC fan trials, per head.
@@ -368,9 +358,7 @@ class PredictiveControl:
         self.reference_frame = None
 
     async def _reset_invalid(self, payload):
-        backup = Store(
-            self.hass, 1, self.store.key + ".invalid", private=True, atomic_writes=True
-        )
+        backup = self.host.storage("mpc.invalid")
         await backup.async_save(deepcopy(payload))
         _LOGGER.warning("Saved invalid MPC state to %s and reset the model", backup.key)
         self.model = {}
@@ -388,12 +376,9 @@ class PredictiveControl:
             saved = await self.store.async_load()
             initial = saved is None
             if initial:
-                path = Path(
-                    self.hass.config.path(
-                        "climatiq_import", self.native.entry.entry_id + ".mpc.json"
-                    )
+                saved = await self.host.run(
+                    _read_seed, self.host.seed_path(".mpc.json")
                 )
-                saved = await self.hass.async_add_executor_job(_read_seed, path)
             if saved is not None:
                 if not isinstance(saved, dict) or "sources" not in saved:
                     await self._reset_invalid(saved)
@@ -436,7 +421,7 @@ class PredictiveControl:
                         self._score(
                             saved.get("responses", {}),
                             None,
-                            dt_util.utcnow().timestamp(),
+                            self.host.now().timestamp(),
                         )
             self.loaded = True
             if initial and self.imported:
@@ -489,7 +474,7 @@ class PredictiveControl:
                     }
                 )
             )
-            self.checkpoint = dt_util.utcnow().timestamp()
+            self.checkpoint = self.host.now().timestamp()
         except Exception:
             _LOGGER.exception("Could not save ClimatIQ MPC history")
 
@@ -502,12 +487,12 @@ class PredictiveControl:
         self.diagnostics = {"status": "inactive"}
         self.reference_frame = None
         meter = (
-            self.hass.states.get(self.config["power_sensor"])
+            self.host.state(self.config["power_sensor"])
             if self.config.get("power_sensor")
             else None
         )
         external = (
-            self.hass.states.get(self.config["outdoor_temperature"])
+            self.host.state(self.config["outdoor_temperature"])
             if self.config.get("outdoor_temperature")
             else None
         )
@@ -528,15 +513,10 @@ class PredictiveControl:
             return {}
 
     async def seed_profile(self, coordinator):
-        """Read history once in the Recorder executor during setup."""
-        from homeassistant.components.recorder import get_instance
-
+        """Read the meter history once during setup."""
         try:
-            buckets = await get_instance(self.hass).async_add_executor_job(
-                mpc_forecast.recorder_quarters,
-                self.hass,
-                self.config["power_sensor"],
-                dt_util.utcnow().timestamp(),
+            buckets = await self.host.power_quarters(
+                self.config["power_sensor"], self.host.now().timestamp()
             )
             async with self._profile_lock:
                 self.profile_seeded_quarters = mpc_forecast.merge_quarters(
@@ -558,12 +538,13 @@ class PredictiveControl:
         """Keep metering independent from command eligibility and model health."""
         try:
             history = deepcopy(self.history)
-            self.forecast = await self.hass.async_add_executor_job(
+            self.forecast = await self.host.run(
                 mpc_forecast.forecast,
                 history,
                 self.meter,
                 plan or {},
                 window or [],
+                self.host.zone,
             )
             self.history = history
             if self.forecast:
@@ -609,17 +590,13 @@ class PredictiveControl:
             )
             return None
         frame = {**self.meter, "outdoor_c": outdoor, "units": []}
-        local = dt_util.now()
-        sensors = {
-            sensor.climate: sensor
-            for sensor in self.hass.data.get(DOMAIN, ())
-            if sensor.coordinator.config_entry is self.native.entry
-        }
+        local = self.host.local(self.host.now())
+        sensors = self.host.comfort_sensors()
         for i, p in enumerate(units):
             entity = self.native.devices[i]
             preference = self._preference(sensors.get(entity), p, local)
-            device = self.hass.states.get(entity)
-            sensor = self.hass.states.get(self.native.units[i]["temperature"])
+            device = self.host.state(entity)
+            sensor = self.host.state(self.native.units[i]["temperature"])
             samples = p["samples"]
             if (
                 not _verified(sensor)
@@ -653,7 +630,7 @@ class PredictiveControl:
                         quiet.fan_label(device, self.native.units[i], self.config)
                     ),
                     **(
-                        {"quiet": quiet.read(self.hass, self.native.units[i])}
+                        {"quiet": quiet.read(self.host.state, self.native.units[i])}
                         if self.native.units[i].get("quiet_control")
                         else {}
                     ),
@@ -755,7 +732,7 @@ class PredictiveControl:
         high = config.get("fan_max_percent", 40)
         return {
             _level(label): label
-            for label in _modes(self.hass.states.get(entity)) or ()
+            for label in _modes(self.host.state(entity)) or ()
             if _level(label) and low <= _level(label) <= high
         }
 
@@ -783,8 +760,8 @@ class PredictiveControl:
             if not source:
                 continue
             try:
-                sensor = self.hass.states.get(source)
-                device = self.hass.states.get(entity)
+                sensor = self.host.state(source)
+                device = self.host.state(entity)
                 profile = units[i]
                 level = (
                     _level(quiet.fan_label(device, self.native.units[i], self.config))
@@ -851,7 +828,7 @@ class PredictiveControl:
             upper=_level(upper) if upper else None,
             outdoor=self.inputs[1],
             now_ts=now.timestamp(),
-            window=_window(fan.config, now, fan_response.TRIAL_S),
+            window=fan_window(fan.config, self.host.local(now), fan_response.TRIAL_S),
             quiet=fan._quiet(entity, now, trial=True),
         )
 
@@ -909,7 +886,7 @@ class PredictiveControl:
                     power=frame["power_w"] if frame["power_fresh"] else None,
                     others=others(i),
                     quiet=fan._quiet(entity, now, trial=True),
-                    window=_window(fan.config, now),
+                    window=fan_window(fan.config, self.host.local(now)),
                     manual=native._paused(entity) or entity not in native.allowed,
                     delivered=self._delivered(entity),
                 )
@@ -1032,7 +1009,7 @@ class PredictiveControl:
                             u["fan_active"] = False
             self.reference_frame = frame
             labels = {}
-            window = await self.hass.async_add_executor_job(
+            window = await self.host.run(
                 _price_window, raw, self.config, now, self.meter
             )
             if not frame:
@@ -1062,7 +1039,7 @@ class PredictiveControl:
                         self.model,
                         result,
                         self.device_response,
-                    ) = await self.hass.async_add_executor_job(self._observe, frame)
+                    ) = await self.host.run(self._observe, frame)
                 except mpc_learning.InvalidModel:
                     await self._reset_invalid(
                         {"model": self.model, "sources": sources(self.config)}
@@ -1100,7 +1077,7 @@ class PredictiveControl:
                     except Exception:
                         _LOGGER.debug("Ignoring device response", exc_info=True)
                         predictor = mpc_learning.predict
-                    plan = await self.hass.async_add_executor_job(
+                    plan = await self.host.run(
                         partial(
                             mpc_policy.plan,
                             responses=self.responses,

@@ -12,7 +12,7 @@ from .core import recovery_score
 from .core.controller import evaluate
 from .economic_slots import slots
 from .fan_levels import _percent
-from .learning import _read_seed
+from .readings import _read_seed
 from .native import _permit_starts, _eligible
 
 _LOGGER = logging.getLogger(__name__)

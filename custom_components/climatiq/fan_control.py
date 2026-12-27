@@ -5,7 +5,6 @@ from datetime import timedelta
 import logging
 import math
 
-from homeassistant.components.climate import ClimateEntityFeature
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
@@ -13,6 +12,7 @@ from . import DOMAIN, cadence, fan_trials, quiet
 from .api import BackendError, fan_plan, supports_report_interval, without_cadence
 from .comfort import timestamp
 from .fan_levels import _percent, next_level, quiet_feedback
+from .readings import _modes, _trend, fan_window
 
 _LOGGER = logging.getLogger(__name__)
 DURATION = timedelta(minutes=15)
@@ -25,23 +25,7 @@ CHAINED = (*MPC_ACTIONS, "assist")
 
 
 def _window(config, now, remaining=0):
-    start, end = config.get("fan_start_hour", 8), config.get("fan_end_hour", 20)
-    local = dt_util.as_local(now)
-    return (
-        type(start) is int
-        and type(end) is int
-        and 0 <= start <= local.hour < end <= 24
-        and local.hour * 3600 + local.minute * 60 + local.second + remaining
-        <= end * 3600
-    )
-
-
-def _trend(samples):
-    age, value = samples[-1]
-    for earlier, before in samples:
-        if 60 <= earlier - age <= 900:
-            return max(-1.5, min(1.5, (value - before) * 900 / (earlier - age)))
-    return 0.0
+    return fan_window(config, dt_util.as_local(now), remaining)
 
 
 def quiet_step(hass, config, unit, profile, target, now, blocked):
@@ -61,7 +45,7 @@ def quiet_step(hass, config, unit, profile, target, now, blocked):
             return None
     elif blocked or (not _window(config, now, 900) and room >= profile["min_c"]):
         return None
-    if quiet.service(hass, unit, config, on):
+    if quiet.service(hass.states.get, unit, config, on):
         return on
     return None
 
@@ -104,21 +88,6 @@ def _evidence(profile, explore):
         and values[0] <= values[1]
         and values[0] - values[-1] <= 0.040000001
     )
-
-
-def _modes(device):
-    if not device or device.state != "heat":
-        return None
-    attrs = device.attributes
-    features = attrs.get("supported_features")
-    if (
-        not isinstance(features, int)
-        or not features & ClimateEntityFeature.FAN_MODE
-        or attrs.get("assumed_state")
-        or attrs.get("restored")
-    ):
-        return None
-    return attrs.get("fan_modes")
 
 
 class FanControl:
@@ -169,7 +138,7 @@ class FanControl:
             or not self.parent._unused_report(index)
         ):
             return None
-        active = quiet.read(self.parent.hass, unit)
+        active = quiet.read(self.parent.hass.states.get, unit)
         if active and _window(self.config, now, 900):
             last = self.parent.data.get("fan_assists", {}).get(entity, {})
             if last.get("retry_at", 0) > now.timestamp():
@@ -221,7 +190,7 @@ class FanControl:
         unit = self.parent.units[self.parent.devices.index(entity)]
         if (
             unit.get("quiet_control")
-            and quiet.read(self.parent.hass, unit) is not False
+            and quiet.read(self.parent.hass.states.get, unit) is not False
         ):
             return None
         return next_level(
@@ -276,7 +245,8 @@ class FanControl:
         if "quiet" in step:
             unit = self.parent.units[self.parent.devices.index(entity)]
             data["fan_readback"][entity].update(
-                requested=step["quiet"], observed=quiet.read(self.parent.hass, unit)
+                requested=step["quiet"],
+                observed=quiet.read(self.parent.hass.states.get, unit),
             )
             if confirmed:
                 if unit["quiet_control"]["kind"] in ("preset", "switch"):
@@ -339,7 +309,7 @@ class FanControl:
         original = settings[2]
         if "quiet" in step:
             call = quiet.service(
-                parent.hass, parent.units[index], self.config, step["quiet"]
+                parent.hass.states.get, parent.units[index], self.config, step["quiet"]
             )
             if not call:
                 return
@@ -450,7 +420,7 @@ class FanControl:
         if self.inhibited:
             return "plant_inhibited"
         unit = parent.units[index]
-        active = quiet.read(parent.hass, unit)
+        active = quiet.read(parent.hass.states.get, unit)
         if unit.get("quiet_control") and active is None:
             return "quiet_unavailable"
         if not _window(self.config, now, 900) and not (

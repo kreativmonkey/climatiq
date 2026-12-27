@@ -1114,7 +1114,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 unit["quiet_control"] = control
                 if (
                     not self._offline_quiet(unit)
-                    and not quiet.valid(self.hass, climate, control)
+                    and not quiet.valid(self.hass.states.get, climate, control)
                 ) or (
                     kind == "switch"
                     and any(
@@ -1479,7 +1479,7 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if self._data.get("native_control") and any(
             u.get("quiet_control")
             and not self._offline_quiet(u)
-            and not quiet.valid(self.hass, u["climate"], u["quiet_control"])
+            and not quiet.valid(self.hass.states.get, u["climate"], u["quiet_control"])
             for u in self._units
         ):
             return self.async_abort(reason="invalid_quiet")

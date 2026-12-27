@@ -272,7 +272,7 @@ async def test_unproven_fan_results_plan_identically(hass, fan_plant, freezer):
     compared = []
 
     async def twice(self, units, command, priority):
-        keep = ("native", "hass", "config", "store", "_profile_lock")
+        keep = ("native", "host", "config", "store", "_profile_lock")
         before = {k: deepcopy(v) for k, v in vars(self).items() if k not in keep}
         outcomes = []
         for state in ({}, proven(n=2)):

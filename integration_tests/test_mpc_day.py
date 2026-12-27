@@ -10,6 +10,7 @@ import pytest
 from homeassistant.util import dt as dt_util
 
 from custom_components.climatiq import mpc, mpc_forecast as meter
+from custom_components.climatiq.ha_host import HomeAssistantHost
 from custom_components.climatiq.core import (
     mpc_policy as policy,
     mpc_learning,
@@ -78,7 +79,7 @@ def test_day_benchmark(dynamic):
     assert result["evaluations"] <= (2 if dynamic else 1) * 612 + 1080 and elapsed < 1
     trace = mpc._room_plans(current, result)["climate.r0"]
     assert trace["durations_minutes"] == [15] * 8 + [60] * 22
-    curve = meter.forecast({}, current, result, [])
+    curve = meter.forecast({}, current, result, [], UTC)
     assert curve["sources"] == ["mpc"] * 96 + [None] * 96
     assert sum(curve["power_w"][:96]) / 4000 == pytest.approx(
         result["energy_kwh"], abs=0.002
@@ -276,7 +277,7 @@ def test_recorder_history(hass):
     assert meter.merge_quarters(state, buckets) == 287
     assert meter.merge_quarters(state, buckets) == 0
     assert state["quarters"][str(now - 900)] == [123, 1]
-    result = meter.forecast(state, {"ts": now, "power_w": 400}, {}, [])
+    result = meter.forecast(state, {"ts": now, "power_w": 400}, {}, [], UTC)
     assert result["power_w"][96:] == [450] * 96
 
 
@@ -287,7 +288,7 @@ async def test_seed_once(hass):
             data={"power_sensor": "sensor.p", "units": []}, entry_id="test"
         ),
     )
-    control = mpc.PredictiveControl(native)
+    control = mpc.PredictiveControl(native, HomeAssistantHost(hass, native.entry))
     with patch.object(meter, "recorder_quarters", return_value={}) as read:
         await control.load()
         with patch(

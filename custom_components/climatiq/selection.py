@@ -133,7 +133,7 @@ class DeviceSelection:
             self.history.reset()
             return False
         quiet_states = {
-            u["climate"]: quiet.read(c.hass, u)
+            u["climate"]: quiet.read(c.hass.states.get, u)
             for u in c.units
             if u.get("quiet_control")
         }
