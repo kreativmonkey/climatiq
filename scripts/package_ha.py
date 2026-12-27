@@ -27,6 +27,7 @@ CORE = (
     "core/fan_feedback.py",
     "core/fan_response.py",
     "core/heating.py",
+    "core/short_cycle.py",
     "core/occupancy.py",
 )
 INTEGRATION = (
