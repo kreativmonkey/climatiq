@@ -10,6 +10,7 @@ from pathlib import Path
 from homeassistant.util import dt as dt_util
 
 from . import cadence
+from .core.short_cycle import CycleGuard
 from .thermal import MAX_TRAIN
 from .thermal_store import dump_model, fingerprint, restore_model, store
 
@@ -119,6 +120,7 @@ class Learning:
         self.units = {unit["climate"]: unit for unit in entry.data["units"]}
         self.rows = {key: deque(maxlen=MAX_TRAIN) for key in models}
         self.reference = {}
+        self.cycles = CycleGuard()
         self.failed = False
         self.reports = {}
         self.sources = {}
@@ -139,6 +141,8 @@ class Learning:
             if first:
                 raise ValueError("Wrong checkpoint")
             return False
+        if not first:
+            self.cycles.restore(snapshot.get("short_cycles"), self.units, now)
         rooms = snapshot["rooms"]
         if first and set(rooms) != set(self.units):
             raise ValueError("Seed does not match installation")
@@ -243,7 +247,13 @@ class Learning:
                 "reference": self.reference.get(key, []),
                 "imported": self.imported.get(key, 0),
             }
-        return {"schema": 1, "entry_id": self.entry.entry_id, "rooms": rooms}
+        return {
+            "schema": 1,
+            "entry_id": self.entry.entry_id,
+            "rooms": rooms,
+            # Records are replaced, never changed, so a shallow copy is safe.
+            **({"short_cycles": dict(self.cycles.state)} if self.cycles.state else {}),
+        }
 
     async def save(self, *_, force=False):
         if not self.writable:
@@ -258,7 +268,7 @@ class Learning:
                 return
             try:
                 snapshot = await self.hass.async_add_executor_job(self._snapshot)
-                if snapshot["rooms"]:
+                if snapshot["rooms"] or "short_cycles" in snapshot:
                     await self.storage.async_save(snapshot)
                 self.failed = False
                 self.last_save = now

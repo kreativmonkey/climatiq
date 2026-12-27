@@ -16,6 +16,9 @@ class PlantEstimator:
         self._loads = deque(maxlen=360)
         self._start_seen = False
         self._dip = None
+        self._resumed = None
+        # Lowest settled power of the current run, and the report before.
+        self._floor = self._previous = None
         self._low = None
         self._last_mode = None
         self._intervals = deque(maxlen=256)
@@ -63,6 +66,8 @@ class PlantEstimator:
                 power_w,
                 heating,
             )
+            if heating:
+                self._settle(power_w)
             if heating is not None:
                 bucket = self._loads if heating else self._standby
                 bucket.append((power_at, power_w))
@@ -119,6 +124,16 @@ class PlantEstimator:
             "estimated_short_cycles": self._short_cycles,
         }
 
+    def _settle(self, power):
+        """Two reports in a row settle a level, so ramps never lower it."""
+        if self._previous is not None and not self._dropped(power):
+            level = max(power, self._previous)
+            self._floor = level if self._floor is None else min(self._floor, level)
+        self._previous = power
+
+    def _dropped(self, power):
+        return self._floor is not None and power < self._floor / 2
+
     def _levels(self, now):
         """Learn idle power from off reports or a distinct sustained low plateau.
 
@@ -150,7 +165,7 @@ class PlantEstimator:
         active = sorted(v for _, v in loads if v > base + max(base * 0.5, noise * 5))
         if len(active) < 2:
             return None
-        return base, active[len(active) // 4]
+        return base, active[len(active) // 4], len(standby) >= 2
 
     def _learn_low(self, loads, high):
         # A long spell at low inverter speed after preheating must not
@@ -188,16 +203,28 @@ class PlantEstimator:
         levels = self._levels(now)
         if not levels:
             return None, False
-        base, load = levels
+        base, load, measured = levels
         ratio = (self._last_power - base) / (load - base)
+        # A plateau seen only while heating may be the compressor's minimum
+        # output. A stop must also fall clearly below the run it ends.
+        if (
+            not measured
+            and self._state != "idle"
+            and ratio < 0.35
+            and not self._dropped(self._last_power)
+        ):
+            return self._state, False
         # A low reading alone cannot identify defrost. Limit the ambiguous
         # dip to five minutes after at least ten minutes of continuous running.
+        # Another dip sooner than that is cycling: defrosts are not minutes apart.
         if ratio >= 0.35:
+            if self._dip is not None:
+                self._resumed = now
             self._dip = None
         elif (
             can_defrost
             and self._run_started is not None
-            and now - self._run_started >= 600
+            and now - max(self._run_started, self._resumed or 0) >= 600
         ):
             if self._dip is None:
                 self._dip = now
@@ -210,7 +237,7 @@ class PlantEstimator:
         return None, False
 
     def _reset_run(self):
-        self._state = self._run_started = self._dip = None
+        self._state = self._run_started = self._dip = self._resumed = None
         self._start_seen = False
 
     def _account_cycles(self, compressor, now):
@@ -220,6 +247,7 @@ class PlantEstimator:
         if self._starts is None:
             self._starts, self._short_cycles = 0, 0
         if compressor == "running" and self._run_started is None:
+            self._floor = None
             self._run_started = now
             self._start_seen = self._state == "idle"
             if self._start_seen:

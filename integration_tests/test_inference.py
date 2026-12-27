@@ -197,3 +197,67 @@ def test_warm_or_extended_drop_and_mixed_modes_are_not_defrost():
             sample(model, 1350, 600, heating=None, rate=rate)["compressor_state"]
             == "uncertain"
         )
+
+
+def test_dips_minutes_apart_are_cycling_and_not_defrost():
+    model = PlantEstimator()
+    at = 0
+    for _ in range(3):
+        at += 60
+        sample(model, at, 20, heating=False)
+
+    def spell(minutes, power):
+        nonlocal at
+        for _ in range(minutes):
+            at += 60
+            result = sample(model, at, power, rate=0.5)
+        return result
+
+    spell(60, 500)
+    # The first dip after a long run may be a defrost. A dip five minutes
+    # after that one ended cannot be another.
+    assert spell(4, 20)["defrost_state"] == "possible"
+    spell(5, 500)
+    assert spell(4, 20)["compressor_state"] == "idle"
+    before = spell(5, 500)["estimated_short_cycles"]
+    assert spell(4, 20)["estimated_short_cycles"] == before + 1
+    # A later dip after ten minutes of operation is ambiguous again.
+    spell(30, 500)
+    assert spell(4, 20)["defrost_state"] == "possible"
+
+
+def modulating_day(model, scale=1):
+    """Hours at varying output without one stop, then six real cycles."""
+    readings = [700] * 40
+    for _ in range(4):
+        readings += [1500] * 20 + [900] * 6 + [600] * 4 + [450] * 4 + [310] * 30
+    readings += ([310] * 10 + [410] * 2) * 20
+    for i, power in enumerate(readings):
+        yield "modulating", sample(model, 30 * i, power * scale, rate=0.5)
+    at = 30 * len(readings)
+    for power in ([60] * 6 + [450] * 2 + [800] * 14) * 6:
+        yield "cycling", sample(model, at, power * scale, rate=0.5)
+        at += 30
+
+
+def test_minimum_output_is_no_stop_but_a_real_one_still_is():
+    for scale in (0.25, 1, 10):
+        results = list(modulating_day(PlantEstimator(), scale))
+        steady = [r for phase, r in results if phase == "modulating"]
+        assert not steady[-1]["estimated_starts"]
+        assert all(r["compressor_state"] != "idle" for r in steady)
+        assert all(r["defrost_state"] != "possible" for r in steady)
+        cycling = [r for phase, r in results if phase == "cycling"]
+        assert 4 <= cycling[-1]["estimated_starts"] <= 6
+        assert cycling[-1]["compressor_state"] == "running"
+
+
+def test_known_standby_needs_no_clear_drop():
+    # Power measured while switched off is standby, even close to a low load.
+    model = PlantEstimator()
+    for at in (0, 60):
+        sample(model, at, 100, heating=False)
+    for at in range(120, 420, 60):
+        result = sample(model, at, 180)
+    assert result["compressor_state"] == "running"
+    assert sample(model, 420, 100)["compressor_state"] == "idle"

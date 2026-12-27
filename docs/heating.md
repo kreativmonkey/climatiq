@@ -51,6 +51,14 @@ ClimatIQ trusts the external room sensor. It can raise or lower the setpoint acr
 
 Once the setpoint is at least 1 K below the indoor unit’s own reading, ClimatIQ stops lowering it. A lower setting would delay the next heating cycle. This check also applies to MPC. If MPC has validated the unit's learned threshold, the limit moves with it: MPC stops lowering 1 K below the unit's reading plus that threshold. It does not depend on the unit’s reported heating activity. If the unit reports no temperature, the device limits still apply. With MPC enabled, ClimatIQ also learns how far each unit's own reading sits above the room and whether the unit has a dead band. Once validated, MPC plans with it and can jump straight to a learned setpoint (see [how each indoor unit responds](planning.md#how-each-indoor-unit-responds)).
 
+### Avoiding short cycles
+
+An outdoor unit has a minimum output. If an indoor unit asks for less, the compressor starts and stops every few minutes. With a power meter, compressor or frequency sensor, ClimatIQ learns for each indoor unit at which setpoints this happens, measured relative to the highest value of the unit's own reading in the last 15 minutes. While the room is inside its comfort range, MPC and the economic return then no longer lower the setpoint into that zone. A room above its range is still corrected as usual. The limit never raises a setpoint or switches a unit.
+
+At least three clean short cycles at a similar setting are needed. A cycle counts if the run is shorter than the configured short-cycle time and at most twice that time passes from stop to stop. The meter covers the whole outdoor unit, so each cycle must belong to one indoor unit: the only one in heat mode, the only one reporting activity, or the only one whose own reading falls in the pause and rises in the run. If several readings follow the compressor, or none does, ClimatIQ learns nothing. Defrosts, changed modes or setpoints, restarts, data gaps and an uncertain compressor state do not count. Uninterrupted running at the same or a lower setting removes evidence if one unit is in heat mode or reports activity alone, and all evidence halves every 14 days. Without evidence, or if the unit reports no temperature, nothing changes.
+
+`short_cycling` on the comfort sensor shows the `status` (`collecting` or `avoiding`), the remaining `evidence`, the avoided zones in kelvin relative to the unit's reading (`drive_zones_k`) and the `reason` `short_cycling` while a step is withheld. Shadow mode learns and shows the zones too.
+
 When the room is back in range but cooling below the midpoint, conventional control can raise a low setpoint again. It stops before the next step would exceed the indoor unit’s reading. Below the comfort range, normal heating demand takes priority. A high device setpoint alone does not trigger a reduction while the room is comfortable.
 
 ### What happens on restart?

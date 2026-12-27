@@ -37,6 +37,7 @@ from .quality import (
     PlantChange,
     QualityTracker,
     SiblingEvidence,
+    _activity,
 )
 from .planning import Planning
 from .reference import Reference
@@ -180,6 +181,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             unit["climate"]: ThermalModel() for unit in entry.data["units"]
         }
         self.learning = Learning(hass, entry, self.thermal_models)
+        if self.native:
+            self.native.cycles = self.learning.cycles
         self.planning = Planning(hass, entry)
         self.habitat = Habitat(hass, entry) if self.native else None
         self.reference = (
@@ -280,6 +283,32 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
             "humidity_known": humidity is not None,
             "defrost_per_hour": rate if heating is True else None,
         }
+
+    def _observe_cycles(self, config, profiles, now):
+        """Learn which drives short-cycle the compressor. Never costs an update."""
+        try:
+            defrost = self.activity.get("defrost_state")
+            units = []
+            for unit, profile in zip(config["units"], profiles, strict=True):
+                device = self.hass.states.get(unit["climate"])
+                if device and device.attributes.get("hvac_action") == "defrosting":
+                    defrost = "active"
+                units.append(
+                    {
+                        "entity": unit["climate"],
+                        "active": _activity(device) if device else None,
+                        **{k: profile[k] for k in ("mode", "setpoint_c", "head_c")},
+                    }
+                )
+            self.learning.cycles.observe(
+                now.timestamp(),
+                units,
+                compressor=self.activity.get("compressor_state"),
+                defrost=defrost,
+                short_s=self.estimator.threshold_s,
+            )
+        except Exception:
+            _LOGGER.exception("Short-cycle observation failed")
 
     def _profile(self, unit, room, now):
         state = self.hass.states.get(unit["climate"])
@@ -1061,6 +1090,8 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                 self.estimator = PlantEstimator(
                     short_cycle_minutes=config.get("short_cycle_minutes", 10)
                 )
+            if self.native or self.shadow:
+                self._observe_cycles(config, profiles, dt_util.utcnow())
         if isinstance(self.native, NativeControl):
             self.native.economics = economics
             if config.get("automatic_selection"):
@@ -1227,6 +1258,14 @@ class ClimatIQCoordinator(DataUpdateCoordinator):
                     self.native, NativeControl
                 ) and self.native.unverified_device(unit["climate"]):
                     room["automation_reason"] = "unverified_device"
+        if self.estimator is not None and (self.native or self.shadow):
+            stamp = dt_util.utcnow().timestamp()
+            for room, unit in zip(results, config["units"], strict=True):
+                entity = unit["climate"]
+                room["short_cycling"] = {
+                    **self.learning.cycles.summary(entity, stamp),
+                    "reason": self.native.held.get(entity) if self.native else None,
+                }
         if self.planning.configured:
             self.planning.summary["room_decisions"] = [
                 {"unit": i + 1, **room["economic_decision"]}
