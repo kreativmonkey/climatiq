@@ -10,7 +10,7 @@ from pathlib import Path
 from homeassistant.util import dt as dt_util
 
 from . import cadence
-from .core.short_cycle import CycleGuard
+from .core.short_cycle import CycleObserver
 from .thermal import MAX_TRAIN
 from .thermal_store import dump_model, fingerprint, restore_model, store
 
@@ -120,7 +120,7 @@ class Learning:
         self.units = {unit["climate"]: unit for unit in entry.data["units"]}
         self.rows = {key: deque(maxlen=MAX_TRAIN) for key in models}
         self.reference = {}
-        self.cycles = CycleGuard()
+        self.cycles = CycleObserver()
         self.failed = False
         self.reports = {}
         self.sources = {}

@@ -206,14 +206,16 @@ class PlantEstimator:
         base, load, measured = levels
         ratio = (self._last_power - base) / (load - base)
         # A plateau seen only while heating may be the compressor's minimum
-        # output. A stop must also fall clearly below the run it ends.
+        # output. A stop must also fall clearly below the run it ends. Anything
+        # less is ambiguous: neither a stop nor proof that it still runs.
         if (
             not measured
             and self._state != "idle"
             and ratio < 0.35
             and not self._dropped(self._last_power)
         ):
-            return self._state, False
+            running = self._state == "running" and ratio > 0.18
+            return ("running" if running else None), False
         # A low reading alone cannot identify defrost. Limit the ambiguous
         # dip to five minutes after at least ten minutes of continuous running.
         # Another dip sooner than that is cycling: defrosts are not minutes apart.

@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import json
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -15,6 +16,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.climatiq.api import BackendError
 from custom_components.climatiq.diagnostics import (
     REDACTED,
+    _mpc,
     _Redactor,
     async_get_config_entry_diagnostics,
 )
@@ -320,3 +322,21 @@ async def test_export_after_failed_setup(hass, enable_custom_integrations):
     result = await async_get_config_entry_diagnostics(hass, entry)
     assert set(result) == {"config", "sources"}
     await hass.config_entries.async_remove(entry.entry_id)
+
+
+def test_current_preset_and_planned_consumption_are_hidden():
+    copy = _Redactor(["away", "eco"]).copy(
+        {"preset_mode": "away", "preset_modes": ["away", "eco"]}
+    )
+    assert copy == {"preset_mode": REDACTED, "preset_modes": ["away", "eco"]}
+    mpc = SimpleNamespace(
+        diagnostics={"status": "active", "energy_kwh": 3.2, "cost_eur": 0.9},
+        model={},
+        imported=0,
+        response_metrics={},
+        device_response={},
+        fan_response={},
+        fan_feedback={},
+        forecast={},
+    )
+    assert _mpc(mpc)["decision"] == {"status": "active"}

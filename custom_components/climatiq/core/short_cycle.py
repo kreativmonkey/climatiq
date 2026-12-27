@@ -3,7 +3,7 @@
 A compressor has a minimum output. Below it, it starts and stops. The limit is
 learned per indoor unit on its drive, the setpoint minus the unit's own reading,
 because the unit regulates on that reading. Nothing assumes such a drive exists.
-Without repeated evidence there is no zone and every step stays free.
+This only observes and reports. It never withholds or requests a step.
 
 State: ``{entity: {"at": time, "bins": {bin: evidence}}}``, JSON-serialisable.
 One clean short cycle adds 1 to the bin of its drive. Uninterrupted running
@@ -26,8 +26,7 @@ PERIOD = 2  # stop to stop: at least three starts an hour
 STEADY = 3  # uninterrupted running that offsets half a cycle
 STEADY_WEIGHT = 0.5
 # The unit's reading swings with the compressor. Its highest value in this time,
-# longer than one cycle, compares cycling with steady running and keeps one low
-# reading from releasing a step.
+# longer than one cycle, compares cycling with steady running.
 HEAD_S = 900
 # With several units heating, the served one's reading follows the compressor.
 # Others may move by at most this share of it.
@@ -84,21 +83,7 @@ def _follower(before, start, stop):
     return swings[-1][1]
 
 
-def holds(unit, target):
-    """Whether lowering to ``target`` would enter a learned short-cycling drive.
-
-    The one rule for economic returns, MPC options and planned later steps.
-    ``unit["cycling"]`` comes from ``CycleGuard.zone``. Raising the setpoint
-    and correcting a room above its band always stay free.
-    """
-    cycling = unit.get("cycling")
-    if not cycling or target >= unit["setpoint_c"] or unit["room_c"] > unit["max_c"]:
-        return False
-    drive = target - unit["room_c"] - cycling["offset_k"]
-    return any(low <= drive < high for low, high in cycling["drives"])
-
-
-class CycleGuard:
+class CycleObserver:
     def __init__(self):
         self.state = {}
         self._heads = {}
@@ -175,9 +160,13 @@ class CycleGuard:
                 stopped is not None
                 and now - run["since"] < short_s
                 and now - stopped <= PERIOD * short_s
-                and (owner := run["owner"] or _follower(before, run["heads"], heads))
             ):
-                self._learn(owner, units, now, stopped, 1)
+                follower = _follower(before, run["heads"], heads)
+                owner = run["owner"] or follower
+                # Some units always report activity. Another unit's reading
+                # following the compressor contradicts that report.
+                if owner and follower in (None, owner):
+                    self._learn(owner, units, now, stopped, 1)
 
     def _running(self, now, units, short_s):
         run = self._run
@@ -232,7 +221,7 @@ class CycleGuard:
         self._store(entity, now, bins)
 
     def _zones(self, entity, now):
-        """Drives to avoid as [low, high) in K, neighbouring bins merged."""
+        """Short-cycling drives as [low, high) in K, neighbouring bins merged."""
         bins = self._bins(entity, now)
         zones = []
         for k in range(-MAX_BIN, MAX_BIN + 1) if bins else ():
@@ -245,28 +234,11 @@ class CycleGuard:
                 zones.append([low, high])
         return zones
 
-    def zone(self, entity, head_c, room_c, now):
-        """Input for ``holds``, None without evidence or the unit's reading.
-
-        The unit's reading is kept relative to the room, so that it follows
-        the forecast room temperature in later planned steps.
-        """
-        if not _number(head_c, -20, 60) or not _number(room_c, -20, 60):
-            return None
-        drives = self._zones(entity, now)
-        if not drives:
-            return None
-        head = self._head(entity, now - HEAD_S)
-        return {
-            "offset_k": (head_c if head is None else head) - room_c,
-            "drives": drives,
-        }
-
     def summary(self, entity, now):
         """Compact state for display: learned zones and remaining evidence."""
         zones = self._zones(entity, now)
         return {
-            "status": "avoiding" if zones else "collecting",
+            "status": "detected" if zones else "collecting",
             "evidence": round(sum(self._bins(entity, now).values()), 1),
             "drive_zones_k": zones,
         }

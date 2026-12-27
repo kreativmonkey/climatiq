@@ -22,7 +22,6 @@ from .core import (
     mpc_policy,
     response_score,
 )
-from .core.short_cycle import holds
 from .economic_slots import slots
 from .fan_control import _modes, _trend, _window
 from .fan_levels import _percent
@@ -243,11 +242,6 @@ def _options(native, i, p, u, now, command, learned=None):
             room == u["target_c"] and native.entry.data.get("economic_control") is True
         )
         options, offered = _setpoint_options(u, p, can_lower, economic, targets, limit)
-        held = [o["setpoint_c"] for o in options if holds(u, o["setpoint_c"])]
-        if held:
-            u["held"] = "short_cycling"
-            options = [o for o in options if o["setpoint_c"] not in held]
-            offered = {k: v for k, v in offered.items() if v not in held}
         u["options"].extend(options)
         if offered:
             u["response_targets"] = offered
@@ -669,9 +663,6 @@ class PredictiveControl:
                     "head_c": p.get("head_c"),
                     "head_ts": device.last_reported.timestamp(),
                     "fresh": cadence.fresh(p),
-                    "cycling": self.native.cycles.zone(
-                        entity, p.get("head_c"), samples[-1][1], self.meter["ts"]
-                    ),
                     "air_k_h": self.air.get(entity, {}).get("adjustment_k_h", 0),
                     "air_source": self.air.get(entity, {}).get("source_id", ""),
                     "options": [],
@@ -1066,8 +1057,6 @@ class PredictiveControl:
                         labels[i] = _options(
                             self.native, i, p, u, now, command, self.device_response
                         )
-                        if "held" in u:
-                            self.native.held[u["entity"]] = u["held"]
                 try:
                     (
                         self.model,
