@@ -9,6 +9,7 @@ from homeassistant.const import UnitOfTemperature
 from homeassistant.core import valid_entity_id
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.climatiq import readings
 from custom_components.climatiq.ha_host import HomeAssistantHost
@@ -150,6 +151,35 @@ async def relay():
     await cycle(again, 24, 19.9)
     assert len(host.commands) == 2, again.status("climate.a")
 
+    # Without Celsius the relay stays silent.
+    wanted = again.data["pending"]["settings"][1]
+    host.clock += timedelta(seconds=5)
+    await device(wanted)
+    assert again.data["pending"] is None
+    host.clock += timedelta(minutes=16)
+    await device(wanted)
+    host.celsius = False
+    await cycle(again, wanted, 19.8)
+    assert len(host.commands) == 2
+    assert again.status("climate.a")[0] == "disconnected"
+    host.celsius = True
+
+    # A rejected command must not fail the cycle. The readback decides.
+    from climatiq.host import CommandError
+
+    rejected = []
+
+    async def reject(*call):
+        rejected.append(call)
+        raise CommandError
+
+    accept, host.command = host.command, reject
+    host.clock += timedelta(seconds=30)
+    await cycle(again, wanted, 19.7)
+    assert len(rejected) == 1, again.status("climate.a")
+    assert again.data["pending"]["settings"][1] == wanted + 0.5
+    host.command = accept
+
     # Damaged state never becomes a new controller.
     host.stores["control"].data = {"paused": 1}
     try:
@@ -239,3 +269,60 @@ def test_refresh_republishes_one_or_all_units(hass, entity):
     ]
     HomeAssistantHost(hass, entry).refresh(entity)
     assert written == ([entity] if entity else ["climate.a", "climate.b"])
+
+
+async def test_watch_reports_removal_and_ends_with_the_entry(hass):
+    entry = MockConfigEntry(domain="climatiq", data={})
+    entry.add_to_hass(hass)
+    seen = []
+    HomeAssistantHost(hass, entry).watch(
+        ["climate.a"], lambda entity, old, new: seen.append((entity, old, new))
+    )
+    hass.states.async_set("climate.a", "heat")
+    hass.states.async_set("climate.b", "heat")
+    await hass.async_block_till_done()
+    assert [(e, old, new.state) for e, old, new in seen] == [
+        ("climate.a", None, "heat")
+    ]
+    hass.states.async_remove("climate.a")
+    await hass.async_block_till_done()
+    assert len(seen) == 2 and seen[1][1].state == "heat" and seen[1][2] is None
+    await entry._async_process_on_unload(hass)
+    hass.states.async_set("climate.a", "off")
+    await hass.async_block_till_done()
+    assert len(seen) == 2
+
+
+async def test_removing_the_entry_removes_the_control_store(hass, hass_storage):
+    from custom_components.climatiq import async_remove_entry
+    from custom_components.climatiq.ha_host import controller_store
+
+    entry = MockConfigEntry(domain="climatiq", entry_id="abc")
+    await controller_store(hass, "abc").async_save({"paused": {}})
+    assert "climatiq.abc.control" in hass_storage
+    await async_remove_entry(hass, entry)
+    assert "climatiq.abc.control" not in hass_storage
+
+
+@pytest.mark.parametrize("defrost, ready", [("on", False), ("off", True), (None, True)])
+def test_active_defrost_blocks_device_selection(hass, defrost, ready):
+    from types import SimpleNamespace
+
+    from custom_components.climatiq.selection import DeviceSelection
+
+    hass.states.async_set("climate.a", "heat")
+    if defrost:
+        hass.states.async_set("binary_sensor.defrost", defrost)
+    data = {
+        "automatic_selection": ["climate.a"],
+        "defrost_active": "binary_sensor.defrost",
+    }
+    selection = object.__new__(DeviceSelection)
+    selection.inhibited = False
+    selection.control = SimpleNamespace(
+        host=HomeAssistantHost(hass, None),
+        entry=SimpleNamespace(data=data),
+        devices=["climate.a"],
+        data={"observed": {"climate.a": ["heat", 21, None]}},
+    )
+    assert selection._ready([{"mode": "heat"}]) is ready
