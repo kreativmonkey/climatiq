@@ -214,7 +214,8 @@ class PlantEstimator:
             and ratio < 0.35
             and not self._dropped(self._last_power)
         ):
-            return None, False
+            running = self._state == "running" and ratio > 0.18
+            return ("running" if running else None), False
         # A low reading alone cannot identify defrost. Limit the ambiguous
         # dip to five minutes after at least ten minutes of continuous running.
         # Another dip sooner than that is cycling: defrosts are not minutes apart.

@@ -275,3 +275,15 @@ def test_high_standby_does_not_latch_on_running():
             idle.append(result["compressor_state"])
     # Only the reports right at a stop may still belong to the run.
     assert idle.count("running") <= len(idle) / 4
+
+
+def test_short_cycles_at_minimum_output_after_high_load_are_counted():
+    """The learned load still reflects the high output when the cycling starts."""
+    model, before = PlantEstimator(), None
+    calibration = ([1500] * 60 + [67] * 16) * 3 + [1500] * 340
+    cycles = ([67] * 10 + [600] * 2 + [345] * 10) * 12
+    for i, power in enumerate(calibration + cycles):
+        result = sample(model, 30 * i, power, rate=0.5)
+        if i == len(calibration) - 1:
+            before = result["estimated_short_cycles"]
+    assert result["estimated_short_cycles"] - before >= 9
