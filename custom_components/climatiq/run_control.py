@@ -12,6 +12,10 @@ _LOGGER = logging.getLogger(__name__)
 AHEAD = 8
 # A single meter spike is no start: judge the median of the last ten minutes.
 WINDOW_S = 600
+# An earlier clock must last this long before later quarters are dropped.
+REWIND_S = 3600
+# How long a price-driven raise belongs to the joint planner, as there.
+PREHEAT_S = 7200
 
 
 def _roll(predict, model, frame, setpoints):
@@ -60,6 +64,7 @@ class RunControl:
         # power readings and the origins of forecasts still to be compared.
         self.models, self.power = {}, deque()
         self.origins, self.owner = deque(maxlen=AHEAD), None
+        self.rewound, self.preheats = None, {}
 
     @staticmethod
     def head(frame):
@@ -87,6 +92,14 @@ class RunControl:
             self.power.clear()
             self.origins.clear()
             self.owner = entity
+        rows = self.state.get(entity, {}).get("rows")
+        if rows and rows[-1][0] > ts:
+            # One wrong clock reading must not erase what was learned.
+            if self.rewound is None or ts < self.rewound:
+                self.rewound = ts
+            if ts - self.rewound < REWIND_S:
+                return
+        self.rewound = None
         self.power.append((ts, frame["power_w"]))
         while self.power[0][0] < ts - WINDOW_S:
             self.power.popleft()
@@ -156,21 +169,22 @@ class RunControl:
         current, step = unit["setpoint_c"], unit["step_c"]
         room = unit["room_c"]
         # So is storing cheap heat above the target.
-        if "preheat_price" in unit or (
-            window
-            and not window[0].get("flat")
-            and room >= unit["target_c"]
-            and plan["change"].get("setpoint_c", current) > current
-        ):
+        if window and not window[0].get("flat") and room >= unit["target_c"]:
+            if plan["change"].get("setpoint_c", current) > current:
+                self.preheats[unit["entity"]] = frame["ts"]
+            since = frame["ts"] - self.preheats.get(unit["entity"], float("-inf"))
+            if 0 <= since < PREHEAT_S:
+                return plan
+        if "preheat_price" in unit:
             return plan
         low, high = max(16, unit["device_min_c"]), min(30, unit["device_max_c"])
-        if unit["raise_to_c"] is not None:
-            high = min(high, unit["raise_to_c"])
+        # The trained range limits raises only. Lowering must stay possible.
+        top = high if unit["raise_to_c"] is None else min(high, unit["raise_to_c"])
         limit = unit["lower_above_c"]
         grid = [
             current + k * step
             for k in ((-2, -1, 1, 2) if step <= 0.5 else (-1, 1))
-            if low <= current + k * step <= high
+            if low <= current + k * step <= (top if k > 0 else high)
             and (room >= unit["min_c"] if k < 0 else room <= unit["max_c"])
             # Each step down must start above the limit, not just the first.
             and (k > 0 or limit is None or current + (k + 1) * step > limit)

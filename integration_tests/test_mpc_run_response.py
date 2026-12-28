@@ -192,20 +192,29 @@ def test_a_proof_expires_without_new_comparisons():
         rr.score(score, 0.1, 0.3, 1000.0)
     assert rr.proven(score, 1000.0 + rr.PROOF_S)
     assert not rr.proven(score, 1001.0 + rr.PROOF_S)
+    # One comparison later the old totals must not count as proof.
+    late = 1000.0 + 200 * 86400
+    rr.score(score, 3.0, 0.3, late)
+    assert not rr.proven(score, late) and score["n"] == 1
     # A clock set back proves nothing either.
     assert not rr.proven(score, 0.0)
 
 
-def test_recent_quarters_outweigh_old_behaviour():
-    old = learn(LatchedPlant(4), 480)[A]["rows"]
-    new = [list(r) for r in learn(LatchedPlant(5, patience=(400, 500)), 480)[A]["rows"]]
-    for row in new:
-        row[0] += old[-1][0] + 900 - 1.7e9
-    mixed = rr.start_probability(rr.fit(old + new), 2.0, 2)
-    reverse = [list(r) for r in new + old]
-    for i, row in enumerate(reverse):
-        row[0] = 900.0 * i
-    assert mixed < rr.start_probability(rr.fit(reverse), 2.0, 2)
+def test_recent_quarters_outweigh_old_behaviour(latched, monkeypatch):
+    """The unit now draws half as much again whenever it runs."""
+    old = latched[A]["rows"][-450:]
+    level, shift = rr.running_level(old), old[-1][0] + 900 - old[0][0]
+    new = [
+        [r[0] + shift, *r[1:5], r[5] * (1.5 if r[5] > level else 1), r[6]] for r in old
+    ]
+
+    def first_power():
+        constant, slope = rr.fit(old + new)["first"]
+        return constant + slope
+
+    recent = first_power()
+    monkeypatch.setattr(rr, "FORGETTING", 1.0)
+    assert recent > 1.05 * first_power()
 
 
 def test_waiting_time_restarts_after_a_gap():

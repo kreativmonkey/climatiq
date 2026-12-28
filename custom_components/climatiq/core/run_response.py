@@ -123,7 +123,8 @@ def observe(state, entity, source, reading):
     ]
     if not _valid_row(row):
         return False
-    # Quarters from the future are left over from a clock set back since.
+    # Quarters from the future are left over from a clock set back since. The
+    # caller makes sure that the earlier time is no passing error.
     while rows and rows[-1][0] > row[0]:
         rows.pop()
     if rows and row[0] < rows[-1][0] + QUARTER:
@@ -443,6 +444,9 @@ def plan(model, origin, unit, current, grid, tariff):
 
 def score(record, learned, base, now):
     """Add one pair of absolute two-hour forecast errors."""
+    if not 0 <= now - record.get("at", now) <= PROOF_S:
+        # An expired proof starts over instead of reviving with old totals.
+        record.clear()
     record["at"] = now
     record["n"] = min(record.get("n", 0) + 1, 10**6)
     record["learned"] = SCORE_DECAY * record.get("learned", 0.0) + learned

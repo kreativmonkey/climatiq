@@ -313,10 +313,28 @@ async def test_a_clock_set_back_resumes_without_future_quarters(learned):
     rig.host.clock -= timedelta(days=1)
     await rig.step(22.0, 24, 340)
     rows = rig.mpc.runs.state[A]["rows"]
-    assert rows[-1][0] <= rig.host.clock.timestamp()
-    await rig.step(22.0, 24, 340)
-    # The next quarter is new, and its power knows nothing of the old clock.
+    count = len(rows)
+    # Not before the new time has lasted.
+    assert rows[-1][0] > rig.host.clock.timestamp()
+    for _ in range(6):
+        await rig.step(22.0, 24, 340)
+    # Its power knows nothing of the old clock.
     assert rows[-1][0] == rig.host.clock.timestamp() and rows[-1][5] == 340
+    assert count - 110 < len(rows) < count
+
+
+async def test_one_wrong_clock_reading_erases_nothing(learned):
+    rig = await ready(learned)
+    await rig.step(22.2, 25, 1000, trend=0.25)
+    before = deepcopy(rig.mpc.runs.state[A]["rows"])
+    right = rig.host.clock
+    rig.host.clock = datetime(2020, 1, 1, tzinfo=UTC)
+    await rig.step(22.2, 25, 1000, trend=0.25)
+    assert "basis" not in rig.mpc.diagnostics
+    rig.host.clock = right
+    await rig.step(22.2, 25, 1000, trend=0.25)
+    rows = rig.mpc.runs.state[A]["rows"]
+    assert rows[:-1] == before[-len(rows) + 1 :] and len(rows) > 600
 
 
 async def test_an_announced_return_stays_with_the_joint_planner(learned):
@@ -415,13 +433,12 @@ def joint_plan(index=None, change=None, quarters=8):
 SLOT = {"price": 0.3, "solar_kw": 0, "flat": True}
 
 
-async def improve(learned, view, plan, window=None):
+async def improve(learned, view, plan, window=None, late=0, runs=None):
     async def run(function, *args):
         return function(*args)
 
-    rig = await ready(learned)
     unit = view["units"][0]
-    runs = rig.mpc.runs
+    runs = runs or (await ready(learned)).mpc.runs
     assert rr.observe(
         runs.state,
         A,
@@ -437,7 +454,52 @@ async def improve(learned, view, plan, window=None):
         },
     )
     runs.models[A] = rr.fit(runs.state[A]["rows"]), 1
+    view = {**view, "ts": view["ts"] + late}
     return await runs.improve(run, view, plan, window or [SLOT] * 96, None)
+
+
+async def test_lowering_stays_possible_above_the_trained_ceiling(learned):
+    out = await improve(learned, frame(raise_to_c=23.9), joint_plan())
+    assert out["change"]["setpoint_c"] == 24.0
+
+
+async def test_an_outdated_quarter_does_not_control(learned):
+    plan = joint_plan()
+    assert await improve(learned, frame(), plan, late=960) is not plan
+    assert await improve(learned, frame(), plan, late=1200) is plan
+
+
+async def test_the_current_room_temperature_is_planned_with(learned, monkeypatch):
+    seen = []
+    monkeypatch.setattr(rr, "plan", lambda *a: seen.append(a[1]) or a[3])
+    await improve(learned, frame(room_c=22.6, trend=-0.05), joint_plan())
+    assert seen[0]["room_c"] == 22.6 and seen[0]["trend"] == -0.05
+
+
+async def test_hourly_endpoints_show_the_end_of_each_hour(learned, monkeypatch):
+    monkeypatch.setattr(
+        rr,
+        "forecast",
+        lambda m, o, s: [{"room_c": i, "power_kw": 1} for i in range(len(s))],
+    )
+    out = await improve(learned, frame(), joint_plan(quarters=96))
+    assert [row[0] for row in out["rooms_c"]] == [*range(8), *range(11, 96, 4)]
+
+
+async def test_forecasts_are_compared_with_the_planners_own(learned, monkeypatch):
+    rig = await ready(learned)
+    seen = []
+
+    def own(*_args):
+        raise AssertionError
+
+    async def observe(_run, _frame, _joint, predict):
+        seen.append(predict)
+
+    monkeypatch.setattr(rig.mpc, "_predictor", lambda frame: own)
+    monkeypatch.setattr(rig.mpc.runs, "observe", observe)
+    await rig.step(22.2, 25, 1000, priority=True)
+    assert seen == [own]
 
 
 async def test_every_lowering_step_respects_the_heating_limit(learned):
@@ -460,7 +522,11 @@ async def test_raises_stop_at_the_device_and_the_trained_range(learned):
 
 
 async def test_fan_and_other_heads_stay_with_the_joint_plan(learned):
-    for plan in (joint_plan(0, {"fan": 40}), joint_plan(1, {"mode": "heat"})):
+    for plan in (
+        joint_plan(0, {"fan": 40}),
+        joint_plan(1, {"mode": "heat"}),
+        joint_plan(1, {"setpoint_c": 21}),
+    ):
         assert await improve(learned, frame(), plan) is plan
 
 
@@ -471,6 +537,13 @@ async def test_a_price_driven_preheat_stays_with_the_joint_plan(learned):
     assert await improve(learned, warm, raising, window) is raising
     held = joint_plan()
     assert await improve(learned, frame(preheat_price=0.1), held, window) is held
+    # Until the rise is confirmed, the raise must not be handed back either.
+    runs = (await ready(learned)).mpc.runs
+    assert await improve(learned, warm, raising, window, runs=runs) is raising
+    later = {**frame(room_c=22.4, setpoint_c=24.5), "ts": NOW.timestamp() + 1800}
+    assert await improve(learned, later, held, window, runs=runs) is held
+    cold = {**frame(room_c=21.7, setpoint_c=24.5), "ts": NOW.timestamp() + 2700}
+    assert await improve(learned, cold, held, window, runs=runs) is not held
 
 
 async def test_published_plan_matches_the_new_path(learned):
