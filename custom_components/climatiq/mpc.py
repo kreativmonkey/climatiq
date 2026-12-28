@@ -16,11 +16,13 @@ from .core import (
     mpc_learning,
     mpc_policy,
     response_score,
+    run_response,
 )
 from .economic_slots import slots
 from .fan_levels import _percent
 from .quality import _activity
 from .readings import BUCKET_HOURS, _modes, _read_seed, _trend, fan_window
+from .run_control import RunControl
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -209,6 +211,7 @@ def _options(native, i, p, u, now, command, learned=None):
         _LOGGER.debug("Ignoring device response threshold", exc_info=True)
         theta = None
     can_lower = _can_lower(target, p.get("head_c"), theta)
+    u.update(adjustable=not command, can_lower=can_lower)
     if command and command["index"] == i:
         if command["to_c"] >= target or can_lower:
             u["options"].append({"setpoint_c": command["to_c"]})
@@ -328,6 +331,8 @@ class PredictiveControl:
         self.store = host.storage("mpc")
         self.model, self.history = {}, {}
         self.device_response = {}
+        # When a head starts, keeps running and stops.
+        self.runs = RunControl()
         # Learned fan effects and running MPC fan trials, per head.
         self.fan_response = {}
         self.fan_action = None
@@ -402,6 +407,9 @@ class PredictiveControl:
                     self.fan_response = self._restore_response(
                         saved.get("fan_response"), fan_response.restore
                     )
+                    self.runs.state = self._restore_response(
+                        saved.get("run_response"), run_response.restore
+                    )
                     self.fan_feedback = self._restore_response(
                         saved.get("fan_feedback"), fan_feedback.restore
                     )
@@ -465,6 +473,9 @@ class PredictiveControl:
                         "forecast": self.history,
                         "device_response": self.device_response,
                         "fan_response": self.fan_response,
+                        **(
+                            {"run_response": self.runs.state} if self.runs.state else {}
+                        ),
                         **(
                             {"fan_feedback": self.fan_feedback}
                             if self.fan_feedback
@@ -1048,6 +1059,10 @@ class PredictiveControl:
                     await self.publish()
                     return None
                 self._score(self.responses, result, frame["ts"])
+                try:
+                    await self.runs.observe(self.host.run, frame, self.model)
+                except Exception:
+                    _LOGGER.debug("Skipping run response", exc_info=True)
                 if trial:
                     i, level, label, action = trial
                     self.fan_action = action
@@ -1088,6 +1103,13 @@ class PredictiveControl:
                         window,
                         self.config.get("export_eur_kwh"),
                     )
+                    if not command:
+                        try:
+                            plan = await self.runs.improve(
+                                self.host.run, frame, plan, window
+                            )
+                        except Exception:
+                            _LOGGER.debug("Keeping the joint plan", exc_info=True)
                 if priority:
                     self.diagnostics["reason"] = "native_priority"
                 elif frame["power_w"] is None:
@@ -1155,6 +1177,7 @@ class PredictiveControl:
                     for u in frame["units"]
                 },
                 "device_response": responses,
+                "run_response": self.runs.summary(),
                 "fan_response": self._fan_summary(frame, now),
                 # Day control is still validated against the joint model alone.
                 **(
@@ -1168,6 +1191,7 @@ class PredictiveControl:
                     k: plan[k]
                     for k in (
                         "reason",
+                        "basis",
                         "change",
                         "confidence",
                         "evaluations",

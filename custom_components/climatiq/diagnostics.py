@@ -51,6 +51,7 @@ ABSENCE = {
 }
 # Fields whose text ClimatIQ or Home Assistant chooses. Other text is redacted.
 CODES = {
+    "basis",
     "action",
     "actual",
     "automation_reason",
