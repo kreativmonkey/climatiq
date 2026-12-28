@@ -239,3 +239,16 @@ def test_expensive_quarters_ask_for_less_heat(latched):
     cheap = rr.plan(model, origin, unit, 24.0, grid, lambda *_: 0.0)
     dear = rr.plan(model, origin, unit, 24.0, grid, lambda *_: 30.0)
     assert dear < cheap
+
+
+def test_daily_pauses_only_fade_the_evidence():
+    """A second head heats for 13 hours each day, so nothing is compared then."""
+    score, now = {}, 0.0
+    for _ in range(5):
+        for _ in range(36):
+            now += 900
+            rr.score(score, 0.1, 0.3, now)
+        now += 15 * 3600
+        assert not rr.proven(score, now)
+    rr.score(score, 0.1, 0.3, now)
+    assert rr.proven(score, now)

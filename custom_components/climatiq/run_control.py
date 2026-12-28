@@ -94,10 +94,13 @@ class RunControl:
             self.owner = entity
         rows = self.state.get(entity, {}).get("rows")
         if rows and rows[-1][0] > ts:
-            # One wrong clock reading must not erase what was learned.
-            if self.rewound is None or ts < self.rewound:
-                self.rewound = ts
-            if ts - self.rewound < REWIND_S:
+            # Wrong clock readings must not erase what was learned. Only an
+            # earlier clock that runs on steadily for an hour is accepted.
+            since, last = self.rewound or (ts, ts)
+            if not 0 <= ts - last <= run_response.QUARTER + run_response.SLACK:
+                since = ts
+            self.rewound = since, ts
+            if ts - since < REWIND_S:
                 return
         self.rewound = None
         self.power.append((ts, frame["power_w"]))

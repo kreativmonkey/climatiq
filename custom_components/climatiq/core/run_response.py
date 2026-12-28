@@ -37,6 +37,8 @@ MIN_SCORED = 96
 ENTER, LEAVE = 1.0, 1.15
 # A proof needs recent comparisons. Long enough to survive a restart.
 PROOF_S = 12 * 3600
+# Without comparisons, half of the evidence is gone after three days.
+FADE_S = 3 * 86400
 SYMMETRY = 3.2
 MOVE_COST = 0.08
 LIMITS = ((0, 1e11), (-20, 60), (-3, 3), (5, 40), (-10, 10), (0, 5e4), (-60, 60))
@@ -444,11 +446,20 @@ def plan(model, origin, unit, current, grid, tariff):
 
 def score(record, learned, base, now):
     """Add one pair of absolute two-hour forecast errors."""
-    if not 0 <= now - record.get("at", now) <= PROOF_S:
-        # An expired proof starts over instead of reviving with old totals.
-        record.clear()
+    pause = now - record.get("at", now)
+    if not 0 <= pause <= PROOF_S:
+        # An expired proof is earned again. Daily pauses, while other heads
+        # heat, fade the evidence. A season or a wrong clock deletes it.
+        keep = 0.5 ** (pause / FADE_S) if pause > 0 else 0.0
+        record.update(
+            n=int(record["n"] * keep),
+            learned=record["learned"] * keep,
+            base=record["base"] * keep,
+            active=False,
+        )
     record["at"] = now
-    record["n"] = min(record.get("n", 0) + 1, 10**6)
+    # More than the decayed totals remember would only outlive a pause.
+    record["n"] = min(record.get("n", 0) + 1, 2 * MIN_SCORED)
     record["learned"] = SCORE_DECAY * record.get("learned", 0.0) + learned
     record["base"] = SCORE_DECAY * record.get("base", 0.0) + base
     limit = LEAVE if record.get("active") else ENTER

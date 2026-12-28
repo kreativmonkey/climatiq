@@ -594,3 +594,15 @@ async def test_a_model_that_can_no_longer_be_fitted_is_dropped(learned, monkeypa
         await rig.step(22.2, 25, 1000, trend=0.25)
     assert rig.mpc.runs.models[A][0] is None
     assert "basis" not in rig.mpc.diagnostics
+
+
+async def test_two_different_wrong_clock_readings_erase_nothing(learned):
+    rig = await ready(learned)
+    await rig.step(22.2, 25, 1000, trend=0.25)
+    right, count = rig.host.clock, len(rig.mpc.runs.state[A]["rows"])
+    for year in (1971, 2020):
+        rig.host.clock = datetime(year, 1, 1, tzinfo=UTC)
+        await rig.step(22.2, 25, 1000, trend=0.25)
+    rig.host.clock = right
+    await rig.step(22.2, 25, 1000, trend=0.25)
+    assert len(rig.mpc.runs.state[A]["rows"]) == count + 1
