@@ -97,6 +97,20 @@ Each room's `mpc_plan` then adds `drive_k`, the planned setpoint above the unit'
 
 Each room sensor exposes the joint decision in `mpc_decision`. The energy and cost estimates for the planned period describe one scenario for the whole installation. Do not sum values across rooms or cycles. A real fixed tariff is enough to show the euro total without PV or dynamic prices. With those sources, the total requires economic heating. The card labels the cost period from `cost_horizon_h`. It shows no euro figure if the first two hours lack complete prices. See [the EOS load interface](EOS.md) for the quarter-hour power forecast and how to avoid counting the AC twice.
 
+### When a unit starts, keeps running and stops
+
+Many indoor units answer a raised setpoint late, and then keep running below the setting that started them. A planner that expects an immediate effect raises again too early and overshoots. While exactly one unit is heating and a power sensor is configured, ClimatIQ records each quarter hour and learns:
+
+- two power levels, waiting and running, if the meter shows them at all;
+- how likely a start is, depending on how far the setpoint is above the unit's own reading and how long it has been waiting, and how likely a stop is;
+- how the room changes while the unit is waiting and while it is running, and the power it takes.
+
+MPC then weighs both possibilities by their probability over the next three hours and chooses that unit's setpoint. This needs about a day of quarters with at least four starts and four stops. After that, every two-hour forecast is compared with the joint model's. The learned planner takes over after 96 comparisons if its recent errors are no larger, and hands back when they exceed the joint model's by more than 15% or when no comparison was possible for 12 hours. Expect about two days before it can act.
+
+The joint planner keeps control when several units heat, when the unit's own reading or the power reading is missing, for fan changes, before an announced return, and when it stores cheap heat above the target. Corrections by the conventional controller and all limits still apply.
+
+`mpc_decision.run_response` shows, for each unit, the status (`collecting`, `observing` or `active`), the number of quarters, comparisons and starts, the error compared with the joint model (`error_ratio`) and the learned chance of a start within 15 minutes at 0, 1, 2 and 3 K. `mpc_decision.basis` is `run_response` when this planner chose the setting.
+
 ## Away and vacation
 
 Native installations expose four Home Assistant controls. Set **Return** to a future local date and time, then choose **Vacation**. Choose **Away** for shorter absences, with or without a deadline. Choosing **Home** cancels the trip and clears the deadline. Settings survive a restart and an expired trip returns to Home. Defaults are Home, an 18 °C setback floor and a 60-minute recovery budget for undated absences.
