@@ -210,8 +210,18 @@ def _options(native, i, p, u, now, command, learned=None):
     except Exception:
         _LOGGER.debug("Ignoring device response threshold", exc_info=True)
         theta = None
+    try:
+        raise_to = device_response.ceiling(learned, entity, room, u["fan"])
+    except Exception:
+        _LOGGER.debug("Ignoring device response ceiling", exc_info=True)
+        raise_to = None
     can_lower = _can_lower(target, p.get("head_c"), theta)
-    u.update(adjustable=not command, can_lower=can_lower)
+    head = p.get("head_c")
+    u.update(
+        adjustable=not command,
+        lower_above_c=None if head is None else head + (theta or 0) - 1,
+        raise_to_c=raise_to,
+    )
     if command and command["index"] == i:
         if command["to_c"] >= target or can_lower:
             u["options"].append({"setpoint_c": command["to_c"]})
@@ -459,6 +469,28 @@ class PredictiveControl:
         except Exception:
             _LOGGER.debug("Skipping device response diagnostics", exc_info=True)
             return {}
+
+    def _run_summary(self, now):
+        try:
+            return self.runs.summary(now)
+        except Exception:
+            _LOGGER.debug("Skipping run response diagnostics", exc_info=True)
+            return {}
+
+    def _predictor(self, frame):
+        """The joint model with every learned correction the planner uses."""
+        try:
+            return fan_response.wrap(
+                self.fan_response,
+                device_response.wrap(self.device_response, mpc_learning.predict),
+                {
+                    u["entity"]: sorted(self._labels(u["entity"]))
+                    for u in frame["units"]
+                },
+            )
+        except Exception:
+            _LOGGER.debug("Ignoring device response", exc_info=True)
+            return mpc_learning.predict
 
     async def save(self):
         if not self.loaded or not (self.model or self.history):
@@ -1060,7 +1092,9 @@ class PredictiveControl:
                     return None
                 self._score(self.responses, result, frame["ts"])
                 try:
-                    await self.runs.observe(self.host.run, frame, self.model)
+                    await self.runs.observe(
+                        self.host.run, frame, self.model, self._predictor(frame)
+                    )
                 except Exception:
                     _LOGGER.debug("Skipping run response", exc_info=True)
                 if trial:
@@ -1078,20 +1112,7 @@ class PredictiveControl:
                     return i, {"fan": level}, label
                 plan = {}
                 if not priority and frame["power_w"] is not None:
-                    try:
-                        predictor = fan_response.wrap(
-                            self.fan_response,
-                            device_response.wrap(
-                                self.device_response, mpc_learning.predict
-                            ),
-                            {
-                                u["entity"]: sorted(self._labels(u["entity"]))
-                                for u in frame["units"]
-                            },
-                        )
-                    except Exception:
-                        _LOGGER.debug("Ignoring device response", exc_info=True)
-                        predictor = mpc_learning.predict
+                    predictor = self._predictor(frame)
                     plan = await self.host.run(
                         partial(
                             mpc_policy.plan,
@@ -1106,7 +1127,11 @@ class PredictiveControl:
                     if not command:
                         try:
                             plan = await self.runs.improve(
-                                self.host.run, frame, plan, window
+                                self.host.run,
+                                frame,
+                                plan,
+                                window,
+                                self.config.get("export_eur_kwh"),
                             )
                         except Exception:
                             _LOGGER.debug("Keeping the joint plan", exc_info=True)
@@ -1177,7 +1202,7 @@ class PredictiveControl:
                     for u in frame["units"]
                 },
                 "device_response": responses,
-                "run_response": self.runs.summary(),
+                "run_response": self._run_summary(frame["ts"]),
                 "fan_response": self._fan_summary(frame, now),
                 # Day control is still validated against the joint model alone.
                 **(

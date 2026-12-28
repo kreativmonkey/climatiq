@@ -11,6 +11,10 @@ from integration_tests.latched_plant import LatchedPlant
 A = "climate.a"
 
 
+def FLAT(_quarter, _kilowatts):
+    return 0.3
+
+
 def quarters(plant, setpoints):
     """Quarter records of a plant driven through the given setpoints."""
     rows = []
@@ -139,44 +143,90 @@ def test_plan_hands_the_raise_back_once_the_unit_runs(latched):
         "outdoor_c": 8.0,
     }
     grid = [23.5, 24.0, 24.5, 25.0, 25.5, 26.0]
-    assert rr.plan(model, running, unit, 25.0, grid, [0.3] * 12) < 25.0
+    assert rr.plan(model, running, unit, 25.0, grid, FLAT) < 25.0
     # Cooling and not running: ask early, before the lower limit is reached.
     waiting = {**running, "trend": -0.1, "on": False, "idle": 3, "power_kw": 0.34}
     cool = {**waiting, "room_c": 21.8}
-    assert rr.plan(model, cool, unit, 23.5, [23.0, *grid], [0.3] * 12) > 23.5
+    assert rr.plan(model, cool, unit, 23.5, [23.0, *grid], FLAT) > 23.5
 
 
 def test_only_a_proven_forecast_may_control():
     score = {}
     for _ in range(rr.MIN_SCORED - 1):
-        rr.score(score, 0.1, 0.3)
-    assert not rr.proven(score)
-    rr.score(score, 0.1, 0.3)
-    assert rr.proven(score)
+        rr.score(score, 0.1, 0.3, 0.0)
+    assert not rr.proven(score, 0.0)
+    rr.score(score, 0.1, 0.3, 0.0)
+    assert rr.proven(score, 0.0)
     # Losing the advantage for good takes control away again.
     for _ in range(300):
-        rr.score(score, 0.4, 0.3)
-    assert not rr.proven(score)
+        rr.score(score, 0.4, 0.3, 0.0)
+    assert not rr.proven(score, 0.0)
     # Forecasts as good as the joint model's earn it back.
     for _ in range(600):
-        rr.score(score, 0.29, 0.3)
-    assert rr.proven(score)
+        rr.score(score, 0.29, 0.3, 0.0)
+    assert rr.proven(score, 0.0)
 
 
 def test_control_does_not_flap_around_equal_errors():
     score, changes, last = {}, 0, False
     rng = random.Random(1)
     for _ in range(3000):
-        rr.score(score, 0.3 * rng.uniform(0.5, 1.5), 0.3 * rng.uniform(0.5, 1.5))
-        changes += rr.proven(score) != last
-        last = rr.proven(score)
+        rr.score(score, 0.3 * rng.uniform(0.5, 1.5), 0.3 * rng.uniform(0.5, 1.5), 0.0)
+        changes += rr.proven(score, 0.0) != last
+        last = rr.proven(score, 0.0)
     assert changes <= 1
 
 
 def test_a_score_from_storage_keeps_its_decision(latched):
     state = json.loads(json.dumps(latched))
     for _ in range(200):
-        rr.score(state[A]["score"], 0.1, 0.3)
-    assert rr.proven(rr.restore(json.loads(json.dumps(state)))[A]["score"])
+        rr.score(state[A]["score"], 0.1, 0.3, 0.0)
+    assert rr.proven(rr.restore(json.loads(json.dumps(state)))[A]["score"], 0.0)
     state[A]["score"]["active"] = "yes"
     assert rr.restore(state) == {}
+
+
+def test_a_proof_expires_without_new_comparisons():
+    score = {}
+    for _ in range(200):
+        rr.score(score, 0.1, 0.3, 1000.0)
+    assert rr.proven(score, 1000.0 + rr.PROOF_S)
+    assert not rr.proven(score, 1001.0 + rr.PROOF_S)
+    # A clock set back proves nothing either.
+    assert not rr.proven(score, 0.0)
+
+
+def test_recent_quarters_outweigh_old_behaviour():
+    old = learn(LatchedPlant(4), 480)[A]["rows"]
+    new = [list(r) for r in learn(LatchedPlant(5, patience=(400, 500)), 480)[A]["rows"]]
+    for row in new:
+        row[0] += old[-1][0] + 900 - 1.7e9
+    mixed = rr.start_probability(rr.fit(old + new), 2.0, 2)
+    reverse = [list(r) for r in new + old]
+    for i, row in enumerate(reverse):
+        row[0] = 900.0 * i
+    assert mixed < rr.start_probability(rr.fit(reverse), 2.0, 2)
+
+
+def test_waiting_time_restarts_after_a_gap():
+    row = [0.0, 22.0, 0.0, 24.0, 1.5, 340.0, 8.0]
+    rows = [[900.0 * i, *row[1:]] for i in (0, 1, 2, 9, 10)]
+    assert rr._idle(rows, 400.0) == [1, 2, 3, 1, 2]
+
+
+def test_expensive_quarters_ask_for_less_heat(latched):
+    model = rr.fit(latched[A]["rows"])
+    unit = {"min_c": 21.5, "max_c": 23.0, "target_c": 22.25}
+    origin = {
+        "room_c": 22.3,
+        "trend": 0.0,
+        "on": True,
+        "idle": 0,
+        "power_kw": 0.7,
+        "offset_k": 1.6,
+        "outdoor_c": 8.0,
+    }
+    grid = [22.5, 23.0, 23.5, 24.0, 24.5, 25.0]
+    cheap = rr.plan(model, origin, unit, 24.0, grid, lambda *_: 0.0)
+    dear = rr.plan(model, origin, unit, 24.0, grid, lambda *_: 30.0)
+    assert dear < cheap

@@ -111,10 +111,13 @@ class Rig:
         priority=False,
         fresh=True,
         blocked=False,
+        extra=None,
+        device=(16, 30),
     ):
         host = self.host
         host.clock += timedelta(minutes=minutes)
         head = round((room + 1.6) * 2) / 2 if head is None else head
+        head = None if head == "lost" else head
         host.report(A, "heat", temperature=setpoint, fan_mode="20%")
         host.report(B, other, temperature=20, fan_mode="20%")
         for entity, value in (
@@ -125,12 +128,13 @@ class Rig:
         ):
             host.report(entity, value)
         self.mpc.prepare(host.clock, watts, 8, {}, False, fresh)
+        self.mpc.return_bands = extra or {}
         common = {
             "min_c": 21.5,
             "max_c": 23,
             "step_c": 0.5,
-            "device_min_c": 16,
-            "device_max_c": 30,
+            "device_min_c": device[0],
+            "device_max_c": device[1],
         }
         profiles = [
             {
@@ -161,7 +165,7 @@ def learned():
     for row in state[A]["rows"]:
         row[0] += shift
     for _ in range(rr.MIN_SCORED):
-        rr.score(state[A]["score"], 0.1, 0.3)
+        rr.score(state[A]["score"], 0.1, 0.3, NOW.timestamp())
     return state
 
 
@@ -292,3 +296,228 @@ async def test_forecasts_are_scored_against_the_joint_model():
     record = rig.mpc.runs.state[A]["score"]
     assert record["n"] > 100
     assert record["learned"] < record["base"]
+
+
+async def test_a_lost_probe_never_controls_on_a_frozen_state(learned):
+    rig = await ready(learned)
+    await rig.step(22.2, 25, 1000, trend=0.25)
+    assert rig.mpc.diagnostics["basis"] == "run_response"
+    for room in (22.0, 21.9, 21.8):
+        await rig.step(room, 25, 340, trend=-0.1, head="lost")
+        assert "basis" not in rig.mpc.diagnostics
+
+
+async def test_a_clock_set_back_resumes_without_future_quarters(learned):
+    rig = await ready(learned)
+    await rig.step(22.2, 25, 1000, trend=0.25)
+    rig.host.clock -= timedelta(days=1)
+    await rig.step(22.0, 24, 340)
+    rows = rig.mpc.runs.state[A]["rows"]
+    assert rows[-1][0] <= rig.host.clock.timestamp()
+    await rig.step(22.0, 24, 340)
+    # The next quarter is new, and its power knows nothing of the old clock.
+    assert rows[-1][0] == rig.host.clock.timestamp() and rows[-1][5] == 340
+
+
+async def test_an_announced_return_stays_with_the_joint_planner(learned):
+    rig = await ready(learned)
+    band = {
+        "resume_ts": NOW.timestamp() + 3600,
+        "home_min_c": 21.5,
+        "home_max_c": 23,
+    }
+    await rig.step(22.2, 25, 1000, trend=0.25, extra={A: band})
+    assert "basis" not in rig.mpc.diagnostics
+
+
+async def test_a_proof_without_new_comparisons_expires(learned):
+    rig = await ready(learned)
+    rig.mpc.runs.state[A]["score"]["at"] -= rr.PROOF_S + 3600
+    await rig.step(22.2, 25, 1000, trend=0.25)
+    assert "basis" not in rig.mpc.diagnostics
+    assert rig.mpc.diagnostics["run_response"][A]["status"] == "observing"
+
+
+async def test_one_missed_meter_report_does_not_stop_the_comparison():
+    rig = Rig()
+    await rig.mpc.load()
+    rows = quarters(LatchedPlant(6), wander(random.Random(2), 300))
+    for i, row in enumerate(rows):
+        common = {"trend": row["trend"], "head": row["head_c"], "priority": True}
+        values = row["room_c"], row["setpoint_c"], row["power_w"]
+        await rig.step(*values, minutes=8, **common)
+        await rig.step(*values, minutes=7, fresh=bool(i % 5 == 0), **common)
+        await rig.step(*values, minutes=1, **common)
+    assert rig.mpc.runs.state[A]["score"].get("n", 0) > 50
+
+
+async def test_failing_diagnostics_or_learning_cost_no_decision(learned, monkeypatch):
+    def broken(*_args, **_kwargs):
+        raise ValueError
+
+    rig = await ready(learned)
+    monkeypatch.setattr(rig.mpc.runs, "summary", broken)
+    choice = await rig.step(22.2, 25, 1000, trend=0.25)
+    assert choice[1] and rig.mpc.diagnostics["status"] == "active"
+    rig = await ready(learned)
+    monkeypatch.setattr(rr, "observe", broken)
+    assert await rig.step(22.2, 25, 1000, trend=0.25) is not None
+
+
+def frame(**changes):
+    unit = {
+        "entity": A,
+        "temperature": "sensor.a",
+        "mode": "heat",
+        "room_c": 22.2,
+        "trend": 0.25,
+        "setpoint_c": 25.0,
+        "head_c": 24.0,
+        "min_c": 21.5,
+        "max_c": 23.0,
+        "target_c": 22.25,
+        "step_c": 0.5,
+        "device_min_c": 16,
+        "device_max_c": 30,
+        "fan": 20,
+        "options": [],
+        "adjustable": True,
+        "lower_above_c": None,
+        "raise_to_c": None,
+        **changes,
+    }
+    other = {**unit, "entity": B, "temperature": "sensor.b", "mode": "off"}
+    return {
+        "ts": NOW.timestamp() + 900,
+        "outdoor_c": 8.0,
+        "power_w": 1000.0,
+        "power_fresh": True,
+        "units": [unit, other],
+    }
+
+
+def joint_plan(index=None, change=None, quarters=8):
+    ends = 8 + (quarters - 8) // 4
+    return {
+        "index": index,
+        "change": change or {},
+        "reason": "hold",
+        "steps": [{"index": index, "change": change or {}}]
+        + [{"index": None, "change": {}}] * (ends - 1),
+        "rooms_c": [[22.2, 22.0]] * ends,
+        "power_w": [500.0] * quarters,
+        "energy_kwh": 1.0,
+        "cost_eur": 0.3,
+        "cost_horizon_h": quarters // 4,
+    }
+
+
+SLOT = {"price": 0.3, "solar_kw": 0, "flat": True}
+
+
+async def improve(learned, view, plan, window=None):
+    async def run(function, *args):
+        return function(*args)
+
+    rig = await ready(learned)
+    unit = view["units"][0]
+    runs = rig.mpc.runs
+    assert rr.observe(
+        runs.state,
+        A,
+        "sensor.a",
+        {
+            "ts": view["ts"],
+            "room_c": 22.2,
+            "trend": 0.25,
+            "setpoint_c": unit["setpoint_c"],
+            "head_c": 24.0,
+            "power_w": view["power_w"],
+            "outdoor_c": 8.0,
+        },
+    )
+    runs.models[A] = rr.fit(runs.state[A]["rows"]), 1
+    return await runs.improve(run, view, plan, window or [SLOT] * 96, None)
+
+
+async def test_every_lowering_step_respects_the_heating_limit(learned):
+    free = await improve(learned, frame(), joint_plan())
+    assert free["change"]["setpoint_c"] == 24.0
+    # The first step is allowed, a second one from 24.5 is not.
+    one = await improve(learned, frame(lower_above_c=24.5), joint_plan())
+    assert one["change"]["setpoint_c"] == 24.5
+    none = await improve(learned, frame(lower_above_c=25.0), joint_plan())
+    assert none["change"].get("setpoint_c", 25.0) >= 25.0
+
+
+async def test_raises_stop_at_the_device_and_the_trained_range(learned):
+    cool = {"room_c": 21.6, "trend": -0.2, "setpoint_c": 23.0}
+    view = {**frame(**cool), "power_w": 340.0}
+    assert (await improve(learned, view, joint_plan()))["change"]["setpoint_c"] == 24.0
+    for limit in ({"raise_to_c": 23.4}, {"device_max_c": 23.0}):
+        view = {**frame(**cool, **limit), "power_w": 340.0}
+        assert (await improve(learned, view, joint_plan()))["change"] == {}
+
+
+async def test_fan_and_other_heads_stay_with_the_joint_plan(learned):
+    for plan in (joint_plan(0, {"fan": 40}), joint_plan(1, {"mode": "heat"})):
+        assert await improve(learned, frame(), plan) is plan
+
+
+async def test_a_price_driven_preheat_stays_with_the_joint_plan(learned):
+    window = [{**SLOT, "flat": False}] * 96
+    warm = frame(room_c=22.4, setpoint_c=24.0)
+    raising = joint_plan(0, {"setpoint_c": 24.5})
+    assert await improve(learned, warm, raising, window) is raising
+    held = joint_plan()
+    assert await improve(learned, frame(preheat_price=0.1), held, window) is held
+
+
+async def test_published_plan_matches_the_new_path(learned):
+    plan = joint_plan(quarters=96)
+    out = await improve(learned, frame(), plan)
+    assert len(out["rooms_c"]) == len(out["steps"]) == 30
+    assert len(out["power_w"]) == 96
+    assert out["energy_kwh"] == pytest.approx(sum(out["power_w"]) / 4000)
+    assert out["cost_eur"] == pytest.approx(0.3 * out["energy_kwh"] / 12)
+    assert all(row[1] == 22.0 for row in out["rooms_c"])
+    # A second head on the same thermometer shows the same temperature.
+    view = frame()
+    view["units"][1]["temperature"] = "sensor.a"
+    out = await improve(learned, view, joint_plan())
+    assert all(row[0] == row[1] for row in out["rooms_c"])
+
+
+async def test_cheap_solar_power_counts_in_the_plan(learned, monkeypatch):
+    seen = []
+    real = rr.plan
+
+    def spy(*args):
+        seen.append(args[-1])
+        return real(*args)
+
+    monkeypatch.setattr(rr, "plan", spy)
+    window = [{"price": 0.4, "solar_kw": 1.0, "flat": False}] * 96
+
+    async def run(function, *args):
+        return function(*args)
+
+    rig = await ready(learned)
+    await rig.step(22.2, 25, 1000, trend=0.25)
+    seen.clear()
+    view = {**frame(), "ts": rig.host.clock.timestamp()}
+    await rig.mpc.runs.improve(run, view, joint_plan(), window, 0.08)
+    tariff = seen[0]
+    assert tariff(0, 0.5) == pytest.approx(0.08)
+    assert tariff(0, 2.0) == pytest.approx(0.24)
+
+
+async def test_a_model_that_can_no_longer_be_fitted_is_dropped(learned, monkeypatch):
+    rig = await ready(learned)
+    await rig.step(22.2, 25, 1000, trend=0.25)
+    assert rig.mpc.runs.models[A][0]
+    monkeypatch.setattr(rr, "fit", lambda rows: None)
+    for _ in range(5):
+        await rig.step(22.2, 25, 1000, trend=0.25)
+    assert rig.mpc.runs.models[A][0] is None
+    assert "basis" not in rig.mpc.diagnostics

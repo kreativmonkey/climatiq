@@ -35,6 +35,8 @@ MIN_SCORED = 96
 # Control starts at equal errors and ends only at a clear loss, so that it
 # cannot flap between two planners.
 ENTER, LEAVE = 1.0, 1.15
+# A proof needs recent comparisons. Long enough to survive a restart.
+PROOF_S = 12 * 3600
 SYMMETRY = 3.2
 MOVE_COST = 0.08
 LIMITS = ((0, 1e11), (-20, 60), (-3, 3), (5, 40), (-10, 10), (0, 5e4), (-60, 60))
@@ -78,10 +80,11 @@ def _valid(dev):
         and (
             not score
             or (
-                set(score) == {"n", "learned", "base", "active"}
+                set(score) == {"n", "learned", "base", "active", "at"}
                 and type(score["n"]) is int
                 and type(score["active"]) is bool
                 and all(_number(score[k], 0, 1e6) for k in ("n", "learned", "base"))
+                and _number(score["at"], 0, 1e11)
             )
         )
     )
@@ -120,6 +123,9 @@ def observe(state, entity, source, reading):
     ]
     if not _valid_row(row):
         return False
+    # Quarters from the future are left over from a clock set back since.
+    while rows and rows[-1][0] > row[0]:
+        rows.pop()
     if rows and row[0] < rows[-1][0] + QUARTER:
         if 0 < row[0] - rows[-1][0] <= QUARTER / 2:
             rows[-1][3] = row[3]
@@ -391,28 +397,31 @@ def _discomfort(room, unit):
     )
 
 
-def plan(model, origin, unit, current, grid, prices):
+def plan(model, origin, unit, current, grid, tariff):
     """Setpoint for the next quarter: now one setting, later at most one more.
 
     Weighs the distance from the target and the energy of the waiting and the
-    running branch by their probabilities.
+    running branch by their probabilities. ``tariff(quarter, kilowatts)`` is
+    the price per kWh at that load.
     """
     offset, outdoor = origin["offset_k"], origin["outdoor_c"]
     rest = model["rest_kw"]
     settings = sorted({current, *grid})
 
-    def cost(state, price):
+    def cost(state, quarter):
         p0, t0, _, _, p1, t1, _, kw = state
         comfort = p0 * _discomfort(t0, unit) + p1 * _discomfort(t1, unit)
-        return 0.25 * (comfort + max(0, price) * (p0 * rest + p1 * kw))
+        energy = p0 * rest * max(0, tariff(quarter, rest))
+        energy += p1 * kw * max(0, tariff(quarter, kw))
+        return 0.25 * (comfort + energy)
 
     best = (float("inf"), current)
     for first in sorted(settings, key=lambda s: abs(s - current)):
         state = _branches(origin)
         total = MOVE_COST * (first != current)
-        for k, price in enumerate(prices, 1):
+        for k in range(1, HORIZON + 1):
             state = _step(model, state, first, offset, outdoor)
-            total += cost(state, price)
+            total += cost(state, k - 1)
             if total >= best[0]:
                 break
             if k in (1, 2, 4):
@@ -420,9 +429,9 @@ def plan(model, origin, unit, current, grid, prices):
                     if second == first:
                         continue
                     later, value = state, total + MOVE_COST
-                    for p in prices[k:]:
+                    for quarter in range(k, HORIZON):
                         later = _step(model, later, second, offset, outdoor)
-                        value += cost(later, p)
+                        value += cost(later, quarter)
                         if value >= best[0]:
                             break
                     else:
@@ -432,8 +441,9 @@ def plan(model, origin, unit, current, grid, prices):
     return best[1]
 
 
-def score(record, learned, base):
+def score(record, learned, base, now):
     """Add one pair of absolute two-hour forecast errors."""
+    record["at"] = now
     record["n"] = min(record.get("n", 0) + 1, 10**6)
     record["learned"] = SCORE_DECAY * record.get("learned", 0.0) + learned
     record["base"] = SCORE_DECAY * record.get("base", 0.0) + base
@@ -443,6 +453,6 @@ def score(record, learned, base):
     )
 
 
-def proven(record):
-    """Whether the forecasts of this device keep up with the joint model's."""
-    return record.get("active", False)
+def proven(record, now):
+    """Whether recent forecasts of this device keep up with the joint model's."""
+    return record.get("active", False) and 0 <= now - record["at"] <= PROOF_S

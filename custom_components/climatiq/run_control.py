@@ -4,7 +4,7 @@ from collections import deque
 import logging
 from statistics import median
 
-from .core import mpc_learning, run_response
+from .core import mpc_policy, run_response
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -14,23 +14,32 @@ AHEAD = 8
 WINDOW_S = 600
 
 
-def _roll(model, frame, setpoints):
-    """The joint model's room forecast for the only heating head."""
+def _roll(predict, model, frame, setpoints):
+    """The joint planner's room forecast for the only heating head."""
     index = next(i for i, u in enumerate(frame["units"]) if u["mode"] == "heat")
     for setpoint in setpoints:
         units = list(frame["units"])
         units[index] = {**units[index], "setpoint_c": setpoint}
-        result = mpc_learning.predict(model, frame, units)
+        result = predict(model, frame, units)
         units = [
-            {**u, "room_c": t, "trend": t - u["room_c"]}
+            {
+                **u,
+                "room_c": t,
+                "trend": t - u["room_c"],
+                # As in the planner: one ventilation impulse, ageing fan level.
+                "air_k_h": 0,
+                "fan_quarters": None
+                if u.get("fan_quarters") is None
+                else u["fan_quarters"] + 1,
+            }
             for u, t in zip(units, result["rooms_c"], strict=True)
         ]
         frame = {**frame, "units": units, "power_w": result["power_w"]}
     return frame["units"][index]["room_c"]
 
 
-def _learn(rows, origin, frame_model, model):
-    """Runs in an executor: refit, and compare two-hour-old forecasts."""
+def _learn(rows, origin, joint, predict, model):
+    """Runs in an executor: refit without a model, compare old forecasts."""
     errors = None
     if origin:
         frame, learned, start = origin
@@ -39,7 +48,7 @@ def _learn(rows, origin, frame_model, model):
             setpoints = [r[3] for r in recent[:-1]]
             actual = recent[-1][1]
             ahead = run_response.forecast(learned, start, setpoints)[-1]["room_c"]
-            base = _roll(frame_model, frame, setpoints)
+            base = _roll(predict, joint, frame, setpoints)
             errors = abs(ahead - actual), abs(base - actual)
     return run_response.fit(rows) if model is None else model, errors
 
@@ -58,19 +67,23 @@ class RunControl:
         heating = [i for i, u in enumerate(frame["units"]) if u["mode"] == "heat"]
         return heating[0] if len(heating) == 1 else None
 
-    async def observe(self, run, frame, joint):
+    async def observe(self, run, frame, joint, predict):
         """Take one reading. A finished quarter teaches and is scored.
 
-        ``run`` executes a function off the event loop.
+        ``run`` executes a function off the event loop. ``predict`` is the
+        joint planner's own room forecast, the standard to keep up with.
         """
         ts, index = frame["ts"], self.head(frame)
-        if index is None or not frame["power_fresh"] or frame["power_w"] is None:
-            self.power.clear()
-            self.origins.clear()
+        if index is None:
+            self.owner = None
+            return
+        if not frame["power_fresh"] or frame["power_w"] is None:
+            # A short gap only delays the quarter. A long one splits the rows,
+            # and split quarters are never compared.
             return
         unit = frame["units"][index]
         entity = unit["entity"]
-        if entity != self.owner:
+        if entity != self.owner or (self.power and self.power[-1][0] > ts):
             self.power.clear()
             self.origins.clear()
             self.owner = entity
@@ -98,46 +111,69 @@ class RunControl:
         origin = self.origins[0] if len(self.origins) == AHEAD else None
         # Once an hour is often enough for quarter-hour evidence.
         keep = model if age % 4 else None
-        fitted, errors = await run(_learn, rows, origin, joint, keep)
-        model = fitted or model
+        model, errors = await run(_learn, rows, origin, joint, predict, keep)
         self.models[entity] = model, age + 1
         if errors:
-            run_response.score(record["score"], *errors)
+            run_response.score(record["score"], *errors, ts)
         start = run_response.start(model, rows) if model else None
         plain = {**frame, "units": [dict(u) for u in frame["units"]]}
         self.origins.append((plain, model, start) if model else None)
 
-    def _ready(self, entity):
+    def _ready(self, entity, now):
         model = self.models.get(entity, (None, 0))[0]
         record = self.state.get(entity)
-        if model and record and run_response.proven(record["score"]):
+        if (
+            model
+            and record
+            and record["rows"]
+            # Never act on a remembered state, e.g. after the probe is lost.
+            and 0
+            <= now - record["rows"][-1][0]
+            <= run_response.QUARTER + run_response.SLACK
+            and run_response.proven(record["score"], now)
+        ):
             return model
         return None
 
-    async def improve(self, run, frame, plan, window):
+    async def improve(self, run, frame, plan, window, export):
         """The plan with this head's own setpoint path, or the plan itself."""
         index = self.head(frame)
         if index is None or not frame["power_fresh"]:
             return plan
         unit = frame["units"][index]
-        model = self._ready(unit["entity"])
+        model = self._ready(unit["entity"], frame["ts"])
         # Fan, mode and other heads stay with the joint planner.
         if (
             model is None
             or not unit.get("adjustable")
+            or unit.get("head_c") is None
+            # Heating up for a return is planned over many hours.
+            or unit.get("return_band")
             or plan["index"] not in (None, index)
             or not set(plan["change"]) <= {"setpoint_c"}
         ):
             return plan
         current, step = unit["setpoint_c"], unit["step_c"]
-        low, high = max(16, unit["device_min_c"]), min(30, unit["device_max_c"])
         room = unit["room_c"]
+        # So is storing cheap heat above the target.
+        if "preheat_price" in unit or (
+            window
+            and not window[0].get("flat")
+            and room >= unit["target_c"]
+            and plan["change"].get("setpoint_c", current) > current
+        ):
+            return plan
+        low, high = max(16, unit["device_min_c"]), min(30, unit["device_max_c"])
+        if unit["raise_to_c"] is not None:
+            high = min(high, unit["raise_to_c"])
+        limit = unit["lower_above_c"]
         grid = [
             current + k * step
             for k in ((-2, -1, 1, 2) if step <= 0.5 else (-1, 1))
             if low <= current + k * step <= high
             and (room >= unit["min_c"] if k < 0 else room <= unit["max_c"])
-            and (k > 0 or unit.get("can_lower"))
+            # Each step down must start above the limit, not just the first.
+            and (k > 0 or limit is None or current + (k + 1) * step > limit)
         ]
         rows = self.state[unit["entity"]]["rows"]
         origin = {
@@ -146,16 +182,26 @@ class RunControl:
             "trend": unit["trend"],
             "outdoor_c": frame["outdoor_c"],
         }
-        prices = [s["price"] for s in window[: run_response.HORIZON]]
-        prices += [0.3] * (run_response.HORIZON - len(prices))
+        slots = window[: run_response.HORIZON]
+        nominal = {"price": mpc_policy.NOMINAL_EUR_KWH, "solar_kw": 0}
+        slots += [nominal] * (run_response.HORIZON - len(slots))
+
+        def tariff(quarter, kilowatts):
+            return mpc_policy.effective_price(slots[quarter], export, 1000 * kilowatts)
+
         chosen = await run(
-            run_response.plan, model, origin, unit, current, grid, prices
+            run_response.plan, model, origin, unit, current, grid, tariff
         )
         path = run_response.forecast(model, origin, [chosen] * len(plan["power_w"]))
-        return self._merge(plan, index, unit, chosen, path, window)
+        shared = [
+            i
+            for i, u in enumerate(frame["units"])
+            if u["temperature"] == unit["temperature"]
+        ]
+        return self._merge(plan, index, unit, chosen, path, shared)
 
     @staticmethod
-    def _merge(plan, index, unit, chosen, path, window):
+    def _merge(plan, index, unit, chosen, path, shared):
         current = unit["setpoint_c"]
         change = {} if chosen == current else {"setpoint_c": chosen}
         if change and change not in unit["options"]:
@@ -167,7 +213,8 @@ class RunControl:
         ends = [*range(AHEAD), *range(AHEAD + 3, len(path), 4)]
         rooms = [list(r) for r in plan["rooms_c"]]
         for row, quarter in zip(rooms, ends, strict=True):
-            row[index] = path[quarter]["room_c"]
+            for i in shared:
+                row[i] = path[quarter]["room_c"]
         watts = [1000 * p["power_kw"] for p in path]
         merged = {
             **plan,
@@ -192,7 +239,7 @@ class RunControl:
                 merged["cost_eur"] = plan["cost_eur"] * after / before
         return merged
 
-    def summary(self):
+    def summary(self, now):
         out = {}
         for entity, record in self.state.items():
             model = self.models.get(entity, (None, 0))[0]
@@ -201,7 +248,7 @@ class RunControl:
                 "status": "collecting"
                 if model is None
                 else "active"
-                if run_response.proven(score)
+                if run_response.proven(score, now)
                 else "observing",
                 "quarters": len(record["rows"]),
                 "compared": score.get("n", 0),
