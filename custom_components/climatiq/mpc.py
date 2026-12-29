@@ -8,7 +8,7 @@ import logging
 from math import isfinite
 from statistics import mean
 
-from . import cadence, fan_trials, mpc_forecast, quiet
+from . import cadence, fan_trials, mpc_forecast, quiet, run_history
 from .core import (
     device_response,
     fan_feedback,
@@ -572,6 +572,58 @@ class PredictiveControl:
                     coordinator.async_update_listeners()
         except Exception:
             _LOGGER.debug("Recorder profile unavailable", exc_info=True)
+
+    async def seed_runs(self):
+        """Learn starts and stops from recorded history instead of waiting days."""
+        meter, outdoor = (
+            self.config.get(k) for k in ("power_sensor", "outdoor_temperature")
+        )
+        units = [u for u in self.native.units if u.get("temperature")]
+        if not (self.loaded and self.host.celsius and meter and outdoor):
+            return
+        # Heads that never heated alone have no record and no reason to look again.
+        known = [
+            self.runs.state[u["climate"]]
+            for u in units
+            if u["climate"] in self.runs.state
+        ]
+        if len(units) != len(self.native.units) or (
+            known and all(record.get("seeded") for record in known)
+        ):
+            return
+        try:
+            now = self.host.now().timestamp()
+            start = now - run_history.SPAN_S - 3600
+            states = await self.host.recorded(
+                {outdoor}
+                | {u["climate"] for u in units}
+                | {u["temperature"] for u in units},
+                start,
+                now,
+            )
+            power = await self.host.power_means(meter, start, now)
+            past = await self.host.run(
+                run_history.Recorded, units, outdoor, states, power
+            )
+            found = await self.host.run(past.quarters, now)
+            added = 0
+            for unit in units:
+                entity = unit["climate"]
+                if readings := found.get(entity):
+                    added += await self.runs.seed(
+                        self.host.run,
+                        entity,
+                        unit["temperature"],
+                        readings,
+                        past.frame,
+                        self.model,
+                        self._predictor(past.frame(readings[-1]["ts"])),
+                    )
+            if added:
+                _LOGGER.info("Learned starts and stops from %d past quarters", added)
+                await self.save()
+        except Exception:
+            _LOGGER.debug("Recorded starts and stops unavailable", exc_info=True)
 
     async def publish(self, plan=None, window=None):
         async with self._profile_lock:

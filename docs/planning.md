@@ -105,7 +105,9 @@ Many indoor units answer a raised setpoint late, and then keep running below the
 - how likely a start is, depending on how far the setpoint is above the unit's own reading and how long it has been waiting, and how likely a stop is;
 - how the room changes while the unit is waiting and while it is running, and the power it takes.
 
-MPC then weighs both possibilities by their probability over the next three hours and chooses that unit's setpoint. This needs about a day of quarters with at least four starts and four stops. After that, every two-hour forecast is compared with the joint model's. The learned planner takes over after 96 comparisons if its recent errors are no larger, and hands back when they exceed the joint model's by more than 15% or when no comparison was possible for 12 hours. Expect about two days before it can act.
+MPC then weighs both possibilities by their probability over the next three hours and chooses that unit's setpoint. This needs about a day of quarters with at least four starts and four stops. After that, every two-hour forecast is compared with the joint model's. The learned planner takes over after 96 comparisons if its recent errors are no larger, and hands back when they exceed the joint model's by more than 15% or when no comparison was possible for 12 hours.
+
+If the Recorder holds earlier operation, ClimatIQ reads up to ten days of it once in the background after a start and learns from those quarters immediately. Every recorded forecast uses only the quarters before it and must keep up with the joint model like a live one. Without usable history, expect about two days before the learned planner can act. Recorded quarters are skipped while several units heated, or while a room, outdoor or power reading was missing.
 
 The joint planner keeps control when several units heat, when the unit's own reading or the power reading is missing, for fan changes, before an announced return, and when it stores cheap heat above the target. Corrections by the conventional controller and all limits still apply.
 

@@ -120,6 +120,22 @@ def recorder_quarters(hass, entity, now):
     return buckets
 
 
+def recorder_means(hass, entity, start, end):
+    """Five-minute meter means as (start, watts), in Recorder's executor."""
+    from homeassistant.components.recorder.statistics import statistics_during_period
+
+    rows = statistics_during_period(
+        hass,
+        datetime.fromtimestamp(start, UTC),
+        datetime.fromtimestamp(end, UTC),
+        {entity},
+        "5minute",
+        {"power": "W"},
+        {"mean"},
+    ).get(entity, [])
+    return [(r["start"], r["mean"]) for r in rows if _watts(r.get("mean"))]
+
+
 def merge_quarters(history, buckets):
     """Keep live and restored samples, including partially covered quarters."""
     if not buckets:
