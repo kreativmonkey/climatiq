@@ -337,3 +337,35 @@ def test_a_fluctuating_standby_is_no_defrost(past):
         for p in (calm, pulse)
     ]
     assert kept[1] >= 0.98 * kept[0] > 600
+
+
+@pytest.mark.parametrize("minutes", [7, 8, 10])
+def test_a_defrost_within_a_bucket_is_found_too(past, minutes):
+    """Five-minute means then show a partly lowered bucket on either side."""
+    states, power = past
+    cold, signal = with_defrosts(states, power, 15)
+    starts = [ts for ts, state, _ in signal if state == "on"]
+    before = dict(power)
+    mixed = []
+    for ts, _ in power:
+        share = max(
+            (
+                min(ts + 300, s + 150 + 60 * minutes) - max(ts, s + 150)
+                for s in starts
+                if s - 300 < ts < s + 1200
+            ),
+            default=0,
+        )
+        share = max(0, share) / 300
+        mixed.append((ts, before[ts] * (1 - share) + 60 * share))
+
+    def starts_in(meter):
+        state = {}
+        recorded = run_history.Recorded(UNITS, "sensor.o", states, meter)
+        for reading in recorded.quarters(END)[A]:
+            rr.observe(state, A, "sensor.a", reading)
+        return rr.fit(state[A]["rows"])
+
+    plain, model = starts_in(power), starts_in(mixed)
+    assert model["starts"] <= plain["starts"] + 2
+    assert rr.start_probability(model, 0, 2) < rr.start_probability(plain, 0, 2) + 0.1

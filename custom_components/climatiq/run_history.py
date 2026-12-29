@@ -8,7 +8,7 @@ from bisect import bisect_right
 from math import isfinite
 
 from .cadence import PATTERN_MAX_S
-from .core.run_response import MAX_ROWS, QUARTER, running_level
+from .core.run_response import MAX_ROWS, QUARTER
 from .fan_levels import _percent
 
 SPAN_S = MAX_ROWS * QUARTER
@@ -64,12 +64,12 @@ class Recorded:
     def _find_dips(self):
         """Short falls below half the running power before and after them."""
         found = set()
-        level = running_level([[0, 0, 0, 0, 0, w] for w in self.power.values()])
-        if level is None:
+        if not self.power:
             return found
-        # A standby that fluctuates has two levels of its own, far below a run.
+        # Far above any standby, yet below a mean that a defrost only partly
+        # covers. The waiting level would be too high for the latter.
         ordered = sorted(self.power.values())
-        level = max(level, ordered[len(ordered) * 95 // 100] / 4)
+        level = ordered[len(ordered) * 95 // 100] / 4
         for start, before in self.power.items():
             if before <= level:
                 continue
