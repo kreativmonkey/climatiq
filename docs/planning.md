@@ -113,6 +113,12 @@ The joint planner keeps control when several units heat, when the unit's own rea
 
 `mpc_decision.run_response` shows, for each unit, the status (`collecting`, `observing` or `active`), the number of quarters, comparisons and starts, the error compared with the joint model (`error_ratio`) and the learned chance of a start within 15 minutes at 0, 1, 2 and 3 K. `mpc_decision.basis` is `run_response` when this planner chose the setting.
 
+### When a room is usually in use
+
+Each indoor unit can take optional **Presence sensors** (occupancy or motion). ClimatIQ reads their recorded history once a day and learns on what share of days the room was in use at each hour. With at least three days, it lowers the comfort target inside your range in hours in which the room is usually empty, by at most a quarter of the range. In the busiest hours the target stays where it is. An hour counts as used if the next one is, so that the room is ready in time. Your limits stay the same.
+
+The current presence never switches anything. If a sensor fails, the last learned pattern stays. A sensor that shows the same at every hour, for example because it hangs, is ignored. `mpc_decision.room_use` shows the status, the usual share for this hour and the current shift. It is left out of the diagnostics download, because it would show when nobody is there. Room use needs MPC and the Recorder.
+
 ## Away and vacation
 
 Native installations expose four Home Assistant controls. Set **Return** to a future local date and time, then choose **Vacation**. Choose **Away** for shorter absences, with or without a deadline. Choosing **Home** cancels the trip and clears the deadline. Settings survive a restart and an expired trip returns to Home. Defaults are Home, an 18 °C setback floor and a 60-minute recovery budget for undated absences.

@@ -25,6 +25,7 @@ CORE = (
     "core/mpc_learning.py",
     "core/device_response.py",
     "core/run_response.py",
+    "core/activity.py",
     "core/fan_feedback.py",
     "core/fan_response.py",
     "core/heating.py",
