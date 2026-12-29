@@ -263,7 +263,7 @@ def with_defrosts(states, power, minutes):
 
 
 @pytest.mark.parametrize("minutes", [5, 10])
-@pytest.mark.parametrize("sensor", [True, False])
+@pytest.mark.parametrize("sensor", ["reports", "empty", "offline", None])
 def test_a_defrost_is_neither_a_stop_nor_a_start(past, minutes, sensor):
     states, power = past
 
@@ -276,6 +276,10 @@ def test_a_defrost_is_neither_a_stop_nor_a_start(past, minutes, sensor):
     plain = learned(UNITS, "sensor.o", states, power)
     cold, signal = with_defrosts(states, power, minutes)
     assert len(signal) > 20
+    if sensor == "empty":
+        signal = []
+    elif sensor == "offline":
+        signal = [(signal[0][0], "unavailable", {})]
     name = "binary_sensor.defrost" if sensor else None
     model = learned(
         UNITS, "sensor.o", {**states, "binary_sensor.defrost": signal}, cold, name
@@ -322,3 +326,14 @@ async def test_history_without_older_quarters_is_not_read_again(past, trained):
     await rig.mpc.seed_runs()
     await rig.mpc.seed_runs()
     assert rig.host.reads == 1
+
+
+def test_a_fluctuating_standby_is_no_defrost(past):
+    states, power = past
+    calm = [(t, 8.0 if w < 400 else w) for t, w in power]
+    pulse = [(t, 25.0 if w == 8 and n % 4 == 0 else w) for n, (t, w) in enumerate(calm)]
+    kept = [
+        len(run_history.Recorded(UNITS, "sensor.o", states, p).quarters(END)[A])
+        for p in (calm, pulse)
+    ]
+    assert kept[1] >= 0.98 * kept[0] > 600

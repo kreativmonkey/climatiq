@@ -8,7 +8,7 @@ from bisect import bisect_right
 from math import isfinite
 
 from .cadence import PATTERN_MAX_S
-from .core.run_response import MAX_ROWS, QUARTER
+from .core.run_response import MAX_ROWS, QUARTER, running_level
 from .fan_levels import _percent
 
 SPAN_S = MAX_ROWS * QUARTER
@@ -59,32 +59,41 @@ class Recorded:
         self.units, self.outdoor, self.defrost = units, outdoor, defrost
         self.states = {k: Series(v) for k, v in states.items()}
         self.power = {int(start): watts for start, watts in power}
-        self.dips = set() if defrost else self._find_dips()
+        self.dips = self._find_dips()
 
     def _find_dips(self):
-        """Short falls below half the power before and after them."""
+        """Short falls below half the running power before and after them."""
         found = set()
+        level = running_level([[0, 0, 0, 0, 0, w] for w in self.power.values()])
+        if level is None:
+            return found
+        # A standby that fluctuates has two levels of its own, far below a run.
+        ordered = sorted(self.power.values())
+        level = max(level, ordered[len(ordered) * 95 // 100] / 4)
         for start, before in self.power.items():
+            if before <= level:
+                continue
             low = []
             for k in range(1, DIP + 2):
                 at = start + k * BUCKET
                 watts = self.power.get(at)
                 if watts is None:
                     break
-                if watts >= before / 2:
-                    # A return to full power, not a slow new start.
+                if watts < before / 2:
+                    low.append(at)
+                    continue
+                if watts > level:
                     found.update(low)
-                    break
-                low.append(at)
+                break
         return found
 
     def _defrosting(self, ts):
-        if self.defrost:
-            series = self.states.get(self.defrost)
-            if series is None:
-                return False
+        """The sensor decides while it reports, the meter otherwise."""
+        series = self.states.get(self.defrost)
+        if series:
             rows = [series.at(ts - QUARTER), *series.between(ts - QUARTER, ts)]
-            return any(row and row[1] == "on" for row in rows)
+            if all(row and row[1] in ("on", "off") for row in rows):
+                return any(row[1] == "on" for row in rows)
         last = int(ts // BUCKET) * BUCKET - BUCKET
         return any(last - k * BUCKET in self.dips for k in range(3))
 
