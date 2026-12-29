@@ -232,6 +232,14 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return False
         return state is not None or entry is not None
 
+    def _is_presence(self, entity_id: Any) -> bool:
+        if not isinstance(entity_id, str) or not entity_id.startswith("binary_sensor."):
+            return False
+        return (
+            self.hass.states.get(entity_id) is not None
+            or er.async_get(self.hass).async_get(entity_id) is not None
+        )
+
     def _suggest_temperature(self, climate: str) -> str | None:
         if (area := self._area(climate)) is None:
             return None
@@ -1158,6 +1166,12 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     unit["fan_feedback"] = feedback
                 else:
                     errors["fan_feedback"] = "invalid_fan_feedback"
+            unit.pop("activity", None)
+            if presence := user_input.get("activity"):
+                if all(self._is_presence(entity) for entity in presence):
+                    unit["activity"] = list(dict.fromkeys(presence))
+                else:
+                    errors["activity"] = "invalid_activity"
             unit.pop("step_override_c", None)
             if humidity:
                 unit["humidity"] = humidity
@@ -1200,6 +1214,13 @@ class ClimatIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 # Any sensor: numeric (vibration, rpm, %) or text (speed names).
                 vol.Optional("fan_feedback"): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="sensor")
+                ),
+                vol.Optional("activity"): selector.EntitySelector(
+                    selector.EntitySelectorConfig(
+                        domain="binary_sensor",
+                        device_class=["occupancy", "motion", "presence"],
+                        multiple=True,
+                    )
                 ),
                 vol.Optional("step_override_c"): selector.SelectSelector(
                     selector.SelectSelectorConfig(

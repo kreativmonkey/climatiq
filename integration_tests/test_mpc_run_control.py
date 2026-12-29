@@ -566,7 +566,7 @@ async def test_cheap_solar_power_counts_in_the_plan(learned, monkeypatch):
     real = rr.plan
 
     def spy(*args):
-        seen.append(args[-1])
+        seen.append(args[5])
         return real(*args)
 
     monkeypatch.setattr(rr, "plan", spy)

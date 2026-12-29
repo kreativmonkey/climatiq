@@ -222,6 +222,9 @@ def _entities(value):
             yield from _entities(item)
 
 
+ABSENT = {"state": None, "reported_s_ago": None}
+
+
 def _source(hass, entity):
     state = hass.states.get(entity)
     registry = er.async_get(hass).async_get(entity)
@@ -285,7 +288,8 @@ def _native(native):
 
 def _mpc(mpc):
     # Planned consumption would show the return from an absence.
-    planned = ("power_w", "energy_kwh", "cost_eur")
+    # The usual use of a room would show when nobody is there.
+    planned = ("power_w", "energy_kwh", "cost_eur", "room_use")
     return {
         "decision": {k: v for k, v in mpc.diagnostics.items() if k not in planned},
         "samples": mpc.model.get("samples", 0),
@@ -309,6 +313,7 @@ def _history(learning):
 
 async def async_get_config_entry_diagnostics(hass, entry):
     entities = list(dict.fromkeys(_entities(entry.data)))
+    presence = {e for u in entry.data.get("units", ()) for e in u.get("activity", ())}
     states = [state for entity in entities if (state := hass.states.get(entity))]
     redactor = _Redactor(
         label
@@ -322,7 +327,11 @@ async def async_get_config_entry_diagnostics(hass, entry):
 
     sections = {
         "config": lambda: entry.data,
-        "sources": lambda: {e: _source(hass, e) for e in entities},
+        # Whether someone is in a room right now is nobody else's business.
+        "sources": lambda: {
+            e: {**_source(hass, e), **(ABSENT if e in presence else {})}
+            for e in entities
+        },
     }
     # A failed setup is exactly when a report is needed.
     coordinator = getattr(entry, "runtime_data", None)

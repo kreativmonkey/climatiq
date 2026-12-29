@@ -107,6 +107,10 @@ async def async_setup_entry(hass, entry):
     if coordinator.native:
         trip.schedule()
         coordinator.native.start()
+        if coordinator.native.mpc and "recorder" in hass.config.components:
+            entry.async_create_background_task(
+                hass, coordinator.native.mpc.learn_activity(), "ClimatIQ room use"
+            )
         if (
             coordinator.native.mpc
             and entry.data.get("power_sensor")

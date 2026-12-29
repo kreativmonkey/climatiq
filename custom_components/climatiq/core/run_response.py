@@ -388,8 +388,8 @@ def forecast(model, origin, setpoints):
     return out
 
 
-def _discomfort(room, unit):
-    low, high, target = unit["min_c"], unit["max_c"], unit["target_c"]
+def _discomfort(room, unit, target):
+    low, high = unit["min_c"], unit["max_c"]
     cold, hot = max(0.0, low + 0.05 - room), max(0.0, room - high + 0.05)
     return (
         SYMMETRY * (_clip(room, low, high) - target) ** 2
@@ -400,20 +400,23 @@ def _discomfort(room, unit):
     )
 
 
-def plan(model, origin, unit, current, grid, tariff):
+def plan(model, origin, unit, current, grid, tariff, targets=None):
     """Setpoint for the next quarter: now one setting, later at most one more.
 
     Weighs the distance from the target and the energy of the waiting and the
     running branch by their probabilities. ``tariff(quarter, kilowatts)`` is
-    the price per kWh at that load.
+    the price per kWh at that load, ``targets`` the target of each quarter.
     """
+    targets = targets or [unit["target_c"]] * HORIZON
     offset, outdoor = origin["offset_k"], origin["outdoor_c"]
     rest = model["rest_kw"]
     settings = sorted({current, *grid})
 
     def cost(state, quarter):
         p0, t0, _, _, p1, t1, _, kw = state
-        comfort = p0 * _discomfort(t0, unit) + p1 * _discomfort(t1, unit)
+        target = targets[quarter]
+        comfort = p0 * _discomfort(t0, unit, target)
+        comfort += p1 * _discomfort(t1, unit, target)
         energy = p0 * rest * max(0, tariff(quarter, rest))
         energy += p1 * kw * max(0, tariff(quarter, kw))
         return 0.25 * (comfort + energy)

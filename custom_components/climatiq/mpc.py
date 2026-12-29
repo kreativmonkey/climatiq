@@ -10,6 +10,7 @@ from statistics import mean
 
 from . import cadence, fan_trials, mpc_forecast, quiet, run_history
 from .core import (
+    activity,
     device_response,
     fan_feedback,
     fan_response,
@@ -343,6 +344,8 @@ class PredictiveControl:
         self.device_response = {}
         # When a head starts, keeps running and stops.
         self.runs = RunControl()
+        # When each room is usually in use, from optional presence sensors.
+        self.activity, self.activity_read = {}, None
         # Learned fan effects and running MPC fan trials, per head.
         self.fan_response = {}
         self.fan_action = None
@@ -422,6 +425,9 @@ class PredictiveControl:
                     )
                     self.fan_feedback = self._restore_response(
                         saved.get("fan_feedback"), fan_feedback.restore
+                    )
+                    self.activity = self._restore_response(
+                        saved.get("activity"), activity.restore
                     )
                     self.imported = (
                         self.model.get("samples", 0)
@@ -508,6 +514,7 @@ class PredictiveControl:
                         **(
                             {"run_response": self.runs.state} if self.runs.state else {}
                         ),
+                        **({"activity": self.activity} if self.activity else {}),
                         **(
                             {"fan_feedback": self.fan_feedback}
                             if self.fan_feedback
@@ -632,7 +639,85 @@ class PredictiveControl:
         except Exception:
             _LOGGER.debug("Recorded starts and stops unavailable", exc_info=True)
 
+    async def learn_activity(self):
+        """Read when rooms were in use. Without news, the last profile stays."""
+        now = self.host.now().timestamp()
+        self.activity_read = now
+        wanted = {
+            u["climate"]: u["activity"] for u in self.native.units if u.get("activity")
+        }
+        if not wanted:
+            return
+        try:
+            past = await self.host.recorded(
+                {s for sources in wanted.values() for s in sources},
+                activity.start_of(now, self.host.zone),
+                now,
+            )
+            for entity, sources in wanted.items():
+                shares = await self.host.run(
+                    activity.learn,
+                    [past.get(s, []) for s in sources],
+                    now,
+                    self.host.zone,
+                )
+                if shares:
+                    self.activity[entity] = {
+                        "sources": list(sources),
+                        "shares": shares,
+                    }
+        except Exception:
+            _LOGGER.debug("Presence history unavailable", exc_info=True)
+
+    def _activity_due(self):
+        """Once a day. The first read belongs to setup."""
+        return (
+            self.activity_read is not None
+            and self.host.now().timestamp() - self.activity_read >= 86400
+            and any(u.get("activity") for u in self.native.units)
+        )
+
+    def _usage(self, index):
+        """Learned hourly use, if it stems from the sensors configured now."""
+        record = self.activity.get(self.native.devices[index])
+        sources = self.native.units[index].get("activity")
+        if record and sources and set(record["sources"]) == set(sources):
+            return record["shares"]
+        return None
+
+    def _targets(self, index, profile, target):
+        """The comfort target now and at each change over the next day."""
+        low, high = profile["min_c"], profile["max_c"]
+        if not (shares := self._usage(index)):
+            return {"target_c": target}
+        path = [
+            (ts, min(high, max(low, target + shift)))
+            for ts, shift in activity.coming(
+                shares, self.meter["ts"], self.host.zone, low, high
+            )
+        ]
+        return {"target_c": path[0][1], "target_path": path}
+
+    def _usage_summary(self, units):
+        out = {}
+        local = self.host.local(self.host.now())
+        for i, p in enumerate(units):
+            if self.native.units[i].get("activity"):
+                out[self.native.devices[i]] = {"status": "collecting"}
+                if shares := self._usage(i):
+                    out[self.native.devices[i]] = {
+                        "status": "active",
+                        "shift_k": round(
+                            activity.shift(shares, local, p["min_c"], p["max_c"]), 2
+                        ),
+                        "used_share": shares[local.hour],
+                    }
+        return out
+
     async def publish(self, plan=None, window=None):
+        if self._activity_due():
+            self.activity_read = self.host.now().timestamp()
+            self.host.task(self.learn_activity(), "ClimatIQ room use")
         async with self._profile_lock:
             await self._publish(plan, window)
 
@@ -726,7 +811,7 @@ class PredictiveControl:
                     "room_c": samples[-1][1],
                     "min_c": p["min_c"],
                     "max_c": p["max_c"],
-                    "target_c": mpc_policy.comfort_target(p, preference),
+                    **self._targets(i, p, mpc_policy.comfort_target(p, preference)),
                     "setpoint_c": p["setpoint_c"],
                     "fan": _level(
                         quiet.fan_label(device, self.native.units[i], self.config)
@@ -1262,6 +1347,7 @@ class PredictiveControl:
                 },
                 "device_response": responses,
                 "run_response": self._run_summary(frame["ts"]),
+                "room_use": self._usage_summary(units),
                 "fan_response": self._fan_summary(frame, now),
                 # Day control is still validated against the joint model alone.
                 **(

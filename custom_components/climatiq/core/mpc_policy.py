@@ -167,6 +167,16 @@ def comfort_target(unit, preference):
     return (low + high) / 2
 
 
+def target_at(unit, ts):
+    """The unit's target at a time, following known changes during the day."""
+    target = unit.get("target_c", (unit["min_c"] + unit["max_c"]) / 2)
+    for start, value in unit.get("target_path") or ():
+        if start > ts:
+            break
+        target = value
+    return target
+
+
 def _comfort(unit, temp, confidence, preceding, target):
     """Asymmetric discomfort, with a reserve for uncertain forecasts near the band."""
     # The reserve is capped for narrow comfort bands. Penalize the cold side
@@ -255,8 +265,11 @@ def _advance(path, move, predict, state, slot, export, terminal, secondary=0):
                 "min_c": low,
                 "max_c": high,
                 "target_c": band.get("home_target_c", (low + high) / 2),
+                "target_path": None,
                 "return_band": None,
             }
+        elif u.get("target_path"):
+            u = {**u, "target_c": target_at(u, frame["ts"] + 900)}
         delta = t - u["room_c"]
         target = u.get("target_c", (u["min_c"] + u["max_c"]) / 2)
         target = max(u["min_c"], min(target, u["max_c"]))

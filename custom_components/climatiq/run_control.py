@@ -279,8 +279,12 @@ class RunControl:
         def tariff(quarter, kilowatts):
             return mpc_policy.effective_price(slots[quarter], export, 1000 * kilowatts)
 
+        targets = [
+            mpc_policy.target_at(unit, frame["ts"] + run_response.QUARTER * k)
+            for k in range(1, run_response.HORIZON + 1)
+        ]
         chosen = await run(
-            run_response.plan, model, origin, unit, current, grid, tariff
+            run_response.plan, model, origin, unit, current, grid, tariff, targets
         )
         path = run_response.forecast(model, origin, [chosen] * len(plan["power_w"]))
         shared = [
