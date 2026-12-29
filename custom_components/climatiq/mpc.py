@@ -578,6 +578,7 @@ class PredictiveControl:
         meter, outdoor = (
             self.config.get(k) for k in ("power_sensor", "outdoor_temperature")
         )
+        defrost = self.config.get("defrost_active")
         units = [u for u in self.native.units if u.get("temperature")]
         if not (self.loaded and self.host.celsius and meter and outdoor):
             return
@@ -596,6 +597,7 @@ class PredictiveControl:
             start = now - run_history.SPAN_S - 3600
             states = await self.host.recorded(
                 {outdoor}
+                | ({defrost} if defrost else set())
                 | {u["climate"] for u in units}
                 | {u["temperature"] for u in units},
                 start,
@@ -603,9 +605,12 @@ class PredictiveControl:
             )
             power = await self.host.power_means(meter, start, now)
             past = await self.host.run(
-                run_history.Recorded, units, outdoor, states, power
+                run_history.Recorded, units, outdoor, states, power, defrost
             )
             found = await self.host.run(past.quarters, now)
+            # The Recorder read tells no quiet setting, which the joint model
+            # uses. Without it, only live forecasts are a fair comparison.
+            fair = not any(u.get("quiet_control") for u in units)
             added = 0
             for unit in units:
                 entity = unit["climate"]
@@ -616,9 +621,11 @@ class PredictiveControl:
                         unit["temperature"],
                         readings,
                         past.frame,
-                        self.model,
+                        self.model if fair else {},
                         self._predictor(past.frame(readings[-1]["ts"])),
                     )
+                elif entity in self.runs.state:
+                    self.runs.state[entity]["seeded"] = True
             if added:
                 _LOGGER.info("Learned starts and stops from %d past quarters", added)
                 await self.save()

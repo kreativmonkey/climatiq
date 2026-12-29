@@ -368,7 +368,12 @@ async def test_recorded_runs_come_from_the_recorder(hass):
                 (
                     end,
                     "heat",
-                    {"temperature": 24, "current_temperature": 23.5, "fan_mode": None},
+                    {
+                        "temperature": 24,
+                        "current_temperature": 23.5,
+                        "fan_mode": None,
+                        "hvac_action": None,
+                    },
                 )
             ]
         }

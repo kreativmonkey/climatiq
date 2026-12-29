@@ -7,13 +7,17 @@ installation, or a new learning method, days of collecting the same again.
 from bisect import bisect_right
 from math import isfinite
 
+from .cadence import PATTERN_MAX_S
 from .core.run_response import MAX_ROWS, QUARTER
 from .fan_levels import _percent
 
 SPAN_S = MAX_ROWS * QUARTER
 BUCKET = 300
-# As in the live frame: an older room reading is no current reading.
-ROOM_MAX_AGE_S = 1800
+# The Recorder stores changes only. A steady room is quiet for hours, and a lost
+# sensor ends with its own row, so this is the live limit for plausible silence.
+ROOM_MAX_AGE_S = PATTERN_MAX_S
+# Longest power dip within a run that is taken for a defrost, in buckets.
+DIP = 3
 
 
 def _number(value, low, high):
@@ -37,18 +41,52 @@ class Series:
             return None
         return self.rows[i]
 
+    def between(self, start, end):
+        return self.rows[
+            bisect_right(self.stamps, start) : bisect_right(self.stamps, end)
+        ]
+
 
 class Recorded:
     """Frames of the past, shaped as the live controller builds them.
 
     ``states`` holds (timestamp, state, attributes) per entity, ``power`` the
-    five-minute means of the meter as (start, watts).
+    five-minute means of the meter as (start, watts). Live control opens no
+    quarter during a defrost, so those times are left out here as well.
     """
 
-    def __init__(self, units, outdoor, states, power):
-        self.units, self.outdoor = units, outdoor
+    def __init__(self, units, outdoor, states, power, defrost=None):
+        self.units, self.outdoor, self.defrost = units, outdoor, defrost
         self.states = {k: Series(v) for k, v in states.items()}
         self.power = {int(start): watts for start, watts in power}
+        self.dips = set() if defrost else self._find_dips()
+
+    def _find_dips(self):
+        """Short falls below half the power before and after them."""
+        found = set()
+        for start, before in self.power.items():
+            low = []
+            for k in range(1, DIP + 2):
+                at = start + k * BUCKET
+                watts = self.power.get(at)
+                if watts is None:
+                    break
+                if watts >= before / 2:
+                    # A return to full power, not a slow new start.
+                    found.update(low)
+                    break
+                low.append(at)
+        return found
+
+    def _defrosting(self, ts):
+        if self.defrost:
+            series = self.states.get(self.defrost)
+            if series is None:
+                return False
+            rows = [series.at(ts - QUARTER), *series.between(ts - QUARTER, ts)]
+            return any(row and row[1] == "on" for row in rows)
+        last = int(ts // BUCKET) * BUCKET - BUCKET
+        return any(last - k * BUCKET in self.dips for k in range(3))
 
     def _value(self, entity, ts, low, high, max_age=None):
         series = self.states.get(entity)
@@ -65,7 +103,7 @@ class Recorded:
         """What the controller would have read then, None if incomplete."""
         watts = self._watts(ts)
         outdoor = self._value(self.outdoor, ts, -60, 60)
-        if watts is None or outdoor is None:
+        if watts is None or outdoor is None or self._defrosting(ts):
             return None
         units = []
         for unit in self.units:
@@ -74,6 +112,8 @@ class Recorded:
             if row is None or row[1] not in ("heat", "off"):
                 return None
             attributes = row[2]
+            if attributes.get("hvac_action") == "defrosting":
+                return None
             setpoint = _number(attributes.get("temperature"), 5, 40)
             room = self._value(unit["temperature"], ts, 5, 35, ROOM_MAX_AGE_S)
             if room is None or setpoint is None:

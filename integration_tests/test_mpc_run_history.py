@@ -43,8 +43,8 @@ def record(days=8, seed=4, other=None):
             mode = other(n) if other else "off"
             report(ts, B, mode, temperature=20, current_temperature=23, fan_mode="20%")
             report(ts, "sensor.a", round(plant.room, 2))
-            # A quiet sensor still reports now and then.
-            report(ts, "sensor.b", 22.2 + 0.01 * (n % 2))
+            # A steady room: the Recorder stores no repeated reports.
+            report(ts, "sensor.b", 22.2 if n % 16 else 22.3)
             report(ts, "sensor.o", round(plant.outdoor, 1))
             plant.tick(setpoint)
             power.append((ts, plant.watts))
@@ -237,3 +237,88 @@ async def test_a_failing_recorder_costs_nothing(past, trained, monkeypatch, faul
     assert rig.mpc.runs.state == {}
     await rig.step(22.2, 24, 340)
     assert rig.mpc.diagnostics["status"] == "active"
+
+
+UNITS = [
+    {"climate": A, "temperature": "sensor.a"},
+    {"climate": B, "temperature": "sensor.b"},
+]
+
+
+def with_defrosts(states, power, minutes):
+    """Drops to 60 W for some minutes, 70 minutes apart, while running."""
+    out, spells, last, ran = [], [], 0, 0
+    for ts, watts in power:
+        ran = ran + 1 if watts > 600 else 0
+        # Never within the first half hour of a run.
+        if ran > 6 and ts - last > 4200:
+            last = ts
+            spells.append((ts, ts + 60 * minutes))
+        cold = spells and spells[-1][0] <= ts < spells[-1][1]
+        out.append((ts, 60.0 if cold else watts))
+    signal = [(states[A][0][0], "off", {})]
+    for start, end in spells:
+        signal += [(start, "on", {}), (end, "off", {})]
+    return out, signal
+
+
+@pytest.mark.parametrize("minutes", [5, 10])
+@pytest.mark.parametrize("sensor", [True, False])
+def test_a_defrost_is_neither_a_stop_nor_a_start(past, minutes, sensor):
+    states, power = past
+
+    def learned(*args):
+        state = {}
+        for reading in run_history.Recorded(*args).quarters(END)[A]:
+            rr.observe(state, A, "sensor.a", reading)
+        return rr.fit(state[A]["rows"])
+
+    plain = learned(UNITS, "sensor.o", states, power)
+    cold, signal = with_defrosts(states, power, minutes)
+    assert len(signal) > 20
+    name = "binary_sensor.defrost" if sensor else None
+    model = learned(
+        UNITS, "sensor.o", {**states, "binary_sensor.defrost": signal}, cold, name
+    )
+    assert model["starts"] <= plain["starts"]
+    weak = [rr.start_probability(m, 0, 2) for m in (plain, model)]
+    assert abs(weak[0] - weak[1]) < 0.1
+
+
+def test_a_reported_defrost_opens_no_quarter(past):
+    states, power = past
+    last = {
+        "temperature": 24,
+        "current_temperature": 24,
+        "fan_mode": "20%",
+        "hvac_action": "defrosting",
+    }
+    states = {**states, A: [*states[A], (END - 1000, "heat", last)]}
+    assert run_history.Recorded(UNITS, "sensor.o", states, power).frame(END) is None
+
+
+async def test_unrecorded_quiet_settings_leave_the_proof_to_live_forecasts(
+    past, trained
+):
+    rig = await rig_for(past, trained)
+    rig.native.units[0]["quiet_control"] = {"kind": "fan_mode", "label": "Silent"}
+    await rig.mpc.seed_runs()
+    record = rig.mpc.runs.state[A]
+    assert len(record["rows"]) > 700 and record["score"] == {}
+
+
+async def test_history_without_older_quarters_is_not_read_again(past, trained):
+    rig = await rig_for(past, trained)
+    reading = {
+        "ts": END - 9 * 86400,
+        "room_c": 22.0,
+        "trend": 0.0,
+        "setpoint_c": 24,
+        "head_c": 23.5,
+        "power_w": 340,
+        "outdoor_c": 8,
+    }
+    rr.observe(rig.mpc.runs.state, A, "sensor.a", reading)
+    await rig.mpc.seed_runs()
+    await rig.mpc.seed_runs()
+    assert rig.host.reads == 1

@@ -115,7 +115,12 @@ class HomeAssistantHost:
                         state.state,
                         {
                             k: state.attributes.get(k)
-                            for k in ("temperature", "current_temperature", "fan_mode")
+                            for k in (
+                                "temperature",
+                                "current_temperature",
+                                "fan_mode",
+                                "hvac_action",
+                            )
                         },
                     )
                     for state in states

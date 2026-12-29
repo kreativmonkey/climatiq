@@ -184,6 +184,8 @@ class RunControl:
 
         record, old, live = merged()
         if not old or (record or {}).get("seeded"):
+            if record:
+                record["seeded"] = True
             return 0
         score = {}
         if joint and joint.get("samples", 0) >= run_response.MIN_SCORED:
