@@ -8,7 +8,7 @@ import logging
 from math import isfinite
 from statistics import mean
 
-from . import cadence, fan_trials, mpc_forecast, quiet
+from . import cadence, fan_trials, mpc_forecast, quiet, run_history
 from .core import (
     device_response,
     fan_feedback,
@@ -572,6 +572,65 @@ class PredictiveControl:
                     coordinator.async_update_listeners()
         except Exception:
             _LOGGER.debug("Recorder profile unavailable", exc_info=True)
+
+    async def seed_runs(self):
+        """Learn starts and stops from recorded history instead of waiting days."""
+        meter, outdoor = (
+            self.config.get(k) for k in ("power_sensor", "outdoor_temperature")
+        )
+        defrost = self.config.get("defrost_active")
+        units = [u for u in self.native.units if u.get("temperature")]
+        if not (self.loaded and self.host.celsius and meter and outdoor):
+            return
+        # Heads that never heated alone have no record and no reason to look again.
+        known = [
+            self.runs.state[u["climate"]]
+            for u in units
+            if u["climate"] in self.runs.state
+        ]
+        if len(units) != len(self.native.units) or (
+            known and all(record.get("seeded") for record in known)
+        ):
+            return
+        try:
+            now = self.host.now().timestamp()
+            start = now - run_history.SPAN_S - 3600
+            states = await self.host.recorded(
+                {outdoor}
+                | ({defrost} if defrost else set())
+                | {u["climate"] for u in units}
+                | {u["temperature"] for u in units},
+                start,
+                now,
+            )
+            power = await self.host.power_means(meter, start, now)
+            past = await self.host.run(
+                run_history.Recorded, units, outdoor, states, power, defrost
+            )
+            found = await self.host.run(past.quarters, now)
+            # The Recorder read tells no quiet setting, which the joint model
+            # uses. Without it, only live forecasts are a fair comparison.
+            fair = not any(u.get("quiet_control") for u in units)
+            added = 0
+            for unit in units:
+                entity = unit["climate"]
+                if readings := found.get(entity):
+                    added += await self.runs.seed(
+                        self.host.run,
+                        entity,
+                        unit["temperature"],
+                        readings,
+                        past.frame,
+                        self.model if fair else {},
+                        self._predictor(past.frame(readings[-1]["ts"])),
+                    )
+                elif entity in self.runs.state:
+                    self.runs.state[entity]["seeded"] = True
+            if added:
+                _LOGGER.info("Learned starts and stops from %d past quarters", added)
+                await self.save()
+        except Exception:
+            _LOGGER.debug("Recorded starts and stops unavailable", exc_info=True)
 
     async def publish(self, plan=None, window=None):
         async with self._profile_lock:

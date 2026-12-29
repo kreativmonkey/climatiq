@@ -57,6 +57,14 @@ class Host(Protocol):
     def power_quarters(self, entity: str, now: float) -> Awaitable[dict]:
         """Past metered quarters as {start: [watt seconds, seconds]}."""
 
+    def power_means(self, entity: str, start: float, end: float) -> Awaitable[list]:
+        """Recorded five-minute meter means as (start, watts)."""
+
+    def recorded(
+        self, entities: Iterable[str], start: float, end: float
+    ) -> Awaitable[dict]:
+        """Recorded (timestamp, state, climate attributes) rows by entity."""
+
     def comfort_sensors(self) -> Mapping[str, Any]:
         """Comfort feedback by climate entity."""
 

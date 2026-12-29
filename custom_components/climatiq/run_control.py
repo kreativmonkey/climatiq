@@ -16,6 +16,8 @@ WINDOW_S = 600
 REWIND_S = 3600
 # How long a price-driven raise belongs to the joint planner, as there.
 PREHEAT_S = 7200
+# Recorded quarters are refitted less often than live ones, to save time.
+REFIT = 16
 
 
 def _roll(predict, model, frame, setpoints):
@@ -55,6 +57,29 @@ def _learn(rows, origin, joint, predict, model):
             base = _roll(predict, joint, frame, setpoints)
             errors = abs(ahead - actual), abs(base - actual)
     return run_response.fit(rows) if model is None else model, errors
+
+
+def _replay(rows, frame_at, joint, predict):
+    """Runs in an executor: judge recorded quarters as if they were live.
+
+    Each forecast uses only the quarters before it. The joint model has already
+    learned from this period, so the comparison favours it, never the new model.
+    """
+    record, model, origins = {}, None, deque(maxlen=AHEAD)
+    for end in range(1, len(rows) + 1):
+        past = rows[:end]
+        ts = past[-1][0]
+        if end % REFIT == 0:
+            model = run_response.fit(past)
+        origin = origins[0] if len(origins) == AHEAD else None
+        _, errors = _learn(past, origin, joint, predict, model or False)
+        if errors:
+            run_response.score(record, *errors, ts)
+        frame = frame_at(ts) if model else None
+        origins.append(
+            (frame, model, run_response.start(model, past)) if frame else None
+        )
+    return record
 
 
 class RunControl:
@@ -134,6 +159,54 @@ class RunControl:
         start = run_response.start(model, rows) if model else None
         plain = {**frame, "units": [dict(u) for u in frame["units"]]}
         self.origins.append((plain, model, start) if model else None)
+
+    async def seed(self, run, entity, source, readings, frame_at, joint, predict):
+        """Put recorded quarters before the live ones, once per room sensor.
+
+        Returns the number of quarters added. Live quarters always win. Without
+        a trained joint model there is no fair comparison, so only rows are kept.
+        """
+        past = {}
+        for reading in readings:
+            run_response.observe(past, entity, source, reading)
+        past = past.get(entity, {}).get("rows", [])
+
+        def merged():
+            record = self.state.get(entity)
+            if record is None or record.get("source") != source:
+                live, record = [], None
+            else:
+                live = record["rows"]
+            first = live[0][0] if live else float("inf")
+            old = [r for r in past if r[0] + run_response.QUARTER <= first]
+            room = run_response.MAX_ROWS - len(live)
+            return record, old[-room:] if room > 0 else [], live
+
+        record, old, live = merged()
+        if not old or (record or {}).get("seeded"):
+            if record:
+                record["seeded"] = True
+            return 0
+        score = {}
+        if joint and joint.get("samples", 0) >= run_response.MIN_SCORED:
+            rows = [list(r) for r in old + live]
+            score = await run(_replay, rows, frame_at, joint, predict)
+        # Quarters may have finished meanwhile.
+        record, old, live = merged()
+        if record is None:
+            record = self.state[entity] = {
+                "schema": run_response.SCHEMA,
+                "source": source,
+                "rows": [],
+                "score": {},
+            }
+        record["rows"][:0] = old
+        record["seeded"] = True
+        if score.get("n", 0) > record["score"].get("n", 0):
+            record["score"] = score
+        # Fit again with the next quarter.
+        self.models.pop(entity, None)
+        return len(old)
 
     def _ready(self, entity, now):
         model = self.models.get(entity, (None, 0))[0]

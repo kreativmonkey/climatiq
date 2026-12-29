@@ -89,6 +89,47 @@ class HomeAssistantHost:
             mpc_forecast.recorder_quarters, self.hass, entity, now
         )
 
+    async def power_means(self, entity, start, end):
+        from homeassistant.components.recorder import get_instance
+
+        return await get_instance(self.hass).async_add_executor_job(
+            mpc_forecast.recorder_means, self.hass, entity, start, end
+        )
+
+    async def recorded(self, entities, start, end):
+        from homeassistant.components.recorder import get_instance
+        from homeassistant.components.recorder.history import get_significant_states
+
+        def read():
+            history = get_significant_states(
+                self.hass,
+                dt_util.utc_from_timestamp(start),
+                dt_util.utc_from_timestamp(end),
+                list(entities),
+                significant_changes_only=False,
+            )
+            return {
+                entity: [
+                    (
+                        state.last_updated.timestamp(),
+                        state.state,
+                        {
+                            k: state.attributes.get(k)
+                            for k in (
+                                "temperature",
+                                "current_temperature",
+                                "fan_mode",
+                                "hvac_action",
+                            )
+                        },
+                    )
+                    for state in states
+                ]
+                for entity, states in history.items()
+            }
+
+        return await get_instance(self.hass).async_add_executor_job(read)
+
     def comfort_sensors(self):
         return {
             sensor.climate: sensor

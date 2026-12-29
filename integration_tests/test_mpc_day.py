@@ -334,8 +334,53 @@ async def test_profile_after_setup(hass, fan_plant):
         forecast = entry.runtime_data.mpc_forecast
         assert forecast["profile_seeded_quarters"] == 288
         assert forecast["sources"][96:] == ["profile"] * 96
+        before = read.call_count
         await refresh(hass, entry)
-        read.assert_called_once()
+        assert read.call_count == before
+
+
+async def test_recorded_runs_come_from_the_recorder(hass):
+    host = HomeAssistantHost(hass, SimpleNamespace(data={}, entry_id="test"))
+    state = SimpleNamespace(
+        last_updated=NOW,
+        state="heat",
+        attributes={"temperature": 24, "current_temperature": 23.5, "friendly_name": 1},
+    )
+    start, end = NOW.timestamp() - 3600, NOW.timestamp()
+    with (
+        patch("homeassistant.components.recorder.get_instance", return_value=hass),
+        patch(
+            "homeassistant.components.recorder.statistics.statistics_during_period",
+            return_value={
+                "sensor.p": [
+                    {"start": start, "mean": 340.0},
+                    {"start": start + 300, "mean": None},
+                ]
+            },
+        ),
+        patch(
+            "homeassistant.components.recorder.history.get_significant_states",
+            return_value={"climate.a": [state]},
+        ) as read,
+    ):
+        assert await host.recorded({"climate.a"}, start, end) == {
+            "climate.a": [
+                (
+                    end,
+                    "heat",
+                    {
+                        "temperature": 24,
+                        "current_temperature": 23.5,
+                        "fan_mode": None,
+                        "hvac_action": None,
+                    },
+                )
+            ]
+        }
+        assert await host.power_means("sensor.p", start, end) == [(start, 340.0)]
+    assert read.call_args.args[1].timestamp() == start
+    # Attribute-only reports carry the setpoint.
+    assert read.call_args.kwargs["significant_changes_only"] is False
 
 
 def test_recorder_gaps(hass):

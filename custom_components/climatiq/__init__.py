@@ -117,6 +117,11 @@ async def async_setup_entry(hass, entry):
                 coordinator.native.mpc.seed_profile(coordinator),
                 "ClimatIQ meter history",
             )
+            entry.async_create_background_task(
+                hass,
+                coordinator.native.mpc.seed_runs(),
+                "ClimatIQ start and stop history",
+            )
     return True
 
 

@@ -64,6 +64,7 @@ INTEGRATION = (
     "readings.py",
     "mpc.py",
     "run_control.py",
+    "run_history.py",
     "mpc_forecast.py",
     "fan_levels.py",
     "quiet.py",
