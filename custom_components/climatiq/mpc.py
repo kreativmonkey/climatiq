@@ -677,32 +677,41 @@ class PredictiveControl:
             and any(u.get("activity") for u in self.native.units)
         )
 
-    def _usage_shift(self, index, profile, local):
-        """How far the usual use of this room moves its target right now."""
-        entity = self.native.devices[index]
-        record = self.activity.get(entity)
-        if not record or not self.native.units[index].get("activity"):
-            return 0.0
-        return activity.shift(
-            record["shares"], local, profile["min_c"], profile["max_c"]
-        )
+    def _usage(self, index):
+        """Learned hourly use, if it stems from the sensors configured now."""
+        record = self.activity.get(self.native.devices[index])
+        sources = self.native.units[index].get("activity")
+        if record and sources and set(record["sources"]) == set(sources):
+            return record["shares"]
+        return None
+
+    def _targets(self, index, profile, target):
+        """The comfort target now and at each change over the next day."""
+        low, high = profile["min_c"], profile["max_c"]
+        if not (shares := self._usage(index)):
+            return {"target_c": target}
+        path = [
+            (ts, min(high, max(low, target + shift)))
+            for ts, shift in activity.coming(
+                shares, self.meter["ts"], self.host.zone, low, high
+            )
+        ]
+        return {"target_c": path[0][1], "target_path": path}
 
     def _usage_summary(self, units):
         out = {}
-        for i, profile in enumerate(units):
+        local = self.host.local(self.host.now())
+        for i, p in enumerate(units):
             if self.native.units[i].get("activity"):
-                entity = self.native.devices[i]
-                local = self.host.local(self.host.now())
-                known = entity in self.activity
-                out[entity] = {
-                    "status": "active" if known else "collecting",
-                    "shift_k": round(self._usage_shift(i, profile, local), 2),
-                    **(
-                        {"used_share": self.activity[entity]["shares"][local.hour]}
-                        if known
-                        else {}
-                    ),
-                }
+                out[self.native.devices[i]] = {"status": "collecting"}
+                if shares := self._usage(i):
+                    out[self.native.devices[i]] = {
+                        "status": "active",
+                        "shift_k": round(
+                            activity.shift(shares, local, p["min_c"], p["max_c"]), 2
+                        ),
+                        "used_share": shares[local.hour],
+                    }
         return out
 
     async def publish(self, plan=None, window=None):
@@ -802,14 +811,7 @@ class PredictiveControl:
                     "room_c": samples[-1][1],
                     "min_c": p["min_c"],
                     "max_c": p["max_c"],
-                    "target_c": min(
-                        p["max_c"],
-                        max(
-                            p["min_c"],
-                            mpc_policy.comfort_target(p, preference)
-                            + self._usage_shift(i, p, local),
-                        ),
-                    ),
+                    **self._targets(i, p, mpc_policy.comfort_target(p, preference)),
                     "setpoint_c": p["setpoint_c"],
                     "fan": _level(
                         quiet.fan_label(device, self.native.units[i], self.config)

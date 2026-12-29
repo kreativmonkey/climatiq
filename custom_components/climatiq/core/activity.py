@@ -39,11 +39,16 @@ def _hours(rows, end, zone):
 
 def _shares(rows, end, zone):
     """Share of days with activity for each hour, None without enough days."""
-    days = [[] for _ in range(HOURS)]
-    for (_, hour), (observed, active) in _hours(rows, end, zone).items():
+    days, seen, used = [[] for _ in range(HOURS)], set(), set()
+    for (day, hour), (observed, active) in _hours(rows, end, zone).items():
         if observed >= 1800 or active >= ACTIVE_S:
             days[hour].append(active >= ACTIVE_S)
-    if min(map(len, days)) < MIN_DAYS:
+            seen.add(day)
+            if active >= ACTIVE_S:
+                used.add(day)
+    # A room without regular use has no usual hours, and a sensor that stopped
+    # at "off" must not wear down what was learned before.
+    if min(map(len, days)) < MIN_DAYS or len(used) < max(MIN_DAYS, len(seen) / 2):
         return None
     shares = [sum(d) / len(d) for d in days]
     return shares if max(shares) > min(shares) else None
@@ -80,6 +85,18 @@ def shift(shares, local, low, high):
     # Rooms warm up slowly: an hour counts as used if the next one is.
     use = max(shares[local.hour], shares[(local.hour + 1) % HOURS])
     return REACH * (high - low) * (use / max(shares) - 1)
+
+
+def coming(shares, now, zone, low, high):
+    """(timestamp, shift) of each local hour over the next day."""
+    first = now - now % 900
+    out = []
+    for k in range(97):
+        ts = first + 900 * k
+        value = shift(shares, datetime.fromtimestamp(ts, zone), low, high)
+        if not out or value != out[-1][1]:
+            out.append((ts, value))
+    return out
 
 
 def start_of(end, zone):

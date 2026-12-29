@@ -10,7 +10,7 @@ from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResultType
 import pytest
 
-from custom_components.climatiq.core import activity
+from custom_components.climatiq.core import activity, mpc_policy, run_response
 from custom_components.climatiq.diagnostics import async_get_config_entry_diagnostics
 from integration_tests.test_mpc_run_control import A, B, NOW, Host, Rig
 
@@ -208,3 +208,69 @@ async def test_config_flow_takes_several_presence_sensors(
     source = next(v for v in report["sources"].values() if v["state"] is None)
     assert source["reported_s_ago"] is None
     assert "binary_sensor.presence" not in json.dumps(report, default=str)
+
+
+@pytest.mark.parametrize("silent", range(1, 14))
+def test_a_sensor_that_stopped_at_off_never_teaches_a_worse_pattern(silent):
+    good = activity.learn([presence()], END, UTC)
+    stop = END - silent * 86400
+    rows = [r for r in presence(days=13) if r[0] < stop]
+    rows.append((stop, "off", {}))
+    shares = activity.learn([rows], END, UTC)
+    if shares:
+        for hour in range(24):
+            now, before = (
+                activity.shift(s, at(hour), 21.5, 23) for s in (shares, good)
+            )
+            assert now == pytest.approx(before, abs=0.1)
+
+
+def test_a_room_used_once_has_no_usual_hours():
+    ts = END - 5 * 86400
+    rows = [(END - 14 * 86400, "off", {}), (ts, "on", {}), (ts + 600, "off", {})]
+    assert activity.learn([rows], END, UTC) is None
+
+
+async def test_other_sensors_start_without_the_old_pattern():
+    rig = await rig_with()
+    await rig.mpc.learn_activity()
+    rig.native.units[0]["activity"] = ["binary_sensor.new"]
+    await rig.mpc.learn_activity()
+    rig.host.clock = at(3)
+    await rig.step(22.2, 24, 340, minutes=0)
+    assert target(rig)[0] == 22.25
+    assert rig.mpc.diagnostics["room_use"][A] == {"status": "collecting"}
+
+
+async def test_the_planners_know_the_coming_target():
+    rig = await rig_with()
+    await rig.mpc.learn_activity()
+    rig.host.clock = at(5)
+    await rig.step(22.2, 24, 340, minutes=0)
+    unit = rig.mpc.reference_frame["units"][0]
+    now = rig.host.clock.timestamp()
+    assert mpc_policy.target_at(unit, now) == pytest.approx(21.875)
+    # One hour before the first used one, at 07:00.
+    assert mpc_policy.target_at(unit, now + 5399) == pytest.approx(21.875)
+    assert mpc_policy.target_at(unit, now + 5400) == 22.25
+    model = {"rest_kw": 0.3}
+    seen = []
+
+    def discomfort(_room, _unit, target):
+        seen.append(target)
+        return 0.0
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(run_response, "_discomfort", discomfort)
+        patch.setattr(run_response, "_step", lambda _m, state, *_: state)
+        patch.setattr(run_response, "_branches", lambda _o: (1, 22, 0, 0, 0, 22, 0, 0))
+        run_response.plan(
+            model,
+            {"offset_k": 1, "outdoor_c": 8},
+            unit,
+            24,
+            [],
+            lambda *_: 0.3,
+            [1.0] * 6 + [2.0] * 6,
+        )
+    assert seen == [1.0] * 12 + [2.0] * 12

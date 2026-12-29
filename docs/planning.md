@@ -115,9 +115,9 @@ The joint planner keeps control when several units heat, when the unit's own rea
 
 ### When a room is usually in use
 
-Each indoor unit can take optional **Presence sensors** (occupancy or motion). ClimatIQ reads their recorded history once a day and learns on what share of days the room was in use at each hour. With at least three days, it lowers the comfort target inside your range in hours in which the room is usually empty, by at most a quarter of the range. In the busiest hours the target stays where it is. An hour counts as used if the next one is, so that the room is ready in time. Your limits stay the same.
+Each indoor unit can take optional **Presence sensors** (occupancy or motion). ClimatIQ reads their recorded history once a day and learns on what share of days the room was in use at each hour. With at least three days, and activity on at least half of them, it lowers the comfort target inside your range in hours in which the room is usually empty, by at most a quarter of the range. In the busiest hours the target stays where it is. An hour counts as used if the next one is, so that the room is ready in time, and the planner takes the coming change into account. Your limits stay the same.
 
-The current presence never switches anything. If a sensor fails, the last learned pattern stays. A sensor that shows the same at every hour, for example because it hangs, is ignored. `mpc_decision.room_use` shows the status, the usual share for this hour and the current shift. It is left out of the diagnostics download, because it would show when nobody is there. Room use needs MPC and the Recorder.
+The current presence never switches anything. If a sensor fails, the last learned pattern stays. After you select other sensors, learning starts again. A sensor that shows the same at every hour, for example because it hangs, is ignored. `mpc_decision.room_use` shows the status, the usual share for this hour and the current shift. It is left out of the diagnostics download, because it would show when nobody is there. Room use needs MPC and the Recorder.
 
 ## Away and vacation
 
